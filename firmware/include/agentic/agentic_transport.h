@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <functional>
+#include <array>
 #include <unordered_map>
 #include <memory>
 #include <vector>
@@ -15,6 +17,8 @@
 #include <WebSocketsServer.h>
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 #include "petbot_protocol.h"
 #include "agentic/psram_ring_buffer.h"
@@ -162,6 +166,8 @@ public:
     void connectWifi(const char* ssid, const char* password);
     [[nodiscard]] bool isWifiConnected() const;
     [[nodiscard]] IPAddress getLocalIp() const;
+    [[nodiscard]] IPAddress getActivePeerIp() const;
+    [[nodiscard]] IPAddress getWsClientPeerIp() const;
 
     /**
      * Direct access to PSRAM Ring Buffer for performance auditing.
@@ -202,21 +208,54 @@ private:
 
     // Frame Parsing & Dispatching
     bool dispatchIncomingRawPacket(const uint8_t* data, size_t length, uint8_t clientId, bool isOutbound);
-    void handleInternalFrame(const PetBotFrameHeader& header, const uint8_t* payload, size_t payloadLen);
+    void handleInternalFrame(
+        const PetBotFrameHeader& header,
+        const uint8_t* payload,
+        size_t payloadLen,
+        uint8_t clientId,
+        bool isOutbound
+    );
+    void sendServerHandshakeChallenge(uint8_t clientId);
+    bool authenticateServerClient(
+        uint8_t clientId,
+        const PetBotFrameHeader& header,
+        const uint8_t* payload,
+        size_t payloadLen
+    );
+    bool loadTrustedHostPublicKey(uint8_t outPublicKey[32]) const;
+    bool isTrustedHostPublicKey(const uint8_t publicKey[32]) const;
+    bool loadProvisionedDeviceSecret(uint8_t outSecret[32]) const;
+    bool isServerClientAuthenticated(uint8_t clientId) const noexcept;
 
     // State Machine & Protocol Handlers
-    void sendHandshakeResponse(uint16_t reqSeqId);
+    void sendHandshakeResponse(
+        uint16_t reqSeqId,
+        const char* hostDeviceId = nullptr,
+        const char* authChallengeNonce = nullptr
+    );
     void sendHeartbeatPing();
     void sendHeartbeatPong(uint16_t reqSeqId);
     void transitionToMode(RobotMode newMode);
     void tickHeartbeatWatchdog();
 
-    // Wi-Fi Status Maintenance
+    // Wi-Fi Status Maintenance & Non-blocking Outbound Probe
     void checkWifiStatus();
+    bool probeOutboundTcpReachable(
+        const char* host,
+        uint16_t port,
+        IPAddress& inOutIp,
+        uint32_t timeoutMs = 80
+    );
 
     TransportConfig m_config{};
     bool m_running{false};
+    std::atomic<bool> m_taskExited{false};
     TaskHandle_t m_taskHandle{nullptr};
+
+    // FreeRTOS Cross-Core Synchronization Mutexes
+    SemaphoreHandle_t m_txMutex{nullptr};
+    SemaphoreHandle_t m_bleRxMutex{nullptr};
+    SemaphoreHandle_t m_handlerMutex{nullptr};
 
     // State Machine
     RobotMode m_currentMode{RobotMode::NormalOffline};
@@ -236,15 +275,38 @@ private:
     NimBLEAdvertising* m_bleAdvertising{nullptr};
     BleAdvBeaconPayload m_beaconPayload{};
     bool m_bleClientConnected{false};
+    bool m_bleProvisionPendingNotify{false};
+    bool m_bleJsonPending{false};
+    std::string m_bleJsonRxBuf{};
     std::vector<uint8_t> m_bleRxAccumulator{};
+
+    struct PendingWsPacket {
+        std::vector<uint8_t> data;
+        uint8_t clientId{0};
+        bool isOutbound{false};
+    };
 
     // WebSockets Server & Client
     std::unique_ptr<WebSocketsServer> m_wsServer{nullptr};
     std::unique_ptr<WebSocketsClient> m_wsClient{nullptr};
+    std::vector<PendingWsPacket> m_pendingWsPackets{};
     uint8_t m_activeClientId{0};
+    uint32_t m_connectedClientMask{0};
+    uint32_t m_authenticatedClientMask{0};
+    std::array<std::string, 32> m_wsAuthNonces{};
+    std::array<uint32_t, 32> m_wsAuthDeadlineMs{};
+    IPAddress m_lastClientIp{0, 0, 0, 0};
+    IPAddress m_outboundHostIp{0, 0, 0, 0};
     bool m_hasConnectedClient{false};
     bool m_outboundConnected{false};
     bool m_isOutboundActive{false};
+    std::string m_outboundHost{};
+    uint16_t m_outboundPort{0};
+    std::string m_outboundPath{"/ws"};
+    bool m_outboundConfigured{false};
+    bool m_outboundTcpReady{false};
+    uint32_t m_lastOutboundProbeMs{0};
+    uint32_t m_outboundConnectStartMs{0};
 
     // PSRAM Ring Buffers
     std::unique_ptr<PsramRingBuffer> m_rxRingBuffer{nullptr};

@@ -27,6 +27,7 @@ import {
 } from "@petbot/protocol";
 import {
   EntitlementEngine,
+  type EntitlementJwtClaims,
   type SubscriptionTier,
 } from "../auth/entitlement-engine.js";
 import {
@@ -94,8 +95,26 @@ export interface VoiceSessionState {
 // Voice Gateway Manager
 // ============================================================================
 
+export interface AuthenticatedVoiceRequest extends FastifyRequest {
+  verifiedVoiceClaims?: EntitlementJwtClaims | undefined;
+}
+
+function extractVoiceJwtToken(req: FastifyRequest): string | undefined {
+  const query = (req.query as Record<string, string>) ?? {};
+  const headers = req.headers;
+  let token = typeof query["token"] === "string" ? query["token"] : undefined;
+  if (!token && typeof headers["authorization"] === "string") {
+    const parts = headers["authorization"].split(" ");
+    if (parts[0] === "Bearer" && parts[1]) {
+      token = parts[1].trim();
+    }
+  }
+  return token;
+}
+
 export class VoiceGatewayManager {
   private readonly sessions = new Map<string, VoiceSessionState>(); // deviceId -> session
+  private readonly sessionMapKeys = new WeakMap<VoiceSessionState, string>();
   private readonly entitlementEngine: EntitlementEngine;
   private readonly sttTranscriber: SttTranscriberFn | undefined;
   private readonly ttsSynthesizer: TtsSynthesizerFn | undefined;
@@ -122,56 +141,56 @@ export class VoiceGatewayManager {
     return Array.from(this.sessions.values());
   }
 
+  private isAuthorizedDeviceClaim(
+    claims: EntitlementJwtClaims,
+    requestedDeviceId?: string
+  ): boolean {
+    if (!requestedDeviceId) {
+      return true;
+    }
+    if (claims.deviceId === requestedDeviceId) {
+      return true;
+    }
+    const registered = this.entitlementEngine.getDevice(requestedDeviceId);
+    return Boolean(registered && registered.ownerUserId === claims.sub);
+  }
+
+  private registerSessionUnderDeviceKey(session: VoiceSessionState, newKey: string): void {
+    const oldKey = this.sessionMapKeys.get(session);
+    if (oldKey && oldKey !== newKey && this.sessions.get(oldKey) === session) {
+      this.sessions.delete(oldKey);
+    }
+    session.deviceId = newKey;
+    const existing = this.sessions.get(newKey);
+    if (existing && existing !== session) {
+      if (existing.socket.readyState === 1) {
+        try {
+          existing.socket.close(4000, "Superseded by newer connection");
+        } catch {
+          // Ignore close error on superseded socket
+        }
+      }
+      this.cleanupSession(existing);
+    }
+    this.sessions.set(newKey, session);
+    this.sessionMapKeys.set(session, newKey);
+  }
+
   /**
    * Main entry point when a WebSocket client connects to `/ws/v1/voice-stream`.
    */
   public handleConnection(socket: WebSocket, req: FastifyRequest): VoiceSessionState {
     const query = (req.query as Record<string, string>) ?? {};
-    const headers = req.headers;
+    const preVerified = (req as AuthenticatedVoiceRequest).verifiedVoiceClaims;
+    const token = extractVoiceJwtToken(req);
 
-    // 1. Resolve Device & Authentication
-    let token = query["token"];
-    if (!token && typeof headers["authorization"] === "string") {
-      const parts = headers["authorization"].split(" ");
-      if (parts[0] === "Bearer" && parts[1]) {
-        token = parts[1];
-      }
-    }
-
-    let deviceId = query["deviceId"] || `esp32s3-${Date.now().toString(36)}`;
-    let userId = "anonymous-user";
-    let tier: SubscriptionTier = "FREE";
-    let persona: PetPersonaId = this.defaultPersona;
-    let isAuthenticated = false;
-
-    // If token provided, verify synchronously or pre-extract
-    if (token) {
-      this.entitlementEngine
-        .verifyEntitlementJwt(token)
-        .then((claims) => {
-          session.userId = claims.sub;
-          session.deviceId = claims.deviceId || deviceId;
-          session.tier = claims.tier;
-          session.persona = (claims.activePersona as PetPersonaId) || this.defaultPersona;
-          session.isAuthenticated = true;
-          session.brain.setPersona(session.persona);
-        })
-        .catch(() => {
-          // Token invalid, remain FREE anonymous
-        });
-    } else {
-      // Check device in registry
-      const registeredDevice = this.entitlementEngine.getDevice(deviceId);
-      if (registeredDevice) {
-        userId = registeredDevice.ownerUserId;
-        const user = this.entitlementEngine.getUser(userId);
-        if (user) {
-          tier = user.tier;
-          persona = (user.activePersona as PetPersonaId) || this.defaultPersona;
-          isAuthenticated = true;
-        }
-      }
-    }
+    const requestedDeviceId = query["deviceId"] || `esp32s3-${Date.now().toString(36)}`;
+    let deviceId = preVerified?.deviceId || requestedDeviceId;
+    let userId = preVerified?.sub ?? "anonymous-user";
+    let tier: SubscriptionTier = preVerified?.tier ?? "FREE";
+    let persona: PetPersonaId =
+      (preVerified?.activePersona as PetPersonaId | undefined) ?? this.defaultPersona;
+    let isAuthenticated = Boolean(preVerified);
 
     const sessionId = `vses_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const brain = new AgenticVoiceBrain({ persona });
@@ -201,18 +220,90 @@ export class VoiceGatewayManager {
       lastActiveTimestampMs: Date.now(),
     };
 
-    this.sessions.set(deviceId, session);
-
-    // 2. Wire Frame Stream Parser for binary protocol frames
+    // Wire Frame Stream Parser for binary protocol frames
     const parser = new FrameStreamParser({ zeroCopy: true });
+    let closed = false;
+    let authPending = !isAuthenticated && Boolean(token);
+    const pendingPreAuthChunks: Uint8Array[] = [];
+    let pendingPreAuthBytes = 0;
+    let rateWindowStartMs = Date.now();
+    let messagesInWindow = 0;
 
     parser.onFrame(async (frame) => {
-      await this.handleIncomingFrame(session, frame);
+      try {
+        await this.handleIncomingFrame(session, frame);
+      } catch {
+        // Guard frame dispatch against malformed payload exceptions
+      }
     });
 
-    // 3. Socket Event Handlers
+    parser.onError(() => {
+      // Drop corrupted frames cleanly instead of crashing process
+    });
+
+    if (isAuthenticated) {
+      this.registerSessionUnderDeviceKey(session, deviceId);
+    } else if (token) {
+      this.entitlementEngine
+        .verifyEntitlementJwt(token)
+        .then((claims) => {
+          authPending = false;
+          if (closed) {
+            return;
+          }
+          if (!this.isAuthorizedDeviceClaim(claims, query["deviceId"])) {
+            socket.close(4403, "Forbidden: Token deviceId mismatch");
+            this.cleanupSession(session);
+            return;
+          }
+          const verifiedDeviceId = query["deviceId"] || claims.deviceId || requestedDeviceId;
+          session.userId = claims.sub;
+          session.tier = claims.tier;
+          session.persona = (claims.activePersona as PetPersonaId) || this.defaultPersona;
+          session.isAuthenticated = true;
+          session.brain.setPersona(session.persona);
+          this.registerSessionUnderDeviceKey(session, verifiedDeviceId);
+
+          for (const chunk of pendingPreAuthChunks.splice(0)) {
+            try {
+              parser.push(chunk);
+            } catch {
+              // Ignore malformed buffered frames
+            }
+          }
+        })
+        .catch(() => {
+          authPending = false;
+          pendingPreAuthChunks.length = 0;
+          if (!closed && socket.readyState === 1) {
+            socket.close(4401, "Unauthorized: Invalid or expired JWT");
+          }
+          this.cleanupSession(session);
+        });
+    } else {
+      // Unauthenticated connections are never trusted with deviceId registry elevation
+      if (socket.readyState === 1) {
+        socket.close(4401, "Unauthorized: Missing JWT");
+      }
+    }
+
+    // Socket Event Handlers
     socket.on("message", (raw: unknown, isBinary: boolean) => {
-      session.lastActiveTimestampMs = Date.now();
+      const now = Date.now();
+      session.lastActiveTimestampMs = now;
+      if (now - rateWindowStartMs >= 1000) {
+        rateWindowStartMs = now;
+        messagesInWindow = 0;
+      }
+      messagesInWindow += 1;
+      if (messagesInWindow > 300) {
+        pendingPreAuthChunks.length = 0;
+        if (!closed && socket.readyState === 1) {
+          socket.close(4429, "Rate limit exceeded");
+        }
+        return;
+      }
+
       if (isBinary && raw) {
         let buffer: Uint8Array;
         if (raw instanceof Uint8Array) {
@@ -225,15 +316,49 @@ export class VoiceGatewayManager {
           return;
         }
 
-        parser.push(buffer);
+        if (buffer.byteLength > 262144) {
+          pendingPreAuthChunks.length = 0;
+          if (!closed && socket.readyState === 1) {
+            socket.close(1009, "Frame exceeds maximum voice payload size");
+          }
+          return;
+        }
+
+        if (authPending) {
+          if (pendingPreAuthBytes + buffer.byteLength > 65536 || pendingPreAuthChunks.length >= 128) {
+            pendingPreAuthChunks.length = 0;
+            if (!closed && socket.readyState === 1) {
+              socket.close(1009, "Pre-auth frame buffer exceeded");
+            }
+            this.cleanupSession(session);
+            return;
+          }
+          pendingPreAuthChunks.push(Uint8Array.from(buffer));
+          pendingPreAuthBytes += buffer.byteLength;
+          return;
+        }
+
+        if (!session.isAuthenticated) {
+          return;
+        }
+
+        try {
+          parser.push(buffer);
+        } catch {
+          // Malformed stream bytes are safely ignored
+        }
       }
     });
 
     socket.on("close", () => {
+      closed = true;
+      pendingPreAuthChunks.length = 0;
       this.cleanupSession(session);
     });
 
     socket.on("error", () => {
+      closed = true;
+      pendingPreAuthChunks.length = 0;
       this.cleanupSession(session);
     });
 
@@ -499,7 +624,7 @@ export class VoiceGatewayManager {
   private inferMockTranscriptionFromAudio(utterance: CompletedUtterance): string {
     // If utterance contains simulated tone tests, return natural voice queries
     if (utterance.durationMs > 2500) {
-      return "Hey PetBot, create a coffee counter widget on your screen";
+      return "Hey Lobo, create a coffee counter widget on your screen";
     }
     if (utterance.durationMs > 1500) {
       return "Start a 25-minute Pomodoro timer";
@@ -518,7 +643,11 @@ export class VoiceGatewayManager {
       session.currentDownlinkAbortController.abort();
     }
     session.uplinkBuffer.reset();
-    this.sessions.delete(session.deviceId);
+    const mapKey = this.sessionMapKeys.get(session) ?? session.deviceId;
+    if (this.sessions.get(mapKey) === session) {
+      this.sessions.delete(mapKey);
+    }
+    this.sessionMapKeys.delete(session);
   }
 }
 
@@ -532,9 +661,36 @@ export function registerVoiceGatewayWebSocket(
 ): VoiceGatewayManager {
   const manager = new VoiceGatewayManager(options);
 
-  app.get("/ws/v1/voice-stream", { websocket: true }, (socket, req) => {
-    manager.handleConnection(socket, req);
-  });
+  app.get(
+    "/ws/v1/voice-stream",
+    {
+      websocket: true,
+      preValidation: async (req, reply) => {
+        const token = extractVoiceJwtToken(req);
+        if (!token) {
+          return reply.code(401).send({ error: "Unauthorized: Missing voice stream JWT" });
+        }
+        try {
+          const claims = await options.entitlementEngine.verifyEntitlementJwt(token);
+          const query = (req.query as Record<string, string>) ?? {};
+          const requestedDeviceId =
+            typeof query["deviceId"] === "string" ? query["deviceId"].trim() : undefined;
+          if (requestedDeviceId && claims.deviceId !== requestedDeviceId) {
+            const regDevice = options.entitlementEngine.getDevice(requestedDeviceId);
+            if (!regDevice || regDevice.ownerUserId !== claims.sub) {
+              return reply.code(403).send({ error: "Forbidden: Token deviceId mismatch" });
+            }
+          }
+          (req as AuthenticatedVoiceRequest).verifiedVoiceClaims = claims;
+        } catch {
+          return reply.code(401).send({ error: "Unauthorized: Invalid or expired JWT" });
+        }
+      },
+    },
+    (socket, req) => {
+      manager.handleConnection(socket, req);
+    }
+  );
 
   return manager;
 }

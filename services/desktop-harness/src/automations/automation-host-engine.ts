@@ -5,6 +5,7 @@ import pino from "pino";
 import {
   FrameType,
   EmotionId,
+  RiskTier,
   encodeFrame,
   encodeControlPayload,
   HarnessRpcReqSchema,
@@ -21,9 +22,11 @@ import {
   type AutomationStep,
 } from "@petbot/widget-schema";
 import { AutomationRunner, type AutomationDryRunResult } from "./automation-runner.js";
+import { resolveMonorepoStorageDir } from "../scripts/script-manager.js";
 import type { HeadlessPartnerToolBus } from "../partner/headless-tool-bus.js";
 import type { RobotLiveHudBridge } from "../partner/robot-live-hud-bridge.js";
 import type { HarnessServer } from "../transport/harness-server.js";
+import type { OSAutomationAdapter } from "../os/os-adapters.js";
 import type { TelemetryMonitor } from "../os/telemetry-monitor.js";
 
 export interface AutomationHostEngineOptions {
@@ -31,6 +34,7 @@ export interface AutomationHostEngineOptions {
   toolBus?: HeadlessPartnerToolBus | undefined;
   hudBridge?: RobotLiveHudBridge | undefined;
   server?: HarnessServer | undefined;
+  osAdapter?: OSAutomationAdapter | undefined;
   telemetryMonitor?: TelemetryMonitor | undefined;
   logger?: pino.Logger | undefined;
 }
@@ -57,6 +61,7 @@ export class AutomationHostEngine {
   private readonly toolBus?: HeadlessPartnerToolBus | undefined;
   private readonly hudBridge?: RobotLiveHudBridge | undefined;
   private readonly server?: HarnessServer | undefined;
+  private readonly osAdapter?: OSAutomationAdapter | undefined;
   private readonly telemetryMonitor?: TelemetryMonitor | undefined;
   private readonly logger: pino.Logger;
 
@@ -72,11 +77,12 @@ export class AutomationHostEngine {
         level: process.env["LOG_LEVEL"] ?? "info",
       });
 
-    this.storageDir = options?.storageDir ?? path.resolve(process.cwd(), "storage/automations");
+    this.storageDir = options?.storageDir ?? resolveMonorepoStorageDir("automations");
     this.runner = new AutomationRunner(this.logger);
     this.toolBus = options?.toolBus;
     this.hudBridge = options?.hudBridge;
     this.server = options?.server;
+    this.osAdapter = options?.osAdapter;
     this.telemetryMonitor = options?.telemetryMonitor;
 
     this.ensureStorageDir();
@@ -194,7 +200,8 @@ export class AutomationHostEngine {
   // ==========================================================================
 
   public async simulateDryRun(pkg: HostedAutomationPackage): Promise<AutomationDryRunResult> {
-    return this.runner.simulateDryRun(pkg);
+    const availableTools = this.toolBus ? this.toolBus.listTools().map((t) => t.name) : undefined;
+    return this.runner.simulateDryRun(pkg, availableTools ? { availableTools } : undefined);
   }
 
   // ==========================================================================
@@ -231,6 +238,48 @@ export class AutomationHostEngine {
       // Deploy WIDGET_DEPLOY to robot & companions
       this.server.sendToRobot(FrameType.WIDGET_DEPLOY, bytecode);
       this.server.broadcastToCompanions(FrameType.WIDGET_DEPLOY, bytecode);
+
+      // Register live automation metadata & triggers with ESP32 AutomationHost
+      const touchTrig = pkg.triggers.find((t) => t.type === "ROBOT_TOUCH_GESTURE");
+      const cronTrig = pkg.triggers.find((t) => t.type === "SCHEDULE_CRON");
+      let cronHour = 8;
+      let cronMinute = 30;
+      if (cronTrig && cronTrig.type === "SCHEDULE_CRON") {
+        const parts = cronTrig.cronExpression.trim().split(/\s+/);
+        const m = parseInt(parts[0] ?? "30", 10);
+        const h = parseInt(parts[1] ?? "8", 10);
+        if (!Number.isNaN(m)) cronMinute = Math.max(0, Math.min(59, m));
+        if (!Number.isNaN(h)) cronHour = Math.max(0, Math.min(23, h));
+      }
+      const regPayload = encodeControlPayload(HarnessRpcReqSchema, {
+        callId: `auto_reg_${Date.now()}`,
+        method: "automation_register",
+        params: {
+          id: pkg.id,
+          name: pkg.name,
+          description: pkg.description ?? pkg.plainEnglishSummary ?? pkg.name,
+          triggerType: cronTrig && !touchTrig ? 1 : 0,
+          touchGesture:
+            touchTrig && touchTrig.type === "ROBOT_TOUCH_GESTURE"
+              ? touchTrig.gesture === "DOUBLE_TAP"
+                ? 2
+                : touchTrig.gesture === "LONG_PRESS"
+                  ? 3
+                  : 1
+              : 1,
+          cronHour,
+          cronMinute,
+          runOfflineOnRtc: cronTrig && cronTrig.type === "SCHEDULE_CRON" ? cronTrig.runOfflineOnRtc : true,
+          humanSchedule:
+            cronTrig && cronTrig.type === "SCHEDULE_CRON" ? cronTrig.humanReadableSchedule : "Tap Robot",
+          headerBadge: pkg.robotCardPreview.headerBadge,
+          cardTitle: pkg.robotCardPreview.title,
+          cardSubtitle: pkg.robotCardPreview.subtitle,
+          emotion: pkg.robotCardPreview.emotion,
+          requires2Fa: pkg.steps.some((s) => s.requiresTouch2Fa),
+        },
+      });
+      this.server.sendToRobot(FrameType.HARNESS_RPC_REQ, regPayload);
     }
 
     // 4. Update Robot Live HUD
@@ -314,8 +363,130 @@ export class AutomationHostEngine {
     }
   }
 
+  private resolveDesktopToolAlias(rawToolName: string): string {
+    const aliasMap: Record<string, string> = {
+      desktop_read_file: "file_read",
+      desktop_write_file: "file_write",
+      desktop_file_search: "file_search",
+      desktop_system_info: "sys_inspect_processes",
+      desktop_organize_downloads: "os_organize_downloads",
+      desktop_notification: "os_notification",
+      desktop_clipboard_read: "os_clipboard_read",
+    };
+    return aliasMap[rawToolName] ?? rawToolName;
+  }
+
+  private async runLiveAiTransform(
+    transformType: string,
+    instruction: string,
+    inputVal: unknown
+  ): Promise<string> {
+    const inputStr =
+      typeof inputVal === "string" ? inputVal : JSON.stringify(inputVal ?? "").slice(0, 4000);
+    const messages = [
+      {
+        role: "system",
+        content: `Perform transform "${transformType}" concisely in plain text. Instruction: ${instruction}`,
+      },
+      {
+        role: "user",
+        content: inputStr || instruction,
+      },
+    ];
+
+    const ollamaBase = (process.env["OLLAMA_HOST"] || "http://127.0.0.1:11434").replace(/\/$/, "");
+    let ollamaModel = (process.env["OLLAMA_MODEL"] || "").trim();
+    try {
+      if (!ollamaModel) {
+        const tagRes = await fetch(`${ollamaBase}/api/tags`, { signal: AbortSignal.timeout(800) });
+        if (tagRes.ok) {
+          const tags = (await tagRes.json()) as { models?: Array<{ name?: string }> };
+          ollamaModel = String(tags.models?.[0]?.name || "");
+        }
+      }
+      if (ollamaModel) {
+        const chatRes = await fetch(`${ollamaBase}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: ollamaModel, messages, max_tokens: 260 }),
+          signal: AbortSignal.timeout(20000),
+        });
+        if (chatRes.ok) {
+          const data = (await chatRes.json()) as any;
+          const out = String(data?.choices?.[0]?.message?.content ?? "").trim();
+          if (out) return out;
+        }
+      }
+    } catch {}
+
+    const nvidiaKey = (
+      process.env["NVIDIA_API_KEY"] !== undefined
+        ? process.env["NVIDIA_API_KEY"]!
+        : ""
+    ).trim();
+    const geminiKey = (process.env["GEMINI_API_KEY"] || process.env["GOOGLE_API_KEY"] || "").trim();
+    const openrouterKey = (process.env["OPENROUTER_API_KEY"] || "").trim();
+    const openaiKey = (process.env["OPENAI_API_KEY"] || "").trim();
+    const endpoint = nvidiaKey
+      ? {
+          url: "https://integrate.api.nvidia.com/v1/chat/completions",
+          key: nvidiaKey,
+          model: process.env["NVIDIA_MODEL"] || "nvidia/nemotron-3.5-lightning-30b-a3b",
+          nvidia: true,
+        }
+      : geminiKey
+        ? {
+            url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            key: geminiKey,
+            model: process.env["GEMINI_MODEL"] || "gemini-2.5-flash-lite",
+          }
+        : openrouterKey
+          ? {
+              url: "https://openrouter.ai/api/v1/chat/completions",
+              key: openrouterKey,
+              model: process.env["OPENROUTER_MODEL"] || "nvidia/nemotron-3.5-lightning:free",
+            }
+          : openaiKey
+            ? {
+                url: "https://api.openai.com/v1/chat/completions",
+                key: openaiKey,
+                model: process.env["OPENAI_MODEL"] || "gpt-4o-mini",
+              }
+            : null;
+
+    if (endpoint) {
+      const bodyPayload: Record<string, unknown> = {
+        model: endpoint.model,
+        messages,
+        max_tokens: 260,
+      };
+      if ("nvidia" in endpoint && endpoint.nvidia) {
+        bodyPayload["chat_template_kwargs"] = { enable_thinking: false };
+      }
+      const resp = await fetch(endpoint.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${endpoint.key}`,
+        },
+        body: JSON.stringify(bodyPayload),
+        signal: AbortSignal.timeout(20000),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as any;
+        const out = String(data?.choices?.[0]?.message?.content ?? "")
+          .replace(/<think>[\s\S]*?<\/think>/gi, "")
+          .trim();
+        if (out) return out;
+      }
+      throw new Error(`AI_TRANSFORM HTTP ${resp.status} from ${endpoint.model}`);
+    }
+
+    throw new Error("AI_TRANSFORM failed: No local Ollama or cloud LLM API key is available.");
+  }
+
   /**
-   * Executes an automation package live across the cross-device pipeline.
+   * Executes an automation package live across the cross-device pipeline with verification & real 2FA.
    */
   public async executeLive(
     automationId: string,
@@ -337,8 +508,9 @@ export class AutomationHostEngine {
     const startedAt = Date.now();
     const variables: Record<string, any> = { ...triggerContext };
     let stepsExecuted = 0;
+    const isMockMode = Boolean(this.osAdapter?.isMock || (!this.toolBus && !this.server && !this.osAdapter));
 
-    this.logger.info({ id: pkg.id, name: pkg.name }, "[AutomationHostEngine] Executing automation live");
+    this.logger.info({ id: pkg.id, name: pkg.name, isMockMode }, "[AutomationHostEngine] Executing automation live");
 
     // Live HUD initiation
     if (this.hudBridge) {
@@ -357,8 +529,8 @@ export class AutomationHostEngine {
       const pct = Math.round(((i + 1) / pkg.steps.length) * 100);
 
       try {
-        // Physical 2FA Gate if required
-        if (step.requiresTouch2Fa && this.server) {
+        // Real Physical Touch 2FA Gate in live mode (checked once per step, not repeated per retry)
+        if (step.requiresTouch2Fa && !triggerContext?.["preApproved2Fa"] && !isMockMode) {
           if (this.hudBridge) {
             this.hudBridge.streamHudProgress({
               taskName: pkg.name.substring(0, 16),
@@ -369,53 +541,166 @@ export class AutomationHostEngine {
               state: "PAUSED_2FA",
             });
           }
-          // Note: In headless mode without live user, proceed safely or verify
+          if (!this.server?.getActiveRobotSession()?.authenticated) {
+            throw new Error(`Touch 2FA required for "${step.title}", but no ESP32 robot is connected.`);
+          }
+          const approved = await this.server.requestHardwareTouch2FA(
+            step.title,
+            RiskTier.TIER_3_2FA_REQUIRED,
+            15000
+          );
+          if (!approved) {
+            throw new Error(`Touch 2FA denied or timed out for step "${step.title}".`);
+          }
         }
 
-        switch (step.payload.type) {
-          case "DESKTOP_TOOL": {
-            if (this.toolBus) {
-              const out = await this.toolBus.executeTool(
-                step.payload.toolName,
-                step.payload.parameters
-              );
+        const runToolAttempt = async (toolName: string, paramsObj: Record<string, unknown>): Promise<unknown> => {
+          if (!this.toolBus) {
+            if (!isMockMode) {
+              throw new Error("HeadlessPartnerToolBus is unavailable for DESKTOP_TOOL step.");
+            }
+            return { ok: true, status: "mock_dispatched", tool: toolName };
+          }
+          const resolvedTool = this.resolveDesktopToolAlias(toolName);
+          const out = await this.toolBus.executeTool(resolvedTool, paramsObj);
+          if (
+            out &&
+            typeof out === "object" &&
+            ((out as any).ok === false ||
+              (out as any).success === false ||
+              Boolean((out as any).error) ||
+              (typeof (out as any).exitCode === "number" && (out as any).exitCode !== 0))
+          ) {
+            throw new Error(String((out as any).error || `Tool ${resolvedTool} returned failure`));
+          }
+          return out;
+        };
+
+        const runPayloadOnce = async (): Promise<void> => {
+          switch (step.payload.type) {
+            case "DESKTOP_TOOL": {
+              const out = await runToolAttempt(step.payload.toolName, step.payload.parameters);
               if (step.payload.outputVariableKey) {
                 variables[step.payload.outputVariableKey] = out;
               }
+              break;
             }
-            break;
-          }
 
-          case "MOBILE_TOOL": {
-            if (step.payload.outputVariableKey) {
-              variables[step.payload.outputVariableKey] = {
-                status: "dispatched",
-                tool: step.payload.toolName,
-              };
+            case "MOBILE_TOOL": {
+              if (isMockMode) {
+                if (step.payload.outputVariableKey) {
+                  variables[step.payload.outputVariableKey] = {
+                    status: "mock_dispatched",
+                    tool: step.payload.toolName,
+                  };
+                }
+                break;
+              }
+              if (!this.server) {
+                throw new Error(`HarnessServer unavailable for MOBILE_TOOL step "${step.payload.toolName}".`);
+              }
+              const rpcRes = await this.server.requestCompanionRpc(
+                step.payload.toolName,
+                step.payload.parameters,
+                12000
+              );
+              if (!rpcRes.success) {
+                throw new Error(
+                  rpcRes.error || `Mobile Companion rejected or failed step "${step.payload.toolName}".`
+                );
+              }
+              if (step.payload.outputVariableKey) {
+                variables[step.payload.outputVariableKey] = rpcRes.result;
+              }
+              break;
             }
-            break;
-          }
 
-          case "AI_TRANSFORM": {
-            const inputVal = variables[step.payload.inputVariableKey] ?? "";
-            const transformed = `[AI Processed] ${String(inputVal).substring(0, 120)}`;
-            variables[step.payload.outputVariableKey] = transformed;
-            break;
-          }
-
-          case "ROBOT_ACTION": {
-            if (this.hudBridge) {
-              this.hudBridge.streamHudProgress({
-                taskName: pkg.name.substring(0, 16),
-                currentStep: i + 1,
-                totalSteps: pkg.steps.length,
-                stepDescription: step.payload.parameters.alertTitle || "Completed action",
-                progressPercent: pct,
-                state: "RUNNING",
-              });
+            case "AI_TRANSFORM": {
+              const inputVal = variables[step.payload.inputVariableKey] ?? "";
+              if (isMockMode) {
+                variables[step.payload.outputVariableKey] = `[Mock Transform:${step.payload.transformType}] ${String(inputVal).substring(0, 120)}`;
+                break;
+              }
+              const transformed = await this.runLiveAiTransform(
+                step.payload.transformType,
+                step.payload.instruction,
+                inputVal
+              );
+              variables[step.payload.outputVariableKey] = transformed;
+              break;
             }
-            break;
+
+            case "ROBOT_ACTION": {
+              if (!isMockMode && this.server) {
+                const actType = String(step.payload.actionType);
+                if (actType === "SHOW_ALERT_CARD" && step.payload.parameters?.["alertTitle"]) {
+                  this.hudBridge?.showToast(String(step.payload.parameters["alertTitle"]), 3000);
+                } else if (step.payload.parameters?.["emotion"]) {
+                  this.hudBridge?.sendExpression(
+                    (EmotionId as any)[String(step.payload.parameters["emotion"]).toUpperCase()] ??
+                      EmotionId.HAPPY
+                  );
+                }
+              }
+              if (this.hudBridge) {
+                this.hudBridge.streamHudProgress({
+                  taskName: pkg.name.substring(0, 16),
+                  currentStep: i + 1,
+                  totalSteps: pkg.steps.length,
+                  stepDescription: step.payload.parameters.alertTitle || "Completed action",
+                  progressPercent: pct,
+                  state: "RUNNING",
+                });
+              }
+              break;
+            }
           }
+        };
+
+        const maxAttempts = Math.max(1, (step.maxRetries ?? 0) + 1);
+        let stepErr: unknown = null;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            await runPayloadOnce();
+            stepErr = null;
+            break;
+          } catch (errTry) {
+            stepErr = errTry;
+            if (attempt < maxAttempts) {
+              this.logger.warn(
+                { stepId: step.stepId, attempt, maxAttempts, err: errTry },
+                "[AutomationHostEngine] Step attempt failed; retrying"
+              );
+            }
+          }
+        }
+
+        if (stepErr && step.fallbackTool) {
+          this.logger.warn(
+            { stepId: step.stepId, fallbackTool: step.fallbackTool },
+            "[AutomationHostEngine] Primary attempts exhausted; running fallbackTool"
+          );
+          const fallbackParams =
+            step.fallbackParameters ??
+            ("parameters" in step.payload && step.payload.parameters ? step.payload.parameters : {});
+          const fallbackOut =
+            !isMockMode && this.server && step.fallbackTool.startsWith("mobile_")
+              ? await (async () => {
+                  const rpcRes = await this.server!.requestCompanionRpc(step.fallbackTool!, fallbackParams, 12000);
+                  if (!rpcRes.success) {
+                    throw new Error(rpcRes.error || `Fallback mobile tool ${step.fallbackTool} failed.`);
+                  }
+                  return rpcRes.result;
+                })()
+              : await runToolAttempt(step.fallbackTool, fallbackParams);
+          if ("outputVariableKey" in step.payload && step.payload.outputVariableKey) {
+            variables[step.payload.outputVariableKey] = fallbackOut;
+          }
+          stepErr = null;
+        }
+
+        if (stepErr) {
+          throw stepErr;
         }
 
         stepsExecuted++;

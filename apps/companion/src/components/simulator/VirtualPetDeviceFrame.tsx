@@ -20,6 +20,8 @@ export interface VirtualPetDeviceFrameProps {
   stateSlots?: Record<string, string | number | boolean> | undefined;
   petEmotion?: import("@petbot/widget-schema").EmotionType | undefined;
   onStateChange?: ((slots: Record<string, string | number | boolean>) => void) | undefined;
+  onNavigatePage?: ((targetWidgetId: string) => void) | undefined;
+  onEmitHarnessRpc?: ((action: import("@petbot/widget-schema").EmitHarnessRpcAction) => void) | undefined;
   initialScale?: number | undefined;
   className?: string | undefined;
   showDevControls?: boolean | undefined;
@@ -30,6 +32,8 @@ export const VirtualPetDeviceFrame: React.FC<VirtualPetDeviceFrameProps> = ({
   stateSlots,
   petEmotion,
   onStateChange,
+  onNavigatePage,
+  onEmitHarnessRpc,
   initialScale = 1.45,
   className = "",
   showDevControls = false,
@@ -219,7 +223,7 @@ export const VirtualPetDeviceFrame: React.FC<VirtualPetDeviceFrameProps> = ({
 
         {/* 1.8" Horizontal Display Bezel (pins on LEFT side) */}
         <div
-          className="relative flex items-center rounded-xl bg-black p-2 border border-zinc-800"
+          className="relative flex items-center max-w-full overflow-x-auto rounded-xl bg-black p-2 border border-zinc-800"
           style={{ touchAction: "pan-y" }}
         >
           {/* Left-edge TFT Header Pin Reference Strip */}
@@ -243,6 +247,8 @@ export const VirtualPetDeviceFrame: React.FC<VirtualPetDeviceFrameProps> = ({
             stateSlots={stateSlots}
             petEmotion={petEmotion}
             onStateChange={onStateChange}
+            onNavigatePage={onNavigatePage}
+            onEmitHarnessRpc={onEmitHarnessRpc}
             scale={scale}
             showScanlines={showScanlines}
           />

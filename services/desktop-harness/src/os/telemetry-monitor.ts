@@ -66,6 +66,9 @@ export class TelemetryMonitor extends EventEmitter {
   private cachedActiveWindow = { title: "Desktop", app: "explorer" };
   private cachedInMeeting = false;
   private cachedInDeepWorkIde = false;
+  private cachedMediaPlaying = false;
+  private cachedMediaTrack = "";
+  private cachedUnreadNotifications = 0;
   private processScanCounter = 0;
 
   // Mock override state for tests
@@ -189,9 +192,9 @@ export class TelemetryMonitor extends EventEmitter {
         meetingActive: this.cachedInMeeting,
         inDeepWorkIde: this.cachedInDeepWorkIde,
         deepWorkActive: this.cachedInDeepWorkIde,
-        mediaPlaying: false,
-        mediaTrack: "",
-        unreadNotifications: 0,
+        mediaPlaying: this.cachedMediaPlaying,
+        mediaTrack: this.cachedMediaTrack,
+        unreadNotifications: this.cachedUnreadNotifications,
         timestampMs: now,
       };
 
@@ -217,9 +220,9 @@ export class TelemetryMonitor extends EventEmitter {
         meetingActive: false,
         inDeepWorkIde: false,
         deepWorkActive: false,
-        mediaPlaying: false,
-        mediaTrack: "",
-        unreadNotifications: 0,
+        mediaPlaying: this.cachedMediaPlaying,
+        mediaTrack: this.cachedMediaTrack,
+        unreadNotifications: this.cachedUnreadNotifications,
         timestampMs: now,
       };
     }
@@ -369,8 +372,65 @@ export class TelemetryMonitor extends EventEmitter {
 
         // Smart Deep-Work IDE Detector
         this.cachedInDeepWorkIde = this.detectDeepWork(win.title, win.app, procList.list);
+
+        // Windows 11 SMTC media session check (lightweight throttled)
+        if (process.platform === "win32" && this.processScanCounter % 3 === 0) {
+          this.queryWindowsMediaAndNotif().catch(() => {});
+        }
+        this.processScanCounter++;
       })
       .catch(() => {});
+  }
+
+  private async queryWindowsMediaAndNotif(): Promise<void> {
+    if (process.platform !== "win32") return;
+    try {
+      const ps = `
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+        $mgrType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
+        $op = $mgrType::RequestAsync()
+        while ($op.Status -eq 0) { Start-Sleep -Milliseconds 15 }
+        $mgr = $op.GetResults()
+        $s = $mgr.GetCurrentSession()
+        $playing = "0"
+        $label = ""
+        if ($null -ne $s) {
+          $pb = $s.GetPlaybackInfo()
+          if ($pb.PlaybackStatus -eq [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus]::Playing) { $playing = "1" }
+          $mpOp = $s.TryGetMediaPropertiesAsync()
+          while ($mpOp.Status -eq 0) { Start-Sleep -Milliseconds 15 }
+          $mp = $mpOp.GetResults()
+          $label = (($mp.Title + " - " + $mp.Artist).Trim(" -"))
+        }
+        $unread = 0
+        try {
+          $nlType = [Windows.UI.Notifications.Management.UserNotificationListener, Windows.UI.Notifications.Management, ContentType=WindowsRuntime]
+          $nl = $nlType::Current
+          $nOp = $nl.GetNotificationsAsync([Windows.UI.Notifications.NotificationKinds]::Toast)
+          while ($nOp.Status -eq 0) { Start-Sleep -Milliseconds 10 }
+          $unread = $nOp.GetResults().Count
+        } catch { $unread = 0 }
+        Write-Output "$playing|$unread|$label"
+      `;
+      const { stdout } = await execFileAsync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", ps],
+        { timeout: 2200 }
+      );
+      const line = stdout.trim();
+      const firstSep = line.indexOf("|");
+      const secondSep = firstSep !== -1 ? line.indexOf("|", firstSep + 1) : -1;
+      if (firstSep !== -1 && secondSep !== -1) {
+        this.cachedMediaPlaying = line.slice(0, firstSep) === "1";
+        const parsedUnread = Number.parseInt(line.slice(firstSep + 1, secondSep), 10);
+        if (!Number.isNaN(parsedUnread) && parsedUnread >= 0) {
+          this.cachedUnreadNotifications = parsedUnread;
+        }
+        this.cachedMediaTrack = line.slice(secondSep + 1).trim().slice(0, 64);
+      }
+    } catch {
+      // SMTC unavailable in constrained headless session; keep last cached state
+    }
   }
 
   /**

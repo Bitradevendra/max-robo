@@ -350,7 +350,7 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
       version: "1.0.0",
       author: "Lobo Official",
       iconId: 3,
-      refreshIntervalMs: 250,
+      refreshIntervalMs: 60000,
       requiresAgenticMode: false,
     },
     state: {
@@ -421,6 +421,13 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
         actions: [
           { type: "MUTATE_STATE", targetKey: "isFocusActive", operation: "TOGGLE" },
           { type: "PLAY_SOUND", soundId: "BEEP", frequencyHz: 800, durationMs: 300 },
+        ],
+      },
+      {
+        event: "ON_TIMER_TICK",
+        condition: { stateKey: "isFocusActive", operator: "EQ", compareValue: true },
+        actions: [
+          { type: "MUTATE_STATE", targetKey: "minutesRemaining", operation: "DECREMENT", value: 1 },
         ],
       },
     ],

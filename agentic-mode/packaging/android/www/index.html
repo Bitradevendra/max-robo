@@ -1,0 +1,845 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LOBO Agentic Mode &amp; Companion Control Center</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+</head>
+<body>
+  <!-- Header Bar -->
+  <header class="app-header">
+    <div class="brand-wrapper">
+      <div class="brand-badge">L</div>
+      <div class="brand-titles">
+        <span class="brand-name">Lobo</span>
+        <span class="brand-subtitle">Desktop Companion</span>
+      </div>
+    </div>
+
+    <!-- Central Nav Navigation Pills (4 Core Tabs) -->
+    <nav class="nav-pills">
+      <button type="button" class="nav-pill-btn active" data-tab="AGENTIC">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+        </svg>
+        <span>Agentic Mode</span>
+      </button>
+
+      <button type="button" class="nav-pill-btn" data-tab="WIDGETS">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+          <line x1="3" y1="9" x2="21" y2="9"></line>
+          <line x1="9" y1="21" x2="9" y2="9"></line>
+        </svg>
+        <span>Widgets &amp; Automations</span>
+      </button>
+
+      <button type="button" class="nav-pill-btn" data-tab="ISLAND" title="Customize Windows Dynamic Island (Live Preview)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="4" width="20" height="7" rx="3.5"></rect>
+          <circle cx="8" cy="7.5" r="1"></circle>
+          <circle cx="11.5" cy="7.5" r="1"></circle>
+        </svg>
+        <span>Island</span>
+      </button>
+
+      <button type="button" class="nav-pill-btn" data-tab="SD">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"></path>
+        </svg>
+        <span>SD Files</span>
+      </button>
+
+      <button type="button" class="nav-pill-btn" data-tab="SETTINGS" title="Hermes LLM, Kokoro Voice &amp; System Settings">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+        <span>Settings</span>
+      </button>
+    </nav>
+
+    <!-- Right Header Actions (Live Status Pill) -->
+    <div class="header-actions">
+      <div class="live-pill" id="live-status-pill" title="BrainBus Connection Status">
+        <span class="status-dot" id="status-dot"></span>
+        <span id="status-text">Connecting...</span>
+        <span style="border-left: 1px solid #e4e4e7; padding-left: 8px; font-family: var(--font-mono); font-size: 11px;" id="esp32-badge">
+          ESP32: Offline
+        </span>
+        <span style="font-family: var(--font-mono); font-size: 11px; color: #71717a;" id="battery-text">
+          98%
+        </span>
+      </div>
+      <button type="button" class="wake-btn" id="wake-btn" title="Send Pet chime to Lobo">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0"></path>
+          <path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2"></path>
+          <path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"></path>
+          <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"></path>
+        </svg>
+        <span>Pet / Wake</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Scrollable Content -->
+  <main class="main-content">
+    <!-- TAB 1: AGENTIC MODE (Autonomous Control Center) -->
+    <section class="tab-panel active" id="tab-agentic">
+      <div class="agentic-grid">
+        <!-- Left Column: Face Rig, Ear Hardware Touch Sensors & Gateway Status -->
+        <div style="display: flex; flex-direction: column; gap: 20px;">
+          <!-- Robot Face Card -->
+          <div class="pet-card">
+            <div class="card-title-row">
+              <span class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="10"></circle>
+                  <line x1="8" y1="12" x2="16" y2="12"></line>
+                </svg>
+                Robot Face Expression
+              </span>
+              <span class="card-badge">60 FPS RIG</span>
+            </div>
+
+            <div class="face-display-wrapper">
+              <div class="face-bezel">
+                <canvas id="robot-face-canvas"></canvas>
+                <div class="face-state-pill" id="face-state-pill">IDLE</div>
+              </div>
+              <div class="face-ticker" id="face-ticker">Ready</div>
+
+              <div class="emotion-chips">
+                <button type="button" class="chip-btn" data-emotion="IDLE">Idle</button>
+                <button type="button" class="chip-btn" data-emotion="HAPPY">Happy</button>
+                <button type="button" class="chip-btn" data-emotion="CURIOUS">Curious</button>
+                <button type="button" class="chip-btn" data-emotion="SLEEPY">Sleepy</button>
+                <button type="button" class="chip-btn" data-emotion="FOCUSED">Focused</button>
+                <button type="button" class="chip-btn" data-emotion="SPEAKING">Speaking</button>
+                <button type="button" class="chip-btn" data-emotion="ALERT">Alert</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Touch Sensor Ears Simulation Card -->
+          <div class="pet-card">
+            <div class="card-title-row">
+              <span class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                </svg>
+                Hardware Touch Controls (Ears)
+              </span>
+              <span class="card-badge">TTP223</span>
+            </div>
+
+            <div style="display: flex; gap: 12px; margin-top: 6px;">
+              <button type="button" class="hardware-ear-btn left" id="btn-left-ear" style="flex: 1; padding: 12px; border: 1px solid var(--petbot-border); border-radius: 10px; background: #fafafa; cursor: pointer;">
+                <span style="font-weight: 600; display: block;">LEFT EAR (GPIO 1)</span>
+                <span style="font-size: 11px; color: #71717a;">Deny 2FA / Push-to-Talk</span>
+              </button>
+              <button type="button" class="hardware-ear-btn right" id="btn-right-ear" style="flex: 1; padding: 12px; border: 1px solid var(--petbot-border); border-radius: 10px; background: #fafafa; cursor: pointer;">
+                <span style="font-weight: 600; display: block;">RIGHT EAR (GPIO 2)</span>
+                <span style="font-size: 11px; color: #71717a;">Approve 2FA / Pet Robot</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Hardware & Gateway Status Card -->
+          <div class="pet-card">
+            <div class="card-title-row">
+              <span class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
+                  <path d="M1.42 9a16 16 0 0 1 21.16 0"></path>
+                  <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+                  <line x1="12" y1="20" x2="12.01" y2="20"></line>
+                </svg>
+                BrainBus &amp; Hardware Gateway
+              </span>
+              <span class="card-badge">DUAL-PORT</span>
+            </div>
+
+            <div style="background: #f4f4f5; padding: 12px; border-radius: 10px; display: flex; flex-direction: column; gap: 8px; font-size: 12px;">
+              <div style="display: flex; justify-content: space-between;">
+                <span style="color: #71717a;">WebSocket Bus:</span>
+                <span id="gateway-ws-display" style="font-family: var(--font-mono); font-weight: 600;">ws://localhost:8765</span>
+              </div>
+              <div style="display: flex; justify-content: space-between;">
+                <span style="color: #71717a;">ESP32 Hardware Port:</span>
+                <span style="font-family: var(--font-mono); font-weight: 600;">8443 (PB + JSON Primitives)</span>
+              </div>
+              <div style="display: flex; justify-content: space-between;">
+                <span style="color: #71717a;">ESP32 Device Status:</span>
+                <span style="font-family: var(--font-mono); font-weight: 600;" id="hardware-esp32-status">Offline / Waiting</span>
+              </div>
+              <div style="display: flex; justify-content: space-between;">
+                <span style="color: #71717a;">Touch 2FA Security:</span>
+                <span style="font-family: var(--font-mono); font-weight: 600; color: #16a34a;">HMAC-SHA256 Active</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Column: 2FA Panel, Task Input, Live Activity Feed -->
+        <div style="display: flex; flex-direction: column; gap: 20px;">
+          <!-- Tier-3 Security 2FA Panel -->
+          <div class="pet-card security-2fa-card" id="security-2fa-card" style="display: none;">
+            <div class="security-header">
+              <span class="security-badge">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                  <line x1="12" y1="8" x2="12" y2="12"></line>
+                  <line x1="12" y1="16" x2="12.01" y2="16"></line>
+                </svg>
+                Physical Touch 2FA Required
+              </span>
+              <span class="countdown-badge" id="countdown-badge">15s left</span>
+            </div>
+
+            <div class="security-action-box">
+              <div class="security-action-title" id="action-title">Approve Action</div>
+              <div class="security-action-desc" id="action-desc">Hermes Agent requested execution of a Tier-3 action.</div>
+              <div class="security-ear-hint">
+                Tap <strong>Right Ear</strong> on physical ESP32 to Approve, or <strong>Left Ear</strong> to Deny.
+              </div>
+            </div>
+
+            <div class="security-buttons-row">
+              <button type="button" class="btn-deny" id="btn-deny-2fa">
+                <span>Deny Action</span>
+              </button>
+              <button type="button" class="btn-approve" id="btn-approve-2fa">
+                <span>Approve Action</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Task Input Bar & Push-to-Talk -->
+          <div class="task-bar-wrapper">
+            <div class="task-input-row">
+              <input type="text" id="task-input" class="task-text-input" placeholder="Give Hermes a task (e.g. 'List files in my folder', 'Check system status')..." />
+              <button type="button" class="btn-ptt" id="btn-ptt" title="Push-to-Talk (Hold or click to speak)">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                  <line x1="12" y1="19" x2="12" y2="22"></line>
+                </svg>
+              </button>
+              <button type="button" class="btn-send" id="btn-send" title="Send Task">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <line x1="22" y1="2" x2="11" y2="13"></line>
+                  <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                </svg>
+              </button>
+            </div>
+
+            <div class="mic-source-row" id="mic-source-row">
+              <span class="mic-source-label">Mic Source:</span>
+              <div class="mic-source-toggle" id="mic-source-toggle" role="group" aria-label="Mic Source">
+                <button type="button" class="mic-source-btn active" data-mic-source="auto">Auto</button>
+                <button type="button" class="mic-source-btn" data-mic-source="phone">Phone Mic</button>
+                <button type="button" class="mic-source-btn" data-mic-source="esp32">ESP32 Mic</button>
+              </div>
+              <span class="mic-source-hint" id="mic-source-hint">Auto → Phone Mic</span>
+            </div>
+
+            <div class="task-chips-row">
+              <span class="task-suggestion">List files in workspace</span>
+              <span class="task-suggestion">Check system CPU and memory</span>
+              <span class="task-suggestion">What is the date and time?</span>
+              <span class="task-suggestion">Create a test file named test_lobo.txt</span>
+              <span class="task-suggestion">Delete test_lobo.txt (Tests 2FA)</span>
+            </div>
+          </div>
+
+          <!-- Live Transcript & Activity Feed -->
+          <div class="pet-card activity-card">
+            <div class="card-title-row">
+              <span class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="4 17 10 11 4 5"></polyline>
+                  <line x1="12" y1="19" x2="20" y2="19"></line>
+                </svg>
+                Live Transcript &amp; Event Stream
+              </span>
+              <button type="button" class="chip-btn" id="btn-clear-feed" style="font-size: 10px;">Clear Feed</button>
+            </div>
+
+            <div class="activity-feed" id="activity-feed">
+              <div class="activity-item notice">
+                <div class="activity-item-header"><span>SYSTEM</span><span>READY</span></div>
+                <div>LOBO Agentic Mode ready. Laptop-run Hermes + Kokoro 24 kHz TTS active.</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Windows Dynamic Island Quick Entry Banner inside Agentic Mode -->
+          <div class="pet-card" id="agentic-island-banner" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px;">
+            <div>
+              <div style="font-size: 13px; font-weight: 700; color: #09090b;">Windows Dynamic Island (Live Preview on Linux)</div>
+              <div style="font-size: 11px; color: #71717a; margin-top: 2px;">Customize Windows notch geometry, mini Robot Face, opacity, and live :8765 sync.</div>
+            </div>
+            <button type="button" class="chip-btn" id="btn-jump-to-island" style="padding: 8px 14px; font-weight: 600; background: #09090b; color: #fff; white-space: nowrap;">Open Island Customizer →</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: ISLAND (Windows Dynamic Island Customizer + Live Preview on Linux) -->
+    <section class="tab-panel" id="tab-island">
+      <div class="pet-card" style="margin-bottom: 20px;">
+        <div class="card-title-row">
+          <span class="card-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="4" width="20" height="7" rx="3.5"></rect>
+            </svg>
+            Windows Dynamic Island (Live Preview on Linux)
+          </span>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span class="card-badge" id="island-sync-badge">LIVE :8765 SYNC</span>
+            <button type="button" id="btn-island-test" class="chip-btn" style="padding: 6px 12px; font-weight: 600; background: #09090b; color: #fff;">Test Notification / Expand</button>
+          </div>
+        </div>
+
+        <!-- Simulated Windows Desktop Top Bezel Stage -->
+        <div class="island-preview-stage" id="island-preview-stage">
+          <div class="island-stage-meta">
+            <span>Windows Desktop Preview</span>
+            <span id="island-stage-flags">Top-Center · Normal · Always-on-Top</span>
+          </div>
+          <div class="island-preview-track" id="island-preview-track">
+            <div class="island-preview-pill" id="island-preview-pill" title="Hover or click to preview expanded Island">
+              <div class="island-preview-compact-row">
+                <div class="island-preview-eyes" id="island-preview-eyes">
+                  <span class="eye"></span>
+                  <span class="eye"></span>
+                </div>
+                <span class="island-preview-ticker" id="island-preview-ticker">LOBO · Ready</span>
+                <span class="island-preview-wave" id="island-preview-wave">
+                  <i></i><i></i><i></i><i></i>
+                </span>
+              </div>
+              <div class="island-preview-expanded-body" id="island-preview-expanded-body">
+                <div class="island-exp-transcript" id="island-exp-transcript">"Hey LOBO, check my calendar for today"</div>
+                <div class="island-exp-media" id="island-exp-media">
+                  <span>♫ Now Playing · LOBO Synth Mix</span>
+                  <span class="island-exp-media-btns">◀◀ &nbsp; ▶ &nbsp; ▶▶</span>
+                </div>
+                <div class="island-exp-2fa" id="island-exp-2fa">
+                  <span style="font-size: 11px; color: #fca5a5;">Tier-3 2FA Approval Required</span>
+                  <div style="display: flex; gap: 6px;">
+                    <span class="island-2fa-chip deny">Deny</span>
+                    <span class="island-2fa-chip allow">Allow</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-grid">
+        <!-- 1. Status & Toggle + 2. Layout & Position -->
+        <div class="pet-card">
+          <div class="card-title-row">
+            <span class="card-title">Status, Layout &amp; Position</span>
+            <span class="card-badge">WINDOW &amp; GEOMETRY</span>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 12px; font-size: 12px;">
+            <label class="island-check-row">
+              <input type="checkbox" id="island-enabled" checked />
+              <span><strong>Enable Windows Dynamic Island</strong> (show floating notch overlay)</span>
+            </label>
+            <label class="island-check-row">
+              <input type="checkbox" id="island-always-on-top" checked />
+              <span><strong>Always on Top</strong> (keep notch above full-screen windows)</span>
+            </label>
+            <label class="island-check-row">
+              <input type="checkbox" id="island-click-through" checked />
+              <span><strong>Click-through when idle</strong> (transparent mouse pass-through around pill)</span>
+            </label>
+
+            <div class="form-row">
+              <div class="form-group" style="flex: 1;">
+                <label class="form-label" for="island-position">Position</label>
+                <select id="island-position" class="form-select">
+                  <option value="top-center">Top-Center</option>
+                  <option value="top-left">Top-Left</option>
+                  <option value="top-right">Top-Right</option>
+                </select>
+              </div>
+              <div class="form-group" style="flex: 1;">
+                <label class="form-label" for="island-size-preset">Size Preset</label>
+                <select id="island-size-preset" class="form-select">
+                  <option value="compact">Compact</option>
+                  <option value="normal" selected>Normal</option>
+                  <option value="wide">Wide</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group" style="flex: 1;">
+                <label class="form-label" for="island-top-margin">Top Margin Offset: <span id="island-top-margin-val">10</span> px</label>
+                <input type="range" id="island-top-margin" min="0" max="60" step="1" value="10" />
+              </div>
+              <div class="form-group" style="flex: 1;">
+                <label class="form-label" for="island-corner-radius">Corner Radius: <span id="island-corner-radius-val">20</span> px</label>
+                <input type="range" id="island-corner-radius" min="6" max="32" step="1" value="20" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. Visual Style + 4. Smart Features -->
+        <div class="pet-card">
+          <div class="card-title-row">
+            <span class="card-title">Visual Style &amp; Smart Features</span>
+            <span class="card-badge">LIVE THEME &amp; WIDGETS</span>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 12px; font-size: 12px;">
+            <div class="form-row" style="align-items: center;">
+              <div class="form-group" style="flex: 1;">
+                <label class="form-label" for="island-opacity">Background Opacity: <span id="island-opacity-val">96%</span></label>
+                <input type="range" id="island-opacity" min="0.40" max="1.00" step="0.02" value="0.96" />
+              </div>
+              <div class="form-group" style="width: 120px;">
+                <label class="form-label" for="island-accent-color">Accent Color</label>
+                <div style="display: flex; align-items: center; gap: 6px;">
+                  <input type="color" id="island-accent-color" value="#38bdf8" style="width: 40px; height: 32px; border: 1px solid var(--petbot-border); border-radius: 6px; padding: 2px; cursor: pointer;" />
+                  <span id="island-accent-hex" style="font-family: var(--font-mono); font-size: 11px;">#38bdf8</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group" style="flex: 1;">
+                <label class="form-label" for="island-auto-collapse">Auto-Collapse Timer: <span id="island-auto-collapse-val">3.0s</span></label>
+                <input type="range" id="island-auto-collapse" min="0.5" max="12.0" step="0.5" value="3.0" />
+              </div>
+            </div>
+
+            <label class="island-check-row">
+              <input type="checkbox" id="island-glow-border" checked />
+              <span><strong>Glow / Accent Border</strong> around notch</span>
+            </label>
+            <label class="island-check-row">
+              <input type="checkbox" id="island-show-mini-face" checked />
+              <span><strong>Show Live Mini Robot Face</strong> inside the notch</span>
+            </label>
+            <label class="island-check-row">
+              <input type="checkbox" id="island-hover-expand" checked />
+              <span><strong>Hover-to-Expand</strong> notch on cursor hover</span>
+            </label>
+            <label class="island-check-row">
+              <input type="checkbox" id="island-show-voice" checked />
+              <span><strong>Show Live Voice Waveform &amp; Transcript Preview</strong></span>
+            </label>
+            <label class="island-check-row">
+              <input type="checkbox" id="island-show-media" checked />
+              <span><strong>Show Media / Music Controls Pill</strong></span>
+            </label>
+            <label class="island-check-row">
+              <input type="checkbox" id="island-show-2fa" checked />
+              <span><strong>Show Tier-3 2FA Allow / Deny Buttons</strong> directly inside Island</span>
+            </label>
+
+            <div class="form-row" style="margin-top: 4px;">
+              <button type="button" id="btn-save-island" class="chip-btn" style="flex: 1; padding: 10px; font-weight: 600; background: #09090b; color: #fff;">Save &amp; Broadcast to Windows Island</button>
+              <button type="button" id="btn-reset-island" class="chip-btn" style="padding: 10px 14px;">Reset</button>
+            </div>
+            <div id="island-status-msg" class="status-msg-box"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: WIDGETS & AUTOMATIONS (100% Laptop Execution + JSON Streaming to ESP32) -->
+    <section class="tab-panel" id="tab-widgets">
+      <div class="studio-layout">
+        <!-- Left Col: Build Widget with Hermes + Laptop Widget List -->
+        <div style="display: flex; flex-direction: column; gap: 20px;">
+          <div class="pet-card">
+            <div class="card-title-row">
+              <span class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+                  <line x1="3" y1="9" x2="21" y2="9"></line>
+                  <line x1="9" y1="21" x2="9" y2="9"></line>
+                </svg>
+                Build Widget with Hermes
+              </span>
+              <span class="card-badge">LAPTOP PYTHON → TFT JSON</span>
+            </div>
+
+            <div style="margin-bottom: 10px;">
+              <span style="font-size: 11px; color: #71717a; font-weight: 500;">Example Prompts:</span>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px;">
+                <button type="button" class="chip-btn preset-btn" data-prompt="Create a live stock candlestick chart widget for AAPL with green/red OHLC bars and current price">AAPL Candlesticks</button>
+                <button type="button" class="chip-btn preset-btn" data-prompt="Build a laptop CPU and RAM usage bar chart widget refreshed every 5 seconds">System Bars</button>
+                <button type="button" class="chip-btn preset-btn" data-prompt="Create a live Bitcoin USD price tracker widget with recent trend bars">BTC Tracker</button>
+                <button type="button" class="chip-btn preset-btn" data-prompt="Build a clean dark digital clock and date card widget">Digital Clock</button>
+              </div>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 12px; font-size: 12px;">
+              <div class="form-group">
+                <label class="form-label" for="input-widget-prompt">Describe Your Custom Widget</label>
+                <textarea id="input-widget-prompt" class="form-input" rows="3" placeholder="e.g. Create a live stock candlestick chart widget for AAPL..."></textarea>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="select-widget-refresh">Laptop Refresh Interval</label>
+                <select id="select-widget-refresh" class="form-select">
+                  <option value="5">Every 5 seconds</option>
+                  <option value="15">Every 15 seconds</option>
+                  <option value="30" selected>Every 30 seconds</option>
+                  <option value="60">Every 1 minute</option>
+                  <option value="300">Every 5 minutes</option>
+                </select>
+              </div>
+
+              <div class="form-row">
+                <button type="button" id="btn-generate-widget" class="chip-btn" style="flex: 1; padding: 10px; background: #09090b; color: #fff; font-weight: 600;">Build Widget with Hermes</button>
+                <button type="button" id="btn-clear-widget-screen" class="chip-btn" style="padding: 10px; font-weight: 600;">Show Robot Face</button>
+              </div>
+
+              <div id="widget-status-msg" class="status-msg-box"></div>
+            </div>
+          </div>
+
+          <!-- Saved Laptop Custom Widgets -->
+          <div class="pet-card">
+            <div class="card-title-row">
+              <span class="card-title">Laptop Custom Widgets (data/custom_widgets/)</span>
+              <span class="card-badge" id="widgets-count-badge">0 Saved</span>
+            </div>
+            <div id="saved-widgets-container" style="display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow-y: auto;">
+              <!-- Dynamically populated from GET /api/widgets -->
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Col: 160x128 Primitive Canvas Preview + Laptop Automation Scheduler -->
+        <div style="display: flex; flex-direction: column; gap: 20px;">
+          <div class="pet-card">
+            <div class="card-title-row">
+              <span class="card-title">ST7735 160×128 JSON Primitive Stream Preview</span>
+              <span class="card-badge" id="preview-active-badge">LIVE PRIMITIVES</span>
+            </div>
+
+            <div class="widget-preview-box">
+              <canvas id="widget-preview-canvas" width="160" height="128" class="widget-tft-screen"></canvas>
+              <span style="font-size: 11px; color: #71717a;">Exact 160×128 JSON draw primitives (rect, fill_rect, line, candle, bar, text) streamed from Laptop</span>
+            </div>
+          </div>
+
+          <!-- Laptop Autonomous Automation Scheduler -->
+          <div class="pet-card">
+            <div class="card-title-row">
+              <span class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path>
+                </svg>
+                Laptop Automations &amp; Scheduler
+              </span>
+              <span class="card-badge">100% LAPTOP RUN</span>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 12px; font-size: 12px;">
+              <div class="form-group">
+                <label class="form-label" for="input-auto-prompt">Create Custom Automation with Hermes</label>
+                <div class="form-row">
+                  <input type="text" id="input-auto-prompt" class="form-input" style="flex: 1;" placeholder="e.g. Every day at 9 AM check my inbox for internship emails and read them aloud" />
+                  <button type="button" id="btn-generate-automation" class="chip-btn" style="padding: 8px 14px; background: #09090b; color: #fff; font-weight: 600;">Build Job</button>
+                </div>
+              </div>
+
+              <div id="auto-status-msg" class="status-msg-box"></div>
+
+              <!-- Scheduled & Built-in Template Jobs -->
+              <div id="saved-automations-container" style="display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto;">
+                <!-- Populated from GET /api/automations (3 built-in templates + custom Hermes jobs) -->
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SD FILES (MicroSD Card Pocket Vault - All File Types */*) -->
+    <section class="tab-panel" id="tab-sd">
+      <div class="pet-card">
+        <div class="card-title-row">
+          <span class="card-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"></path>
+            </svg>
+            MicroSD Card Pocket Vault (All File Types)
+          </span>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" id="btn-sync-sd-esp32" class="chip-btn" style="font-size: 11px; background: #0284c7; color: #fff; font-weight: 600;">Sync to ESP32 SD</button>
+            <span class="card-badge">FAT32 SPI (GPIO 38-41)</span>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 16px;">
+          <div class="vault-dropzone" id="vault-dropzone">
+            <input type="file" id="vault-file-input" style="display: none;" multiple accept="*/*" />
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#71717a" stroke-width="2" style="margin-bottom: 8px;">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="17 8 12 3 7 8"></polyline>
+              <line x1="12" y1="3" x2="12" y2="15"></line>
+            </svg>
+            <div style="font-weight: 600; font-size: 13px;">Drag &amp; Drop any file here, or click to upload</div>
+            <div style="font-size: 11px; color: #71717a; margin-top: 4px;">Supports all file types (*/*)</div>
+          </div>
+
+          <div id="vault-status-msg" class="status-msg-box"></div>
+
+          <div style="overflow-x: auto;">
+            <table class="vault-table">
+              <thead>
+                <tr>
+                  <th>Filename</th>
+                  <th>Size</th>
+                  <th>Modified</th>
+                  <th>Sync Status</th>
+                  <th style="text-align: right;">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="vault-files-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="sd-editor-box" class="sd-editor-box" style="display: none;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+              <span style="font-weight: 600; font-size: 12px;" id="sd-editor-title">Editing: filename.txt</span>
+              <div style="display: flex; gap: 6px;">
+                <button type="button" id="btn-save-sd-file" class="chip-btn" style="background: #09090b; color: #fff; font-size: 11px; font-weight: 600;">Save File</button>
+                <button type="button" id="btn-close-sd-editor" class="chip-btn" style="font-size: 11px;">Close</button>
+              </div>
+            </div>
+            <textarea id="sd-editor-content" class="sd-editor-textarea" placeholder="File content..."></textarea>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS (Dedicated Gear Tab: Hermes Provider + Kokoro v1.0 Only) -->
+    <section class="tab-panel" id="tab-settings">
+      <div class="settings-grid">
+        <!-- Left Col: Hermes LLM Provider & Live Models -->
+        <div style="display: flex; flex-direction: column; gap: 20px;">
+          <div class="pet-card">
+            <div class="card-title-row">
+              <span class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 2a8 8 0 0 0-8 8c0 3.37 2.08 6.25 5 7.42V20a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2v-2.58c2.92-1.17 5-4.05 5-7.42a8 8 0 0 0-8-8z"></path>
+                </svg>
+                Hermes LLM Provider &amp; Model
+              </span>
+              <span class="provider-badge-pill active" id="current-provider-badge">ZAI</span>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 12px; font-size: 12px;">
+              <div class="form-group">
+                <label class="form-label" for="select-provider">Provider</label>
+                <select id="select-provider" class="form-select">
+                  <option value="zai">Z.ai (Free Tier - glm-4.7-flash)</option>
+                  <option value="gemini">Google Gemini (Active 2026 API - gemini-3.8-flash)</option>
+                  <option value="openrouter">OpenRouter (Multi-Model Gateway)</option>
+                </select>
+              </div>
+
+              <div class="form-group">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <label class="form-label" for="select-model">Model</label>
+                  <button type="button" class="chip-btn" id="btn-refresh-models" style="font-size: 10px; padding: 2px 8px;">Fetch Live Models</button>
+                </div>
+                <select id="select-model" class="form-select"></select>
+                <input type="text" id="input-custom-model" class="form-input form-input-mono" placeholder="Or type custom model name..." style="margin-top: 4px;" />
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="input-api-key">API Key (Isolated per Provider)</label>
+                <div class="form-row">
+                  <input type="password" id="input-api-key" class="form-input form-input-mono" placeholder="Enter API key for selected provider..." style="flex: 1;" />
+                  <button type="button" class="chip-btn" id="btn-toggle-key-vis" style="font-size: 10px; padding: 6px 10px;">Show</button>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="input-base-url">Base URL (OpenAI-compatible)</label>
+                <input type="text" id="input-base-url" class="form-input form-input-mono" placeholder="Canonical provider Base URL" />
+              </div>
+
+              <div class="form-row" style="margin-top: 4px;">
+                <button type="button" id="btn-test-connection" class="chip-btn" style="flex: 1; padding: 8px; font-weight: 600;">Test API Key</button>
+                <button type="button" id="btn-save-llm-config" class="chip-btn" style="flex: 1; padding: 8px; font-weight: 600; background: #09090b; color: #ffffff;">Save to .env &amp; Hot-Reload</button>
+              </div>
+
+              <div id="llm-status-msg" class="status-msg-box"></div>
+            </div>
+          </div>
+
+          <!-- Connection Mode & Robot Wi-Fi Card -->
+          <div class="pet-card">
+            <div class="card-title-row">
+              <span class="card-title">Connection Mode &amp; Robot Wi-Fi</span>
+              <span class="card-badge" id="connection-mode-badge">LAPTOP MODE</span>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 10px; font-size: 12px;">
+              <div class="form-group">
+                <label class="form-label" for="select-connection-mode">Brain Runtime Mode</label>
+                <select id="select-connection-mode" class="form-select">
+                  <option value="laptop_brain">Laptop / Desktop Brain (Python + Hermes + Kokoro)</option>
+                  <option value="phone_direct">Standalone Phone Mode (Android Little Hermes Direct)</option>
+                </select>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="select-mic-source">Mic Source (Push-to-Talk)</label>
+                <select id="select-mic-source" class="form-select">
+                  <option value="auto">Auto (Phone Mic when ESP32 offline, ESP32 Mic when online)</option>
+                  <option value="phone">Phone Mic (Force built-in Android SpeechRecognizer)</option>
+                  <option value="esp32">ESP32 Mic (Hardware INMP441 Push-to-Talk)</option>
+                </select>
+              </div>
+
+              <div class="form-group" id="group-brain-host">
+                <label class="form-label" for="input-brain-host">Brain Host IP (Laptop Mode)</label>
+                <div style="display: flex; gap: 8px;">
+                  <input type="text" id="input-brain-host" class="form-input form-input-mono" placeholder="e.g. 192.168.43.10 or localhost" style="flex: 1;" />
+                  <button type="button" id="btn-save-connection-mode" class="chip-btn" style="padding: 6px 12px; font-weight: 600; background: #09090b; color: #fff;">Apply</button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <button type="button" id="btn-open-wifi-modal" class="chip-btn" style="flex: 1; padding: 8px; font-weight: 600;">Robot Wi-Fi Setup (LOBO-SETUP)</button>
+                <button type="button" id="btn-overlay-permission" class="chip-btn" style="padding: 8px; display: none;">App Overlay Permission</button>
+              </div>
+
+              <div style="display: flex; gap: 8px;">
+                <input type="text" id="input-ws-url" value="" placeholder="ws://host:8765" style="flex: 1; padding: 6px 12px; border: 1px solid var(--petbot-border); border-radius: 8px; font-family: var(--font-mono); font-size: 11px;" />
+                <button type="button" id="btn-connect-ws" class="chip-btn" style="padding: 6px 12px; font-weight: 600;">Connect</button>
+              </div>
+
+              <div style="background: #f4f4f5; padding: 10px 12px; border-radius: 8px; display: flex; flex-direction: column; gap: 6px; font-size: 11px;">
+                <div style="display: flex; justify-content: space-between;">
+                  <span style="color: #71717a;">Web UI / REST API:</span>
+                  <span id="gateway-http-display" style="font-family: var(--font-mono); font-weight: 600;">http://localhost:8080</span>
+                </div>
+                <div style="display: flex; justify-content: space-between;">
+                  <span style="color: #71717a;">BrainBus UI WebSocket:</span>
+                  <span style="font-family: var(--font-mono); font-weight: 600;">port 8765</span>
+                </div>
+                <div style="display: flex; justify-content: space-between;">
+                  <span style="color: #71717a;">ESP32 Auto-Discovery / PB:</span>
+                  <span style="font-family: var(--font-mono); font-weight: 600;">UDP 8444 / WS 8443</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Col: Kokoro v1.0 Only Speech & 24kHz WAV Preview -->
+        <div style="display: flex; flex-direction: column; gap: 20px;">
+          <div class="pet-card">
+            <div class="card-title-row">
+              <span class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                  <line x1="12" y1="19" x2="12" y2="22"></line>
+                </svg>
+                Kokoro ONNX v1.0 Neural Voice
+              </span>
+              <span class="card-badge" style="color: #16a34a;">24 KHZ WAV</span>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 14px; font-size: 12px;">
+              <div style="background: #f4f4f5; padding: 8px 12px; border-radius: 8px; display: flex; justify-content: space-between; align-items: center;">
+                <span style="color: #52525b;">Active Voice Engine:</span>
+                <span style="font-family: var(--font-mono); font-weight: 600; color: #16a34a;">Kokoro ONNX v1.0 (Local 24 kHz)</span>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="select-tts-lang">Supported Language (Kokoro v1.0)</label>
+                <select id="select-tts-lang" class="form-select"></select>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="select-tts-voice">Kokoro Speaker Voice</label>
+                <select id="select-tts-voice" class="form-select"></select>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="input-preview-text">Test Phrase</label>
+                <div class="form-row">
+                  <input type="text" id="input-preview-text" class="form-input" value="Hello! I am LOBO speaking clearly with Kokoro neural audio." style="flex: 1;" />
+                  <button type="button" id="btn-test-voice" class="chip-btn" style="padding: 8px 14px; font-weight: 600; background: #09090b; color: #fff;">Test Voice</button>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label">Live 24 kHz Spoken Audio Output</label>
+                <audio id="audio-player" controls style="width: 100%; border-radius: 8px;"></audio>
+                <label style="display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 11px; color: #52525b;">
+                  <input type="checkbox" id="check-auto-play-audio" checked />
+                  Automatically play clean 24 kHz Kokoro audio when Hermes replies
+                </label>
+              </div>
+
+              <div class="form-row">
+                <button type="button" id="btn-save-voice-config" class="chip-btn" style="flex: 1; padding: 10px; font-weight: 600; background: #09090b; color: #fff;">Save Voice Settings</button>
+              </div>
+              <div id="voice-status-msg" class="status-msg-box"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Robot Wi-Fi Setup Modal (SoftAP LOBO-SETUP -> http://192.168.4.1/wifi) -->
+  <div id="wifi-setup-modal" class="lobo-modal-backdrop" style="display: none;">
+    <div class="lobo-modal-card">
+      <div class="card-title-row">
+        <span class="card-title">Robot Wi-Fi Setup (Zero-Reflash NVS)</span>
+        <button type="button" id="btn-close-wifi-modal" class="chip-btn">✕</button>
+      </div>
+      <p style="font-size: 12px; color: #52525b; margin: 0 0 12px; line-height: 1.45;">
+        Hold both robot ears for 5s (or wait 15s on boot if Wi-Fi isn't reachable) until the screen shows
+        <code>LOBO-SETUP 192.168.4.1</code>, connect your phone/laptop to Wi-Fi <strong>LOBO-SETUP</strong>, then enter your Hotspot details below:
+      </p>
+      <div style="display: flex; flex-direction: column; gap: 10px; font-size: 12px;">
+        <div class="form-group">
+          <label class="form-label" for="input-robot-wifi-ssid">2.4 GHz Hotspot / Wi-Fi SSID</label>
+          <input type="text" id="input-robot-wifi-ssid" class="form-input" placeholder="e.g. MyPhoneHotspot" />
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="input-robot-wifi-pass">Hotspot Password</label>
+          <input type="password" id="input-robot-wifi-pass" class="form-input" placeholder="Hotspot Wi-Fi password" />
+        </div>
+        <div class="form-row">
+          <button type="button" id="btn-send-robot-wifi" class="chip-btn" style="flex: 1; padding: 10px; background: #09090b; color: #fff; font-weight: 600;">Save to Robot (192.168.4.1)</button>
+        </div>
+        <div id="wifi-setup-status" class="status-msg-box"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

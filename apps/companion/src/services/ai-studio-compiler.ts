@@ -13,6 +13,8 @@ import {
   type Action,
 } from "@petbot/widget-schema";
 
+import { robotConnection } from "./robot-connection.js";
+import { generateRawGeminiText, getSavedAiApiKey } from "./gemini-voice-client.js";
 import type { ChatMessage } from "../store/usePetBotStore.js";
 
 export interface GenerateWidgetResult {
@@ -26,14 +28,15 @@ export interface GenerateWidgetResult {
 /**
  * System prompt schema instructions used when forwarding prompts to cloud LLMs
  */
-export const STUDIO_AI_SYSTEM_PROMPT = `You are the PetBot Magic Studio AI Co-Designer.
-Your role is to translate user natural language requests into valid PetBot WidgetPackage JSON objects.
+export const STUDIO_AI_SYSTEM_PROMPT = `You are the Lobo Screen Builder Engine.
+Your role is to translate user natural language requests into valid WidgetPackage JSON objects.
 Rules:
 1. Target screen: 160x128 landscape pixels (x: 0..159, y: 0..127, w: 1..160, h: 1..128).
 2. The user is a consumer who must never see code, node graphs, or technical JSON.
-3. Use UI nodes: Container, Text, ProgressBar, Sparkline, Icon, PetExpression, List.
-4. Triggers: ON_TOUCH_TAP, ON_TOUCH_DOUBLE_TAP, ON_TOUCH_LONG_PRESS, ON_TOUCH_PETTING, ON_TIMER_TICK, ON_LOAD.
-5. Actions: MUTATE_STATE (SET, INCREMENT, DECREMENT, TOGGLE), PLAY_SOUND (CHIRP, PURR, SUCCESS, WARNING, TICK, BEEP), SET_EXPRESSION (IDLE, HAPPY, CURIOUS, SLEEPY, FOCUSED, SPEAKING, LISTENING, ALERT), EMIT_HARNESS_RPC.
+3. Use pure monochrome black & white UI (#000000, #FFFFFF, and clean grayscale steps #141414, #27272A, #71717A, #E4E4E7). Never embed PetExpression eyes inside utility widgets.
+4. Use UI nodes: Container, Text, ProgressBar, Sparkline, List.
+5. Triggers: ON_TOUCH_TAP, ON_TOUCH_DOUBLE_TAP, ON_TOUCH_LONG_PRESS, ON_TIMER_TICK, ON_LOAD.
+6. Actions: MUTATE_STATE (SET, INCREMENT, DECREMENT, TOGGLE), PLAY_SOUND (CHIRP, SUCCESS, WARNING, TICK, BEEP), EMIT_HARNESS_RPC.
 Output ONLY valid JSON matching WidgetPackageSchema with no markdown backticks or explanation.`;
 
 export class AiStudioCompiler {
@@ -63,25 +66,23 @@ export class AiStudioCompiler {
     const trimmed = prompt.trim();
     const startTime = performance.now();
 
-    // 1. Attempt Cloud LLM Structured Generation if available
-    if (typeof window !== "undefined" && window.location?.origin) {
-      try {
-        const cloudResult = await this.tryCloudGeneration(trimmed, currentWidget, chatHistory);
-        if (cloudResult) {
-          const validated = WidgetPackageSchema.parse(cloudResult.widget);
-          const bytecode = compileWidgetToBytecode(validated);
-          const duration = performance.now() - startTime;
-          return {
-            widget: validated,
-            replyExplanation: cloudResult.explanation || this.summarizeWidgetForUser(validated),
-            bytecode,
-            compilationTimeMs: Math.round(duration * 10) / 10,
-            modeUsed: "cloud-llm",
-          };
-        }
-      } catch {
-        // Fall back to instant local intent engine
+    // 1. Attempt Cloud LLM Structured Generation via Gemini API key or active Desktop Harness
+    try {
+      const cloudResult = await this.tryCloudGeneration(trimmed, currentWidget, chatHistory);
+      if (cloudResult) {
+        const validated = WidgetPackageSchema.parse(cloudResult.widget);
+        const bytecode = compileWidgetToBytecode(validated);
+        const duration = performance.now() - startTime;
+        return {
+          widget: validated,
+          replyExplanation: cloudResult.explanation || this.summarizeWidgetForUser(validated),
+          bytecode,
+          compilationTimeMs: Math.round(duration * 10) / 10,
+          modeUsed: "cloud-llm",
+        };
       }
+    } catch {
+      // Fall back to instant local intent engine
     }
 
     // 2. Instant Smart Local Intent Engine (Zero-Latency Offline Fallback)
@@ -128,37 +129,70 @@ export class AiStudioCompiler {
     currentWidget?: WidgetPackage,
     chatHistory?: ChatMessage[]
   ): Promise<{ widget: unknown; explanation?: string } | null> {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3500); // 3.5s fast timeout
-
-    try {
-      const response = await fetch(this.endpointUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt,
-          currentWidget,
-          chatHistory: chatHistory?.slice(-4), // Send last 4 turns for context
-          systemPrompt: STUDIO_AI_SYSTEM_PROMPT,
-        }),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) return null;
-
-      const data = await response.json();
-      if (data && data.widget) {
-        return {
-          widget: data.widget,
-          explanation: data.explanation,
-        };
+    const apiKey = getSavedAiApiKey();
+    if (apiKey) {
+      try {
+        const contextPrompt = currentWidget
+          ? `Current widget JSON:\n${JSON.stringify(currentWidget)}\n\nUser edit request: ${prompt}`
+          : prompt;
+        const raw = await generateRawGeminiText(
+          contextPrompt,
+          STUDIO_AI_SYSTEM_PROMPT,
+          apiKey,
+          true
+        );
+        if (raw) {
+          const cleaned = raw.replace(/^```(?:json)?\s*|```$/gi, "").trim();
+          const parsed = JSON.parse(cleaned);
+          const widgetCandidate = parsed?.widget ?? parsed;
+          if (widgetCandidate?.manifest && widgetCandidate?.ui) {
+            return {
+              widget: widgetCandidate,
+              explanation: typeof parsed?.explanation === "string" ? parsed.explanation : undefined,
+            };
+          }
+        }
+      } catch {
+        // fallback below
       }
-      return null;
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timeout);
     }
+
+    const desktopEp = robotConnection.getDesktopHarnessEndpoint();
+    if (desktopEp.connected && desktopEp.host) {
+      try {
+        const httpUrl = `http://${desktopEp.host}:8787${this.endpointUrl}`;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3500);
+        try {
+          const response = await fetch(httpUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              prompt,
+              currentWidget,
+              chatHistory: chatHistory?.slice(-4),
+              systemPrompt: STUDIO_AI_SYSTEM_PROMPT,
+            }),
+            signal: controller.signal,
+          });
+          if (response.ok) {
+            const data = await response.json();
+            if (data && data.widget) {
+              return {
+                widget: data.widget,
+                explanation: data.explanation ?? data.assistantSummary,
+              };
+            }
+          }
+        } finally {
+          clearTimeout(timeout);
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    return null;
   }
 
   // ============================================================================
@@ -174,6 +208,16 @@ export class AiStudioCompiler {
     // Check if this is an iterative refinement of an existing widget
     if (currentWidget && this.isRefinementIntent(lower)) {
       return this.refineExistingWidget(lower, currentWidget);
+    }
+
+    if (
+      lower.includes("weather") ||
+      lower.includes("forecast") ||
+      lower.includes("temp") ||
+      lower.includes("clock") ||
+      lower.includes("desk")
+    ) {
+      return this.buildWeatherDeskWidget(prompt);
     }
 
     // Otherwise, generate a fresh specialized widget
@@ -252,7 +296,21 @@ export class AiStudioCompiler {
       "bigger",
       "larger",
       "smaller",
+      "compact",
+      "padding",
       "color",
+      "clean",
+      "black",
+      "white",
+      "dark",
+      "light",
+      "invert",
+      "oled",
+      "paper",
+      "monochrome",
+      "battery",
+      "show",
+      "hide",
       "green",
       "cyan",
       "pink",
@@ -314,32 +372,61 @@ export class AiStudioCompiler {
       });
     }
 
-    // 2. Color adjustments ("change color to pink / emerald / amber / cyan")
-    let targetColor: string | null = null;
-    if (lower.includes("pink") || lower.includes("rose") || lower.includes("magenta")) {
-      targetColor = "#FF4B82";
-    } else if (lower.includes("green") || lower.includes("emerald") || lower.includes("lime")) {
-      targetColor = "#50FA7B";
-    } else if (lower.includes("cyan") || lower.includes("blue") || lower.includes("ice")) {
-      targetColor = "#00F0FF";
-    } else if (lower.includes("orange") || lower.includes("amber") || lower.includes("fire")) {
-      targetColor = "#FF4D2E";
-    } else if (lower.includes("purple") || lower.includes("violet")) {
-      targetColor = "#BD93F9";
-    } else if (lower.includes("yellow") || lower.includes("gold")) {
-      targetColor = "#F1FA8C";
-    }
+    // 2. Crisp Monochrome polarity & compact padding refinements
+    const wantMonochrome = lower.includes("monochrome") || (lower.includes("black") && lower.includes("white"));
+    const wantDark = wantMonochrome || lower.includes("dark") || lower.includes("black") || lower.includes("oled");
+    const wantLight = !wantDark && (lower.includes("light") || lower.includes("white") || lower.includes("paper"));
+    if (wantDark || wantLight) {
+      const bg = wantDark ? "#000000" : "#FFFFFF";
+      const fg = wantDark ? "#FFFFFF" : "#111111";
+      const muted = wantDark ? "#A1A1AA" : "#52525B";
+      const track = wantDark ? "#27272A" : "#E4E4E7";
 
-    if (targetColor) {
+      if (refined.ui.type === "Container") {
+        (refined.ui as ContainerNode).backgroundColor = bg;
+      }
       this.transformNodes(refined.ui, (node) => {
         if (node.type === "ProgressBar") {
-          (node as ProgressBarNode).fgColor = targetColor!;
-        } else if (node.type === "Text" && (node as TextNode).color !== "#F4F5F8") {
-          (node as TextNode).color = targetColor!;
+          (node as ProgressBarNode).fgColor = fg;
+          (node as ProgressBarNode).bgColor = track;
+        } else if (node.type === "Text") {
+          (node as TextNode).color = (node as TextNode).fontSize === "sm" ? muted : fg;
         } else if (node.type === "Sparkline" || node.type === "Icon") {
-          (node as any).color = targetColor!;
+          (node as any).color = fg;
         }
       });
+    }
+
+    if (lower.includes("padding") || lower.includes("compact")) {
+      if (refined.ui.type === "Container" && (refined.ui as ContainerNode).children) {
+        for (const child of (refined.ui as ContainerNode).children!) {
+          child.x = Math.max(2, child.x - 4);
+          child.w = Math.min(156 - child.x, child.w + 8);
+        }
+      }
+    }
+
+    if (lower.includes("battery")) {
+      if (refined.ui.type === "Container") {
+        const root = refined.ui as ContainerNode;
+        root.children = root.children ?? [];
+        const hasBattery = root.children.some(
+          (c) => c.type === "Text" && (c as TextNode).text.toLowerCase().includes("bat")
+        );
+        if (!hasBattery) {
+          root.children.push({
+            type: "Text",
+            x: 110,
+            y: 4,
+            w: 44,
+            h: 12,
+            text: "BAT OK",
+            fontSize: "sm",
+            color: root.backgroundColor === "#000000" ? "#A1A1AA" : "#52525B",
+            align: "right",
+          });
+        }
+      }
     }
 
     // 3. Goal adjustment ("increase goal to 12")
@@ -436,7 +523,7 @@ export class AiStudioCompiler {
         id: `widget-hydration-${Date.now().toString(36)}`,
         name: "Hydration Dock",
         version: "1.0.0",
-        author: "Magic Studio",
+        author: "Lobo Studio",
         iconId: 2, // Water drop
         refreshIntervalMs: 1000,
         requiresAgenticMode: false,
@@ -457,38 +544,40 @@ export class AiStudioCompiler {
           {
             type: "Text",
             x: 8,
-            y: 6,
+            y: 8,
             w: 144,
             h: 16,
             text: "HYDRATION DOCK",
+            fontSize: "sm",
+            color: "#71717A",
+            align: "center",
+          },
+          {
+            type: "Text",
+            x: 8,
+            y: 32,
+            w: 144,
+            h: 34,
+            text: "{{cupsDrank}} / " + goal,
+            fontSize: "xl",
+            color: "#111111",
+            align: "center",
+          },
+          {
+            type: "Text",
+            x: 8,
+            y: 66,
+            w: 144,
+            h: 14,
+            text: "CUPS TODAY",
             fontSize: "sm",
             color: "#52525B",
             align: "center",
           },
           {
-            type: "PetExpression",
-            x: 10,
-            y: 26,
-            w: 60,
-            h: 56,
-            emotion: "HAPPY",
-            size: 50,
-          },
-          {
-            type: "Text",
-            x: 74,
-            y: 38,
-            w: 78,
-            h: 22,
-            text: "{{cupsDrank}} / " + goal + " CUPS",
-            fontSize: "md",
-            color: "#111111",
-            align: "center",
-          },
-          {
             type: "ProgressBar",
             x: 16,
-            y: 88,
+            y: 86,
             w: 128,
             h: 10,
             valueBinding: "cupsDrank",
@@ -501,10 +590,10 @@ export class AiStudioCompiler {
           {
             type: "Text",
             x: 8,
-            y: 104,
+            y: 105,
             w: 144,
             h: 16,
-            text: "Tap robot to drink",
+            text: "Tap to add +1 cup",
             fontSize: "sm",
             color: "#71717A",
             align: "center",
@@ -548,7 +637,7 @@ export class AiStudioCompiler {
         id: `widget-focus-${Date.now().toString(36)}`,
         name: "Deep Work Dock",
         version: "1.0.0",
-        author: "Magic Studio",
+        author: "Lobo Studio",
         iconId: 3, // Clock
         refreshIntervalMs: 1000,
         requiresAgenticMode: false,
@@ -569,40 +658,31 @@ export class AiStudioCompiler {
           {
             type: "Text",
             x: 8,
-            y: 6,
+            y: 10,
             w: 144,
             h: 16,
             text: "FOCUS SESSION",
             fontSize: "sm",
-            color: "#52525B",
+            color: "#71717A",
             align: "center",
           },
           {
-            type: "PetExpression",
-            x: 8,
-            y: 26,
-            w: 62,
-            h: 56,
-            emotion: "FOCUSED",
-            size: 50,
-          },
-          {
             type: "Text",
-            x: 74,
-            y: 38,
-            w: 78,
-            h: 24,
+            x: 8,
+            y: 34,
+            w: 144,
+            h: 36,
             text: "{{minutesLeft}} MIN",
-            fontSize: "lg",
+            fontSize: "xl",
             color: "#111111",
             align: "center",
           },
           {
             type: "ProgressBar",
             x: 16,
-            y: 88,
+            y: 82,
             w: 128,
-            h: 8,
+            h: 10,
             valueBinding: "minutesLeft",
             min: 0,
             max: duration,
@@ -616,7 +696,7 @@ export class AiStudioCompiler {
             y: 104,
             w: 144,
             h: 16,
-            text: "Hold to reset",
+            text: "Tap: Toggle | Hold: Reset",
             fontSize: "sm",
             color: "#71717A",
             align: "center",
@@ -650,7 +730,7 @@ export class AiStudioCompiler {
         id: `widget-meeting-${Date.now().toString(36)}`,
         name: "PC Control Dock",
         version: "1.0.0",
-        author: "Magic Studio",
+        author: "Lobo Studio",
         iconId: 4, // Zap
         refreshIntervalMs: 500,
         requiresAgenticMode: true,
@@ -671,52 +751,52 @@ export class AiStudioCompiler {
           {
             type: "Text",
             x: 8,
-            y: 6,
+            y: 8,
             w: 144,
             h: 16,
             text: "DESKTOP SHORTCUTS",
             fontSize: "sm",
-            color: "#52525B",
+            color: "#71717A",
             align: "center",
           },
           {
-            type: "PetExpression",
-            x: 8,
-            y: 26,
-            w: 60,
-            h: 72,
-            emotion: "LISTENING",
-            size: 52,
+            type: "Container",
+            x: 12,
+            y: 28,
+            w: 136,
+            h: 1,
+            backgroundColor: "#E4E4E7",
+            borderRadius: 0,
           },
           {
             type: "Text",
-            x: 72,
-            y: 32,
-            w: 82,
-            h: 18,
-            text: "TAP: Mute Mic",
+            x: 14,
+            y: 36,
+            w: 132,
+            h: 20,
+            text: "TAP       Mute Mic",
             fontSize: "sm",
             color: "#111111",
             align: "left",
           },
           {
             type: "Text",
-            x: 72,
-            y: 54,
-            w: 82,
-            h: 18,
-            text: "2x: Play/Pause",
+            x: 14,
+            y: 62,
+            w: 132,
+            h: 20,
+            text: "2x TAP    Play / Pause",
             fontSize: "sm",
             color: "#111111",
             align: "left",
           },
           {
             type: "Text",
-            x: 72,
-            y: 76,
-            w: 82,
-            h: 18,
-            text: "Hold: Lock PC",
+            x: 14,
+            y: 88,
+            w: 132,
+            h: 20,
+            text: "HOLD      Lock PC",
             fontSize: "sm",
             color: "#52525B",
             align: "left",
@@ -730,7 +810,7 @@ export class AiStudioCompiler {
             { type: "MUTATE_STATE", targetKey: "micMuted", operation: "TOGGLE" },
             {
               type: "EMIT_HARNESS_RPC",
-              actionId: "system_mute_mic",
+              actionId: "toggle_mic_mute",
               riskTier: "TIER_1_SAFE",
               payload: { device: "default_microphone" },
             },
@@ -754,7 +834,7 @@ export class AiStudioCompiler {
           actions: [
             {
               type: "EMIT_HARNESS_RPC",
-              actionId: "system_lock_screen",
+              actionId: "lock_workstation",
               riskTier: "TIER_2_WORKFLOW",
               payload: {},
             },
@@ -776,7 +856,7 @@ export class AiStudioCompiler {
         id: `widget-habit-${Date.now().toString(36)}`,
         name: widgetName,
         version: "1.0.0",
-        author: "Magic Studio",
+        author: "Lobo Studio",
         iconId: 7, // Checkmark
         refreshIntervalMs: 1000,
         requiresAgenticMode: false,
@@ -796,40 +876,31 @@ export class AiStudioCompiler {
           {
             type: "Text",
             x: 8,
-            y: 6,
+            y: 10,
             w: 144,
             h: 16,
             text: headerTitle,
             fontSize: "sm",
-            color: "#52525B",
+            color: "#71717A",
             align: "center",
           },
           {
-            type: "PetExpression",
-            x: 8,
-            y: 26,
-            w: 62,
-            h: 56,
-            emotion: "HAPPY",
-            size: 50,
-          },
-          {
             type: "Text",
-            x: 74,
-            y: 38,
-            w: 78,
-            h: 24,
+            x: 8,
+            y: 34,
+            w: 144,
+            h: 36,
             text: "{{streakDays}} DAYS",
-            fontSize: "lg",
+            fontSize: "xl",
             color: "#111111",
             align: "center",
           },
           {
             type: "ProgressBar",
             x: 16,
-            y: 88,
+            y: 84,
             w: 128,
-            h: 8,
+            h: 10,
             valueBinding: "streakDays",
             min: 0,
             max: 30,
@@ -843,7 +914,7 @@ export class AiStudioCompiler {
             y: 104,
             w: 144,
             h: 16,
-            text: "Tap robot when done!",
+            text: "Tap to +1 streak",
             fontSize: "sm",
             color: "#71717A",
             align: "center",
@@ -869,7 +940,7 @@ export class AiStudioCompiler {
         id: `widget-hud-${Date.now().toString(36)}`,
         name: "Cyber Monitor",
         version: "1.0.0",
-        author: "Magic Studio",
+        author: "Lobo Studio",
         iconId: 4,
         refreshIntervalMs: 500,
         requiresAgenticMode: true,
@@ -889,20 +960,20 @@ export class AiStudioCompiler {
         children: [
           {
             type: "Text",
-            x: 8,
-            y: 6,
-            w: 144,
+            x: 12,
+            y: 8,
+            w: 136,
             h: 16,
             text: "SYSTEM MONITOR",
             fontSize: "sm",
-            color: "#52525B",
-            align: "center",
+            color: "#71717A",
+            align: "left",
           },
           {
             type: "Sparkline",
             x: 12,
-            y: 26,
-            w: 84,
+            y: 28,
+            w: 136,
             h: 34,
             dataBinding: "cpuUsage",
             color: "#111111",
@@ -911,31 +982,33 @@ export class AiStudioCompiler {
             max: 100,
           },
           {
-            type: "PetExpression",
-            x: 100,
-            y: 24,
-            w: 52,
-            h: 44,
-            emotion: "FOCUSED",
-            size: 42,
-          },
-          {
             type: "Text",
             x: 12,
             y: 68,
-            w: 136,
+            w: 68,
             h: 18,
-            text: "CPU: {{cpuUsage}}%",
+            text: "CPU {{cpuUsage}}%",
             fontSize: "md",
             color: "#111111",
             align: "left",
           },
           {
+            type: "Text",
+            x: 80,
+            y: 68,
+            w: 68,
+            h: 18,
+            text: "{{tempC}}°C",
+            fontSize: "md",
+            color: "#52525B",
+            align: "right",
+          },
+          {
             type: "ProgressBar",
             x: 12,
-            y: 88,
+            y: 92,
             w: 136,
-            h: 7,
+            h: 8,
             valueBinding: "cpuUsage",
             min: 0,
             max: 100,
@@ -946,12 +1019,12 @@ export class AiStudioCompiler {
           {
             type: "Text",
             x: 12,
-            y: 102,
+            y: 106,
             w: 136,
-            h: 16,
-            text: "TEMP: {{tempC}}°C",
+            h: 14,
+            text: "LIVE TELEMETRY",
             fontSize: "sm",
-            color: "#52525B",
+            color: "#71717A",
             align: "left",
           },
         ],
@@ -974,7 +1047,7 @@ export class AiStudioCompiler {
         id: `widget-zen-${Date.now().toString(36)}`,
         name: "Zen Rest",
         version: "1.0.0",
-        author: "Magic Studio",
+        author: "Lobo Studio",
         iconId: 1, // Heart
         refreshIntervalMs: 1500,
         requiresAgenticMode: false,
@@ -994,41 +1067,43 @@ export class AiStudioCompiler {
           {
             type: "Text",
             x: 8,
-            y: 6,
+            y: 10,
             w: 144,
             h: 16,
             text: "BREATHE & REST",
             fontSize: "sm",
-            color: "#52525B",
+            color: "#71717A",
             align: "center",
           },
           {
-            type: "PetExpression",
-            x: 8,
-            y: 26,
-            w: 62,
-            h: 60,
-            emotion: "SLEEPY",
-            size: 52,
-          },
-          {
             type: "Text",
-            x: 74,
-            y: 44,
-            w: 78,
-            h: 22,
+            x: 8,
+            y: 42,
+            w: 144,
+            h: 28,
             text: "Inhale · Exhale",
-            fontSize: "sm",
+            fontSize: "lg",
             color: "#111111",
             align: "center",
           },
           {
             type: "Text",
             x: 8,
-            y: 102,
+            y: 78,
             w: 144,
             h: 16,
-            text: "Pet my head to purr",
+            text: "{{cycles}} cycles",
+            fontSize: "sm",
+            color: "#52525B",
+            align: "center",
+          },
+          {
+            type: "Text",
+            x: 8,
+            y: 104,
+            w: 144,
+            h: 16,
+            text: "Tap to count breath",
             fontSize: "sm",
             color: "#71717A",
             align: "center",
@@ -1061,7 +1136,7 @@ export class AiStudioCompiler {
         id: `widget-score-${Date.now().toString(36)}`,
         name: "Scoreboard",
         version: "1.0.0",
-        author: "Magic Studio",
+        author: "Lobo Studio",
         iconId: 4,
         refreshIntervalMs: 500,
         requiresAgenticMode: false,
@@ -1082,41 +1157,41 @@ export class AiStudioCompiler {
           {
             type: "Text",
             x: 8,
-            y: 6,
+            y: 10,
             w: 144,
             h: 16,
             text: "GAME SCORE",
             fontSize: "sm",
-            color: "#52525B",
+            color: "#71717A",
             align: "center",
           },
           {
             type: "Text",
             x: 8,
-            y: 26,
+            y: 36,
             w: 144,
-            h: 30,
+            h: 36,
             text: "{{scoreA}} - {{scoreB}}",
             fontSize: "xl",
             color: "#111111",
             align: "center",
           },
           {
-            type: "PetExpression",
-            x: 52,
-            y: 56,
-            w: 56,
-            h: 36,
-            emotion: "HAPPY",
-            size: 36,
+            type: "Container",
+            x: 24,
+            y: 80,
+            w: 112,
+            h: 1,
+            backgroundColor: "#E4E4E7",
+            borderRadius: 0,
           },
           {
             type: "Text",
             x: 8,
-            y: 94,
+            y: 90,
             w: 144,
             h: 14,
-            text: "Tap: +P1 | 2x: +P2",
+            text: "Tap: +P1 | Dual: +P2",
             fontSize: "sm",
             color: "#111111",
             align: "center",
@@ -1171,7 +1246,7 @@ export class AiStudioCompiler {
         id: `widget-tool-${Date.now().toString(36)}`,
         name: title || "Smart Companion",
         version: "1.0.0",
-        author: "Magic Studio",
+        author: "Lobo Studio",
         iconId: 4,
         refreshIntervalMs: 1000,
         requiresAgenticMode: false,
@@ -1191,40 +1266,31 @@ export class AiStudioCompiler {
           {
             type: "Text",
             x: 8,
-            y: 6,
+            y: 10,
             w: 144,
             h: 16,
             text: title.toUpperCase(),
             fontSize: "sm",
-            color: "#52525B",
+            color: "#71717A",
             align: "center",
           },
           {
-            type: "PetExpression",
-            x: 8,
-            y: 26,
-            w: 60,
-            h: 56,
-            emotion: "HAPPY",
-            size: 48,
-          },
-          {
             type: "Text",
-            x: 72,
-            y: 38,
-            w: 80,
-            h: 22,
-            text: "LEVEL: {{counter}}",
-            fontSize: "md",
+            x: 8,
+            y: 36,
+            w: 144,
+            h: 34,
+            text: "{{counter}}",
+            fontSize: "xl",
             color: "#111111",
             align: "center",
           },
           {
             type: "ProgressBar",
             x: 16,
-            y: 88,
+            y: 84,
             w: 128,
-            h: 8,
+            h: 10,
             valueBinding: "counter",
             min: 0,
             max: 20,
@@ -1238,7 +1304,7 @@ export class AiStudioCompiler {
             y: 104,
             w: 144,
             h: 16,
-            text: "Tap robot to interact",
+            text: "Tap to increment",
             fontSize: "sm",
             color: "#71717A",
             align: "center",
@@ -1308,6 +1374,78 @@ export class AiStudioCompiler {
     }
 
     return bullets.join("\n");
+  }
+
+  private buildWeatherDeskWidget(prompt: string): WidgetPackage {
+    return {
+      manifest: {
+        id: `weather-desk-${Date.now().toString(36)}`,
+        name: "Weather Desk",
+        version: "1.0.0",
+        author: "Lobo Studio",
+        iconId: 4,
+        refreshIntervalMs: 1000,
+        requiresAgenticMode: false,
+      },
+      state: {
+        tempC: { type: "int32", initialValue: 24, persistToSd: false },
+        city: { type: "string", initialValue: "LOCAL DESK", persistToSd: false },
+        condition: { type: "string", initialValue: prompt.slice(0, 20) || "Clear Sky", persistToSd: false },
+      },
+      ui: {
+        type: "Container",
+        x: 0,
+        y: 0,
+        w: 160,
+        h: 128,
+        backgroundColor: "#000000",
+        borderRadius: 0,
+        children: [
+          {
+            type: "Text",
+            x: 8,
+            y: 10,
+            w: 144,
+            h: 16,
+            text: "{{city}}",
+            fontSize: "sm",
+            color: "#A1A1AA",
+            align: "center",
+          },
+          {
+            type: "Text",
+            x: 8,
+            y: 38,
+            w: 144,
+            h: 36,
+            text: "{{tempC}}°C",
+            fontSize: "xl",
+            color: "#FFFFFF",
+            align: "center",
+          },
+          {
+            type: "Text",
+            x: 8,
+            y: 86,
+            w: 144,
+            h: 18,
+            text: "{{condition}}",
+            fontSize: "sm",
+            color: "#E4E4E7",
+            align: "center",
+          },
+        ],
+      },
+      triggers: [
+        {
+          event: "ON_TOUCH_TAP",
+          actions: [
+            { type: "PLAY_SOUND", soundId: "CHIRP", frequencyHz: 1100, durationMs: 100 },
+            { type: "EMIT_HARNESS_RPC", actionId: "clock_sync", riskTier: "TIER_1_SAFE", payload: {} },
+          ],
+        },
+      ],
+    };
   }
 
   private generateExplanation(

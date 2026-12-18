@@ -1,13 +1,25 @@
 #include "agentic/agentic_transport.h"
+#include "agentic/crypto_primitives.h"
+#include "agentic/touch_2fa.h"
+#include "hal/storage_hal.h"
 #include "ui/ui_manager.h"
 #include "audio/sound_manager.h"
 
+#include <Preferences.h>
 #include <esp_system.h>
 #include <esp_mac.h>
+#include <esp_random.h>
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
+#include <mbedtls/md.h>
+#include <lwip/sockets.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <cstdio>
+#include <vector>
 
 namespace petbot::firmware::agentic {
 
@@ -53,10 +65,17 @@ private:
     AgenticTransport* m_transport{nullptr};
 };
 
-AgenticTransport::AgenticTransport() = default;
+AgenticTransport::AgenticTransport() {
+    m_txMutex = xSemaphoreCreateRecursiveMutex();
+    m_bleRxMutex = xSemaphoreCreateMutex();
+    m_handlerMutex = xSemaphoreCreateMutex();
+}
 
 AgenticTransport::~AgenticTransport() {
     stop();
+    if (m_txMutex) { vSemaphoreDelete(m_txMutex); m_txMutex = nullptr; }
+    if (m_bleRxMutex) { vSemaphoreDelete(m_bleRxMutex); m_bleRxMutex = nullptr; }
+    if (m_handlerMutex) { vSemaphoreDelete(m_handlerMutex); m_handlerMutex = nullptr; }
 }
 
 bool AgenticTransport::begin(const TransportConfig& config) {
@@ -64,12 +83,16 @@ bool AgenticTransport::begin(const TransportConfig& config) {
         return true;
     }
 
+    if (!m_txMutex) m_txMutex = xSemaphoreCreateRecursiveMutex();
+    if (!m_bleRxMutex) m_bleRxMutex = xSemaphoreCreateMutex();
+    if (!m_handlerMutex) m_handlerMutex = xSemaphoreCreateMutex();
+
     m_config = config;
     Serial.println("\n==================================================");
     Serial.println("  Initializing Agentic Transport Subsystem (Core 0)");
     Serial.println("==================================================");
 
-    // Generate deterministic 32-bit device identity hash from ESP32 MAC address
+    // Generate deterministic 32-bit device identity from hardware EFUSE MAC
     uint8_t baseMac[6]{0};
     esp_read_mac(baseMac, ESP_MAC_WIFI_STA);
     m_deviceIdHash = petbot_crc32(baseMac, sizeof(baseMac));
@@ -78,15 +101,35 @@ bool AgenticTransport::begin(const TransportConfig& config) {
     std::snprintf(idBuf, sizeof(idBuf), "petbot-%02x%02x%02x", baseMac[3], baseMac[4], baseMac[5]);
     m_deviceIdStr = idBuf;
 
-    // Deterministic Ed25519 standard device public key hex string
-    char pkBuf[65];
-    std::snprintf(pkBuf, sizeof(pkBuf),
-                  "%08x%08x%08x%08x%08x%08x%08x%08x",
-                  m_deviceIdHash, m_deviceIdHash ^ 0xA5A5A5A5,
-                  m_deviceIdHash ^ 0x5A5A5A5A, m_deviceIdHash ^ 0x12345678,
-                  m_deviceIdHash ^ 0x87654321, m_deviceIdHash ^ 0xCAFEBABE,
-                  m_deviceIdHash ^ 0xDEADBEEF, m_deviceIdHash ^ 0xFEEDFACE);
-    m_publicKeyHex = pkBuf;
+    // Load or generate CSPRNG 32-byte device public identity persisted in NVS (not MAC CRC32)
+    m_publicKeyHex.clear();
+    Preferences idPrefs;
+    if (idPrefs.begin("petbot_id", false)) {
+        const String storedPk = idPrefs.getString("pub_hex", "");
+        if (crypto::isValidHexLength(storedPk.c_str(), 64)) {
+            m_publicKeyHex.reserve(64);
+            for (size_t i = 0; i < 64; ++i) {
+                m_publicKeyHex.push_back(static_cast<char>(
+                    std::tolower(static_cast<unsigned char>(storedPk[static_cast<unsigned int>(i)]))
+                ));
+            }
+        } else {
+            uint8_t rnd[32]{0};
+            esp_fill_random(rnd, sizeof(rnd));
+            char pkBuf[65]{0};
+            crypto::toLowerHex(rnd, sizeof(rnd), pkBuf);
+            m_publicKeyHex = pkBuf;
+            idPrefs.putString("pub_hex", pkBuf);
+        }
+        idPrefs.end();
+    }
+    if (m_publicKeyHex.size() != 64) {
+        uint8_t rnd[32]{0};
+        esp_fill_random(rnd, sizeof(rnd));
+        char pkBuf[65]{0};
+        crypto::toLowerHex(rnd, sizeof(rnd), pkBuf);
+        m_publicKeyHex = pkBuf;
+    }
 
     Serial.printf("[Transport] Device ID: %s (Hash: 0x%08X)\n", m_deviceIdStr.c_str(), m_deviceIdHash);
 
@@ -104,6 +147,9 @@ bool AgenticTransport::begin(const TransportConfig& config) {
     // 3. Initialize lwIP / Wi-Fi STA netif before WebSocketServer sockets so
     // tcpip_thread mbox exists even when no Wi-Fi SSID is provisioned yet
     WiFi.mode(WIFI_STA);
+    // Keep minimum Wi-Fi modem sleep active because NimBLE BLE is enabled;
+    // disabling sleep completely (WIFI_PS_NONE) triggers an ESP-IDF BT+Wi-Fi coex abort().
+    WiFi.setSleep(WIFI_PS_MIN_MODEM);
     WiFi.disconnect(false, false);
 
     // 4. Initialize WebSocket Server & Client
@@ -118,6 +164,7 @@ bool AgenticTransport::begin(const TransportConfig& config) {
     }
 
     // 4. Pin transport network task strictly to CORE 0
+    m_taskExited.store(false);
     m_running = true;
     const BaseType_t taskCreated = xTaskCreatePinnedToCore(
         taskEntry,
@@ -132,6 +179,7 @@ bool AgenticTransport::begin(const TransportConfig& config) {
     if (taskCreated != pdPASS) {
         Serial.println("[Transport] CRITICAL: Failed to create Core 0 Agentic Transport task!");
         m_running = false;
+        m_taskExited.store(true);
         return false;
     }
 
@@ -140,28 +188,42 @@ bool AgenticTransport::begin(const TransportConfig& config) {
 }
 
 void AgenticTransport::stop() {
-    if (!m_running) {
+    if (!m_running && m_taskHandle == nullptr) {
         return;
     }
 
     m_running = false;
+    for (int i = 0; i < 20 && !m_taskExited.load(); ++i) {
+        delay(5);
+    }
 
+    if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
     if (m_wsServer != nullptr) {
         m_wsServer->close();
     }
     if (m_wsClient != nullptr) {
         m_wsClient->disconnect();
     }
+    m_hasConnectedClient = false;
+    m_authenticatedClientMask = 0;
+    m_wsAuthNonces.fill(std::string{});
+    m_wsAuthDeadlineMs.fill(0);
+    m_outboundConnected = false;
+    m_bleClientConnected = false;
+    if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
 
     if (m_bleServer != nullptr) {
         NimBLEDevice::deinit(true);
         m_bleServer = nullptr;
         m_bleRxChar = nullptr;
         m_bleTxChar = nullptr;
+        m_bleAdvertising = nullptr;
     }
 
     if (m_taskHandle != nullptr) {
-        vTaskDelete(m_taskHandle);
+        if (!m_taskExited.load()) {
+            vTaskDelete(m_taskHandle);
+        }
         m_taskHandle = nullptr;
     }
 
@@ -265,6 +327,7 @@ bool AgenticTransport::initMdns() {
         return false;
     }
 
+    MDNS.end();
     if (!MDNS.begin(m_config.mdnsHostname)) {
         Serial.println("[Transport] Error starting mDNS responder!");
         return false;
@@ -272,7 +335,7 @@ bool AgenticTransport::initMdns() {
 
     // Advertise _petbot._tcp.local on port 8443
     MDNS.addService("petbot", "tcp", m_config.wsPort);
-    MDNS.addServiceTxt("petbot", "tcp", "version", "1.0.0");
+    MDNS.addServiceTxt("petbot", "tcp", "version", "2.0.0");
     MDNS.addServiceTxt("petbot", "tcp", "deviceId", m_deviceIdStr.c_str());
     MDNS.addServiceTxt("petbot", "tcp", "mode",
                        m_currentMode == RobotMode::AgenticConnected ? "agentic" : "normal");
@@ -291,26 +354,95 @@ bool AgenticTransport::initWebSocketServer() {
                 const IPAddress remoteIp = m_wsServer->remoteIP(num);
                 Serial.printf("[Transport][WSServer] Client [%u] connected from %s\n",
                               num, remoteIp.toString().c_str());
+                if (num >= 32) {
+                    Serial.printf("[Transport][WSServer] Rejecting unsupported client slot %u.\n",
+                                  static_cast<unsigned>(num));
+                    m_wsServer->disconnect(num);
+                    break;
+                }
+                if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
+                m_connectedClientMask |= (1u << num);
                 m_activeClientId = num;
+                m_lastClientIp = remoteIp;
                 m_hasConnectedClient = true;
+                m_authenticatedClientMask &= ~(1u << num);
+                uint8_t nonceBytes[32]{0};
+                esp_fill_random(nonceBytes, sizeof(nonceBytes));
+                char nonceHex[65]{0};
+                crypto::toLowerHex(nonceBytes, sizeof(nonceBytes), nonceHex);
+                m_wsAuthNonces[num] = nonceHex;
+                m_wsAuthDeadlineMs[num] = millis() + 5000;
+                crypto::secureZero(nonceBytes, sizeof(nonceBytes));
+                sendServerHandshakeChallenge(num);
+                std::vector<PendingWsPacket> pendingBatch;
+        if (!m_pendingWsPackets.empty()) {
+            pendingBatch.swap(m_pendingWsPackets);
+        }
+        if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
+
+        for (const auto& pkt : pendingBatch) {
+            dispatchIncomingRawPacket(pkt.data.data(), pkt.data.size(), pkt.clientId, pkt.isOutbound);
+        }
                 break;
             }
 
             case WStype_DISCONNECTED: {
                 Serial.printf("[Transport][WSServer] Client [%u] disconnected\n", num);
-                if (m_activeClientId == num) {
+                bool shouldRevert = false;
+                if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
+                if (num < 32) {
+                    m_connectedClientMask &= ~(1u << num);
+                    m_authenticatedClientMask &= ~(1u << num);
+                    m_wsAuthNonces[num].clear();
+                    m_wsAuthDeadlineMs[num] = 0;
+                }
+                if (m_connectedClientMask == 0) {
                     m_hasConnectedClient = false;
-                    // If host dropped in AGENTIC_CONNECTED mode, trigger disconnect logic
-                    if (m_currentMode == RobotMode::AgenticConnected) {
-                        Serial.println("[Transport] Active agentic client disconnected.");
-                        transitionToMode(RobotMode::NormalOffline);
+                    // Drop to NormalOffline only if no outbound WS or BLE transport remains active
+                    if (m_currentMode == RobotMode::AgenticConnected &&
+                        !m_outboundConnected &&
+                        !m_bleClientConnected) {
+                        shouldRevert = true;
                     }
+                } else {
+                    m_hasConnectedClient = true;
+                    if (m_activeClientId == num) {
+                        for (uint8_t c = 0; c < 32; ++c) {
+                            if (m_connectedClientMask & (1u << c)) {
+                                m_activeClientId = c;
+                                m_lastClientIp = m_wsServer->remoteIP(c);
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::vector<PendingWsPacket> pendingBatch;
+        if (!m_pendingWsPackets.empty()) {
+            pendingBatch.swap(m_pendingWsPackets);
+        }
+        if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
+
+        for (const auto& pkt : pendingBatch) {
+            dispatchIncomingRawPacket(pkt.data.data(), pkt.data.size(), pkt.clientId, pkt.isOutbound);
+        }
+                if (shouldRevert) {
+                    Serial.println("[Transport] Active agentic client disconnected.");
+                    transitionToMode(RobotMode::NormalOffline);
                 }
                 break;
             }
 
             case WStype_BIN: {
-                dispatchIncomingRawPacket(payload, length, num, false);
+                if (payload != nullptr && length > 0 && length <= 131072) {
+                    if (num >= 32) {
+                        break;
+                    }
+                    m_pendingWsPackets.push_back(PendingWsPacket{
+                        std::vector<uint8_t>(payload, payload + length),
+                        num,
+                        false
+                    });
+                }
                 break;
             }
 
@@ -320,13 +452,15 @@ bool AgenticTransport::initWebSocketServer() {
                 break;
             }
 
+            case WStype_PING:
+            case WStype_PONG:
+                m_lastHeartbeatReceivedMs = millis();
+                break;
             case WStype_ERROR:
             case WStype_FRAGMENT_TEXT_START:
             case WStype_FRAGMENT_BIN_START:
             case WStype_FRAGMENT:
             case WStype_FRAGMENT_FIN:
-            case WStype_PING:
-            case WStype_PONG:
             default:
                 break;
         }
@@ -345,31 +479,42 @@ bool AgenticTransport::initWebSocketClient() {
             case WStype_CONNECTED: {
                 Serial.println("[Transport][WSClient] Outbound connected to Cloud Gateway / Host");
                 m_outboundConnected = true;
+                m_outboundTcpReady = true;
                 break;
             }
 
             case WStype_DISCONNECTED: {
                 Serial.println("[Transport][WSClient] Outbound disconnected");
                 m_outboundConnected = false;
-                if (m_currentMode == RobotMode::AgenticConnected && !m_hasConnectedClient) {
+                m_outboundTcpReady = false;
+                m_lastOutboundProbeMs = millis();
+                if (m_currentMode == RobotMode::AgenticConnected && !m_hasConnectedClient && !m_bleClientConnected) {
                     transitionToMode(RobotMode::NormalOffline);
                 }
                 break;
             }
 
             case WStype_BIN: {
-                dispatchIncomingRawPacket(payload, length, 0, true);
+                if (payload != nullptr && length > 0 && length <= 131072) {
+                    m_pendingWsPackets.push_back(PendingWsPacket{
+                        std::vector<uint8_t>(payload, payload + length),
+                        0,
+                        true
+                    });
+                }
                 break;
             }
 
+            case WStype_PING:
+            case WStype_PONG:
+                m_lastHeartbeatReceivedMs = millis();
+                break;
             case WStype_TEXT:
             case WStype_ERROR:
             case WStype_FRAGMENT_TEXT_START:
             case WStype_FRAGMENT_BIN_START:
             case WStype_FRAGMENT:
             case WStype_FRAGMENT_FIN:
-            case WStype_PING:
-            case WStype_PONG:
             default:
                 break;
         }
@@ -378,20 +523,118 @@ bool AgenticTransport::initWebSocketClient() {
     return true;
 }
 
-bool AgenticTransport::connectOutbound(const char* host, uint16_t port, const char* path) {
-    if (m_wsClient == nullptr || host == nullptr) {
+bool AgenticTransport::probeOutboundTcpReachable(
+    const char* host,
+    uint16_t port,
+    IPAddress& inOutIp,
+    uint32_t timeoutMs
+) {
+    if (host == nullptr || host[0] == '\0' || port == 0 || !isWifiConnected()) {
         return false;
     }
-    Serial.printf("[Transport] Connecting outbound to ws://%s:%u%s\n", host, port, path);
-    m_wsClient->begin(host, port, path);
+
+    IPAddress targetIp = inOutIp;
+    if (static_cast<uint32_t>(targetIp) == 0) {
+        if (!targetIp.fromString(host)) {
+            if (!WiFi.hostByName(host, targetIp)) {
+                return false;
+            }
+        }
+    }
+    if (static_cast<uint32_t>(targetIp) == 0) {
+        return false;
+    }
+    const IPAddress localIp = WiFi.localIP();
+    if (static_cast<uint32_t>(localIp) != 0 && static_cast<uint32_t>(targetIp) == static_cast<uint32_t>(localIp)) {
+        return false;
+    }
+    inOutIp = targetIp;
+
+    const int sock = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    if (sock < 0) {
+        return false;
+    }
+
+    bool reachable = false;
+    const int flags = lwip_fcntl(sock, F_GETFL, 0);
+    lwip_fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = static_cast<uint32_t>(targetIp);
+
+    const int rc = lwip_connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (rc == 0) {
+        reachable = true;
+    } else if (errno == EINPROGRESS) {
+        fd_set writeSet;
+        FD_ZERO(&writeSet);
+        FD_SET(sock, &writeSet);
+        timeval tv{};
+        tv.tv_sec = static_cast<long>(timeoutMs / 1000);
+        tv.tv_usec = static_cast<long>((timeoutMs % 1000) * 1000);
+        const int sel = lwip_select(sock + 1, nullptr, &writeSet, nullptr, &tv);
+        if (sel > 0 && FD_ISSET(sock, &writeSet)) {
+            int soErr = 0;
+            socklen_t len = sizeof(soErr);
+            if (lwip_getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
+                reachable = true;
+            }
+        }
+    }
+
+    lwip_close(sock);
+    return reachable;
+}
+
+bool AgenticTransport::connectOutbound(const char* host, uint16_t port, const char* path) {
+    if (m_wsClient == nullptr || host == nullptr || host[0] == '\0' || port == 0) {
+        return false;
+    }
+    if (strcasecmp(host, "petbot.local") == 0) {
+        Serial.println("[Transport] Ignoring self-referential outbound host 'petbot.local'.");
+        return false;
+    }
+    IPAddress parsedIp(0, 0, 0, 0);
+    if (parsedIp.fromString(host)) {
+        const IPAddress localIp = getLocalIp();
+        if (static_cast<uint32_t>(parsedIp) != 0 && static_cast<uint32_t>(parsedIp) == static_cast<uint32_t>(localIp)) {
+            Serial.printf("[Transport] Ignoring self-IP outbound host %s.\n", host);
+            return false;
+        }
+    }
+
+    if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
+    m_outboundHostIp = parsedIp;
+    m_outboundHost = host;
+    m_outboundPort = port;
+    m_outboundPath = (path != nullptr && path[0] != '\0') ? path : "/ws";
+    m_outboundConfigured = true;
+    m_outboundTcpReady = false;
+    m_lastOutboundProbeMs = 0;
+    if (m_outboundConnected) {
+        m_wsClient->disconnect();
+        m_outboundConnected = false;
+        m_isOutboundActive = false;
+    }
+    if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
+
+    Serial.printf("[Transport] Configured non-blocking outbound host ws://%s:%u%s\n",
+                  host, port, (path != nullptr && path[0] != '\0') ? path : "/ws");
     return true;
 }
 
 void AgenticTransport::disconnectOutbound() {
+    m_outboundConfigured = false;
+    m_outboundTcpReady = false;
+    if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
     if (m_wsClient != nullptr && m_outboundConnected) {
         m_wsClient->disconnect();
         m_outboundConnected = false;
     }
+    m_outboundHostIp = IPAddress(0, 0, 0, 0);
+    if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
 }
 
 void AgenticTransport::connectWifi(const char* ssid, const char* password) {
@@ -404,6 +647,7 @@ void AgenticTransport::connectWifi(const char* ssid, const char* password) {
     WiFi.setAutoReconnect(true);
     WiFi.disconnect(false);
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(WIFI_PS_MIN_MODEM);
     WiFi.begin(ssid, password != nullptr ? password : "");
 }
 
@@ -413,6 +657,23 @@ bool AgenticTransport::isWifiConnected() const {
 
 IPAddress AgenticTransport::getLocalIp() const {
     return WiFi.isConnected() ? WiFi.localIP() : IPAddress(0, 0, 0, 0);
+}
+
+IPAddress AgenticTransport::getActivePeerIp() const {
+    if (m_outboundConnected && static_cast<uint32_t>(m_outboundHostIp) != 0) {
+        return m_outboundHostIp;
+    }
+    if (m_hasConnectedClient && static_cast<uint32_t>(m_lastClientIp) != 0) {
+        return m_lastClientIp;
+    }
+    return IPAddress(0, 0, 0, 0);
+}
+
+IPAddress AgenticTransport::getWsClientPeerIp() const {
+    if (m_hasConnectedClient && static_cast<uint32_t>(m_lastClientIp) != 0) {
+        return m_lastClientIp;
+    }
+    return IPAddress(0, 0, 0, 0);
 }
 
 void AgenticTransport::setBatteryPercentage(uint8_t percent, bool isCharging) {
@@ -427,18 +688,30 @@ void AgenticTransport::setRobotMode(RobotMode mode) {
 }
 
 void AgenticTransport::registerFrameHandler(FrameType type, FrameHandler handler) {
+    if (m_handlerMutex) xSemaphoreTake(m_handlerMutex, portMAX_DELAY);
     m_frameHandlers[type] = std::move(handler);
+    if (m_handlerMutex) xSemaphoreGive(m_handlerMutex);
 }
 
 void AgenticTransport::handleBleClientConnected() {
     m_bleClientConnected = true;
+    m_bleProvisionPendingNotify = false;
+    if (m_bleRxMutex) xSemaphoreTake(m_bleRxMutex, portMAX_DELAY);
     m_bleRxAccumulator.clear();
+    m_bleJsonRxBuf.clear();
+    m_bleJsonPending = false;
+    if (m_bleRxMutex) xSemaphoreGive(m_bleRxMutex);
     Serial.println("[Transport][BLE] Companion App / Harness connected via BLE GATT.");
 }
 
 void AgenticTransport::handleBleClientDisconnected() {
     m_bleClientConnected = false;
+    m_bleProvisionPendingNotify = false;
+    if (m_bleRxMutex) xSemaphoreTake(m_bleRxMutex, portMAX_DELAY);
     m_bleRxAccumulator.clear();
+    m_bleJsonRxBuf.clear();
+    m_bleJsonPending = false;
+    if (m_bleRxMutex) xSemaphoreGive(m_bleRxMutex);
     Serial.println("[Transport][BLE] Companion App / Harness disconnected from BLE GATT.");
     if (!m_hasConnectedClient && !m_outboundConnected && m_currentMode == RobotMode::AgenticConnected) {
         transitionToMode(RobotMode::NormalOffline);
@@ -451,41 +724,228 @@ void AgenticTransport::handleBleRxWrite(const uint8_t* data, size_t len) {
         return;
     }
 
-    // 1. Standalone JSON Wi-Fi provisioning payload support
-    if (m_bleRxAccumulator.empty() && data[0] == '{') {
+    // 1. Standalone JSON Wi-Fi provisioning payload support (supports multi-MTU BLE write fragmentation)
+    bool tryJsonParse = false;
+    std::string jsonSnapshot;
+    if (m_bleRxMutex) xSemaphoreTake(m_bleRxMutex, portMAX_DELAY);
+    const bool isAccumulatorEmpty = m_bleRxAccumulator.empty();
+    if (m_bleJsonPending || (isAccumulatorEmpty && data[0] == '{')) {
+        m_bleJsonPending = true;
+        if (m_bleJsonRxBuf.size() + len > 2048) {
+            m_bleJsonRxBuf.clear();
+            m_bleJsonPending = false;
+        } else {
+            m_bleJsonRxBuf.append(reinterpret_cast<const char*>(data), len);
+            jsonSnapshot = m_bleJsonRxBuf;
+            tryJsonParse = true;
+        }
+    }
+    if (m_bleRxMutex) xSemaphoreGive(m_bleRxMutex);
+
+    if (tryJsonParse) {
         JsonDocument doc;
-        DeserializationError err = deserializeJson(doc, data, len);
+        const DeserializationError err = deserializeJson(doc, jsonSnapshot.data(), jsonSnapshot.size());
+        if (err == DeserializationError::IncompleteInput) {
+            return; // Wait for trailing BLE MTU fragment
+        }
+        if (m_bleRxMutex) xSemaphoreTake(m_bleRxMutex, portMAX_DELAY);
+        m_bleJsonRxBuf.clear();
+        m_bleJsonPending = false;
+        if (m_bleRxMutex) xSemaphoreGive(m_bleRxMutex);
+
         if (!err) {
             const char* ssid = doc["ssid"] | "";
             const char* password = doc["password"] | "";
             const char* pairingKey = doc["pairingKey"] | "";
+            const char* secretHex = doc["secret"] | doc["sharedSecret"] | "";
+            const char* host = doc["host"] | doc["ip"] | "";
+            const uint16_t port = doc["port"] | uint16_t(0);
+            const char* otaPubHex = doc["otaPubKeyHex"] | doc["otaPublicKeyHex"] | "";
 
-            if (std::strlen(ssid) > 0) {
-                Serial.printf("[Transport][BLE] Provisioning credentials received: SSID='%s'\n", ssid);
+            const bool hasSsid = (std::strlen(ssid) > 0);
+            const bool hasSecret = (crypto::isValidHexLength(secretHex, 64));
+            const bool hasOtaPub = (crypto::isValidHexLength(otaPubHex, 64));
+            uint8_t incomingPairingKey[32]{0};
+            const bool hasPairingKey = crypto::isValidHexLength(pairingKey, 64) &&
+                                       crypto::parseHex(pairingKey, incomingPairingKey, sizeof(incomingPairingKey)) &&
+                                       !crypto::isAllZero(incomingPairingKey, sizeof(incomingPairingKey));
+            const bool invalidPairingKey = std::strlen(pairingKey) > 0 && !hasPairingKey;
+
+            IPAddress parsedHostIp(0, 0, 0, 0);
+            const bool selfHostIp = parsedHostIp.fromString(host) &&
+                                    static_cast<uint32_t>(parsedHostIp) != 0 &&
+                                    static_cast<uint32_t>(parsedHostIp) == static_cast<uint32_t>(getLocalIp());
+            const bool validHost = (std::strlen(host) > 0) &&
+                                   (strcasecmp(host, "petbot.local") != 0) &&
+                                   !selfHostIp;
+
+            // BLE initial provisioning is open on an unpaired robot; once paired, only
+            // payloads carrying an already-enrolled host Ed25519 key may update Wi-Fi/secrets.
+            bool rejectAlreadyPairedBle = false;
+#ifdef ESP32
+            if (!invalidPairingKey && (hasSsid || hasSecret || hasPairingKey || validHost || hasOtaPub)) {
+                Preferences checkPrefs;
+                if (checkPrefs.begin("petbot_prov", true)) {
+                    const String existingHostKeys = checkPrefs.getString("hostKeys", "");
+                    const String existingLegacyKey = checkPrefs.getString("pairingKey", "");
+                    checkPrefs.end();
+                    const bool deviceAlreadyPaired =
+                        existingHostKeys.length() >= 64 || existingLegacyKey.length() >= 64;
+                    if (deviceAlreadyPaired) {
+                        bool keyRecognized = false;
+                        if (hasPairingKey) {
+                            const String normIn = String(pairingKey);
+                            if (existingLegacyKey.length() == 64 && existingLegacyKey.equalsIgnoreCase(normIn)) {
+                                keyRecognized = true;
+                            } else {
+                                size_t kStart = 0;
+                                while (kStart < existingHostKeys.length()) {
+                                    const int sep = existingHostKeys.indexOf(',', kStart);
+                                    const size_t kEnd = sep < 0 ? existingHostKeys.length() : static_cast<size_t>(sep);
+                                    if (existingHostKeys.substring(kStart, kEnd).equalsIgnoreCase(normIn)) {
+                                        keyRecognized = true;
+                                        break;
+                                    }
+                                    if (sep < 0) break;
+                                    kStart = static_cast<size_t>(sep) + 1;
+                                }
+                            }
+                        }
+                        if (!keyRecognized) {
+                            rejectAlreadyPairedBle = true;
+                        }
+                    }
+                }
+            }
+#endif
+            if (invalidPairingKey || rejectAlreadyPairedBle || (hasSsid && !hasPairingKey)) {
+                Serial.println("[Transport][BLE] SECURITY REJECT: invalid or unpaired host key.");
+                JsonDocument rejectDoc;
+                rejectDoc["status"] = "rejected";
+                rejectDoc["reason"] = invalidPairingKey
+                    ? "pairingKey must be a non-zero 32-byte Ed25519 public key"
+                    : rejectAlreadyPairedBle
+                        ? "Device already paired; use an enrolled host key to update settings over BLE"
+                        : "Wi-Fi provisioning requires the companion Ed25519 public key";
+                char rejectJson[256];
+                const size_t rejectLen = serializeJson(rejectDoc, rejectJson, sizeof(rejectJson));
+                if (rejectLen > 0) {
+                    notifyBleTxStatus(rejectJson);
+                }
+                crypto::secureZero(incomingPairingKey, sizeof(incomingPairingKey));
+                return;
+            }
+
+            if (hasSsid || hasSecret || hasPairingKey || validHost || hasOtaPub) {
+                if (hasSsid) {
+                    Serial.printf("[Transport][BLE] Provisioning credentials received: SSID='%s'\n", ssid);
+                } else {
+                    Serial.println("[Transport][BLE] Provisioning security/host parameters received.");
+                }
 
 #ifdef ESP32
                 Preferences provPrefs;
                 if (provPrefs.begin("petbot_prov", false)) {
-                    provPrefs.putString("ssid", ssid);
-                    provPrefs.putString("password", password);
-                    if (std::strlen(pairingKey) > 0) provPrefs.putString("pairingKey", pairingKey);
+                    if (hasSsid) {
+                        provPrefs.putString("ssid", ssid);
+                        provPrefs.putString("password", password);
+                    }
+                    if (validHost) {
+                        provPrefs.putString("host", host);
+                    }
+                    if (port > 0) provPrefs.putUShort("port", port);
+                    if (hasSecret) provPrefs.putString("secret", secretHex);
+                    if (hasPairingKey) {
+                        String hostKeys = provPrefs.getString("hostKeys", "");
+                        if (hostKeys.length() == 0) {
+                            const String legacyPairingKey = provPrefs.getString("pairingKey", "");
+                            if (legacyPairingKey.length() == 64) {
+                                hostKeys = legacyPairingKey;
+                            }
+                        }
+                        const String normalizedPairingKey = String(pairingKey);
+                        bool alreadyPresent = false;
+                        size_t keyStart = 0;
+                        while (keyStart < hostKeys.length()) {
+                            const int separator = hostKeys.indexOf(',', keyStart);
+                            const size_t keyEnd = separator < 0 ? hostKeys.length() : static_cast<size_t>(separator);
+                            if (hostKeys.substring(keyStart, keyEnd).equalsIgnoreCase(normalizedPairingKey)) {
+                                alreadyPresent = true;
+                                break;
+                            }
+                            if (separator < 0) break;
+                            keyStart = static_cast<size_t>(separator) + 1;
+                        }
+                        if (!alreadyPresent) {
+                            if (hostKeys.length() > 0) hostKeys += ",";
+                            hostKeys += normalizedPairingKey;
+                        }
+                        if (hostKeys.length() <= 1900) {
+                            provPrefs.putString("hostKeys", hostKeys);
+                        }
+                        if (!provPrefs.isKey("pairingKey")) {
+                            provPrefs.putString("pairingKey", normalizedPairingKey);
+                        }
+                    }
                     provPrefs.end();
                 }
+
+                if (hasOtaPub) {
+                    Preferences otaPrefs;
+                    if (otaPrefs.begin("petbot_ota", false)) {
+                        otaPrefs.putString("pub_hex", otaPubHex);
+                        otaPrefs.end();
+                    }
+                }
 #endif
+
+                if (hasSecret) {
+                    uint8_t secretBytes[32]{0};
+                    if (crypto::parseHex(secretHex, secretBytes, sizeof(secretBytes))) {
+                        Touch2FAManager::instance().setDeviceSecret(secretBytes, sizeof(secretBytes));
+                    }
+                    crypto::secureZero(secretBytes, sizeof(secretBytes));
+                }
 
                 if (m_wifiProvisionedCallback) {
                     m_wifiProvisionedCallback(ssid, password, pairingKey);
                 }
 
-                connectWifi(ssid, password);
-                const String statusJson = "{\"status\":\"connecting\",\"ssid\":\"" + String(ssid) + "\"}";
-                notifyBleTxStatus(statusJson.c_str());
+                if (hasSsid) {
+                    m_bleProvisionPendingNotify = true;
+                    connectWifi(ssid, password);
+                }
+                if (validHost) {
+                    connectOutbound(host, port > 0 ? port : m_config.wsPort, "/ws");
+                }
+
+                JsonDocument respDoc;
+                respDoc["status"] = hasSsid ? "connecting" : "provisioned";
+                if (hasSsid) {
+                    respDoc["ssid"] = ssid;
+                }
+                if (hasSecret) {
+                    respDoc["secretConfigured"] = true;
+                }
+                if (hasPairingKey) {
+                    respDoc["pairingConfigured"] = true;
+                }
+                char statusJson[192];
+                const size_t respLen = serializeJson(respDoc, statusJson, sizeof(statusJson));
+                if (respLen > 0) {
+                    notifyBleTxStatus(statusJson);
+                }
+                crypto::secureZero(incomingPairingKey, sizeof(incomingPairingKey));
                 return;
             }
+            crypto::secureZero(incomingPairingKey, sizeof(incomingPairingKey));
         }
     }
 
-    // 2. Binary PetBotFrame stream reassembly over BLE MTU chunks
+    // 2. Binary PetBotFrame stream reassembly over BLE MTU chunks (extract complete frames under mutex, dispatch outside lock)
+    std::vector<std::vector<uint8_t>> completeFrames;
+    if (m_bleRxMutex) xSemaphoreTake(m_bleRxMutex, portMAX_DELAY);
+
     if (m_bleRxAccumulator.size() + len > 65536) {
         m_bleRxAccumulator.clear();
     }
@@ -522,16 +982,34 @@ void AgenticTransport::handleBleRxWrite(const uint8_t* data, size_t len) {
             break; // Wait for next BLE MTU fragment
         }
 
-        dispatchIncomingRawPacket(m_bleRxAccumulator.data(), totalFrameBytes, 0, false);
+        completeFrames.emplace_back(
+            m_bleRxAccumulator.begin(),
+            m_bleRxAccumulator.begin() + totalFrameBytes
+        );
         m_bleRxAccumulator.erase(m_bleRxAccumulator.begin(), m_bleRxAccumulator.begin() + totalFrameBytes);
+    }
+    if (m_bleRxMutex) xSemaphoreGive(m_bleRxMutex);
+
+    for (const auto& frameBytes : completeFrames) {
+        dispatchIncomingRawPacket(frameBytes.data(), frameBytes.size(), 0, false);
     }
 }
 
 void AgenticTransport::notifyBleTxStatus(const char* jsonStatus) {
     if (m_bleTxChar != nullptr && jsonStatus != nullptr) {
+        if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
         m_bleTxChar->setValue(reinterpret_cast<const uint8_t*>(jsonStatus), std::strlen(jsonStatus));
         if (m_bleClientConnected) {
             m_bleTxChar->notify();
+        }
+        std::vector<PendingWsPacket> pendingBatch;
+        if (!m_pendingWsPackets.empty()) {
+            pendingBatch.swap(m_pendingWsPackets);
+        }
+        if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
+
+        for (const auto& pkt : pendingBatch) {
+            dispatchIncomingRawPacket(pkt.data.data(), pkt.data.size(), pkt.clientId, pkt.isOutbound);
         }
     }
 }
@@ -559,15 +1037,29 @@ void AgenticTransport::updateBleBeacon() {
     }
 
     if (m_isCharging) flags |= 0x0002; // BEACON_FLAG_IS_CHARGING
-    flags |= 0x0004;                   // BEACON_FLAG_HAS_SD_CARD
+    if (petbot::hal::StorageHal::instance().isSdMounted()) {
+        flags |= 0x0004;               // BEACON_FLAG_HAS_SD_CARD (dynamic actual mount state)
+    }
     m_beaconPayload.flags = flags;
 
     // Keep TX characteristic holding passive beacon only when no active binary session is attached
     if (m_bleTxChar != nullptr && !m_bleClientConnected) {
-        m_bleTxChar->setValue(
-            reinterpret_cast<const uint8_t*>(&m_beaconPayload),
-            sizeof(m_beaconPayload)
-        );
+        if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
+        if (!m_bleClientConnected) {
+            m_bleTxChar->setValue(
+                reinterpret_cast<const uint8_t*>(&m_beaconPayload),
+                sizeof(m_beaconPayload)
+            );
+        }
+        std::vector<PendingWsPacket> pendingBatch;
+        if (!m_pendingWsPackets.empty()) {
+            pendingBatch.swap(m_pendingWsPackets);
+        }
+        if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
+
+        for (const auto& pkt : pendingBatch) {
+            dispatchIncomingRawPacket(pkt.data.data(), pkt.data.size(), pkt.clientId, pkt.isOutbound);
+        }
     }
 
     // Keep scan response holding Manufacturer Data (while primary adv keeps 128-bit Service UUID)
@@ -590,6 +1082,8 @@ void AgenticTransport::checkWifiStatus() {
         m_wifiConnectedLast = isConnected;
 
         if (isConnected) {
+            WiFi.setSleep(WIFI_PS_MIN_MODEM);
+            WiFi.setTxPower(WIFI_POWER_19_5dBm);
             const IPAddress ip = WiFi.localIP();
             Serial.printf("[Transport] Wi-Fi Connected! IP: %s, RSSI: %d dBm\n",
                           ip.toString().c_str(), WiFi.RSSI());
@@ -600,19 +1094,267 @@ void AgenticTransport::checkWifiStatus() {
             // Refresh BLE beacon with real LAN IPv4
             updateBleBeacon();
 
-            // Notify BLE beacon characteristic only when no active binary stream is attached
-            if (!m_bleClientConnected) {
+            // Notify BLE TX only when an active BLE provisioning session requested Wi-Fi confirmation
+            if (m_bleClientConnected && m_bleProvisionPendingNotify) {
                 char statusJson[128];
                 std::snprintf(statusJson, sizeof(statusJson),
                               "{\"status\":\"connected\",\"ip\":\"%s\",\"port\":%u,\"mode\":%u}",
                               ip.toString().c_str(), m_config.wsPort, static_cast<uint8_t>(m_currentMode));
                 notifyBleTxStatus(statusJson);
+                m_bleProvisionPendingNotify = false;
             }
         } else {
             Serial.println("[Transport] Wi-Fi Disconnected!");
             updateBleBeacon();
         }
     }
+}
+
+bool AgenticTransport::isServerClientAuthenticated(uint8_t clientId) const noexcept {
+    return clientId < 32 && (m_authenticatedClientMask & (1u << clientId)) != 0;
+}
+
+bool AgenticTransport::loadTrustedHostPublicKey(uint8_t outPublicKey[32]) const {
+    if (outPublicKey == nullptr) {
+        return false;
+    }
+    std::memset(outPublicKey, 0, 32);
+
+    Preferences provPrefs;
+    if (!provPrefs.begin("petbot_prov", true)) {
+        return false;
+    }
+    const String hostKeys = provPrefs.getString("hostKeys", "");
+    const String pairingKeyHex = hostKeys.length() >= 64
+        ? hostKeys.substring(0, 64)
+        : provPrefs.getString("pairingKey", "");
+    provPrefs.end();
+
+    return pairingKeyHex.length() == 64 &&
+           crypto::parseHex(pairingKeyHex.c_str(), outPublicKey, 32) &&
+           !crypto::isAllZero(outPublicKey, 32);
+}
+
+bool AgenticTransport::isTrustedHostPublicKey(const uint8_t publicKey[32]) const {
+    if (publicKey == nullptr || crypto::isAllZero(publicKey, 32)) {
+        return false;
+    }
+
+    Preferences provPrefs;
+    if (!provPrefs.begin("petbot_prov", true)) {
+        return false;
+    }
+    String hostKeys = provPrefs.getString("hostKeys", "");
+    if (hostKeys.length() == 0) {
+        hostKeys = provPrefs.getString("pairingKey", "");
+    }
+    provPrefs.end();
+
+    size_t start = 0;
+    while (start < hostKeys.length()) {
+        const int separator = hostKeys.indexOf(',', start);
+        const size_t end = separator < 0 ? hostKeys.length() : static_cast<size_t>(separator);
+        const String candidate = hostKeys.substring(start, end);
+        uint8_t candidateBytes[32]{0};
+        if (candidate.length() == 64 &&
+            crypto::parseHex(candidate.c_str(), candidateBytes, sizeof(candidateBytes)) &&
+            crypto::constantTimeEqual(candidateBytes, publicKey, sizeof(candidateBytes))) {
+            crypto::secureZero(candidateBytes, sizeof(candidateBytes));
+            return true;
+        }
+        crypto::secureZero(candidateBytes, sizeof(candidateBytes));
+        if (separator < 0) {
+            break;
+        }
+        start = static_cast<size_t>(separator) + 1;
+    }
+    return false;
+}
+
+bool AgenticTransport::loadProvisionedDeviceSecret(uint8_t outSecret[32]) const {
+    if (outSecret == nullptr) {
+        return false;
+    }
+    std::memset(outSecret, 0, 32);
+
+    if (Touch2FAManager::instance().getDeviceSecret(outSecret) &&
+        !crypto::isAllZero(outSecret, 32)) {
+        return true;
+    }
+
+    Preferences provPrefs;
+    if (!provPrefs.begin("petbot_prov", true)) {
+        return false;
+    }
+    const String secretHex = provPrefs.getString("secret", "");
+    provPrefs.end();
+
+    return secretHex.length() == 64 &&
+           crypto::parseHex(secretHex.c_str(), outSecret, 32) &&
+           !crypto::isAllZero(outSecret, 32);
+}
+
+void AgenticTransport::sendServerHandshakeChallenge(uint8_t clientId) {
+    if (clientId >= 32 || m_wsAuthNonces[clientId].empty()) {
+        return;
+    }
+
+    JsonDocument doc;
+    doc["deviceId"] = m_deviceIdStr;
+    doc["firmwareVersion"] = "1.0.0";
+    doc["wifiConnected"] = isWifiConnected();
+    if (isWifiConnected()) {
+        doc["wifiIp"] = getLocalIp().toString().c_str();
+    }
+    doc["wsPort"] = m_config.wsPort;
+    doc["psramFreeBytes"] = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    doc["sdCardCapacityBytes"] = 0;
+    doc["sdCardFreeBytes"] = 0;
+    doc["ed25519PublicKeyHex"] = m_publicKeyHex;
+    doc["authChallengeNonce"] = m_wsAuthNonces[clientId];
+
+    JsonArray caps = doc["capabilities"].to<JsonArray>();
+    caps.add("audio_pcm");
+    caps.add("screen_128x160");
+    caps.add("sd_vault");
+    caps.add("widgets");
+    caps.add("touch_2fa");
+    caps.add("AUTH_REQUIRED");
+
+    const size_t neededBytes = measureMsgPack(doc);
+    uint8_t stackBuf[768];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* outPtr = stackBuf;
+    if (neededBytes > sizeof(stackBuf)) {
+        heapBuf.resize(neededBytes);
+        outPtr = heapBuf.data();
+    }
+    const size_t packedLen = serializeMsgPack(doc, outPtr, neededBytes);
+    if (packedLen == 0 || packedLen > PETBOT_MAX_WS_PAYLOAD_BYTES) {
+        Serial.println("[Transport] Failed to serialize WebSocket auth challenge.");
+        return;
+    }
+    sendFrameToClient(clientId, FrameType::HelloHandshake, outPtr, packedLen, 0, 0);
+}
+
+bool AgenticTransport::authenticateServerClient(
+    uint8_t clientId,
+    const PetBotFrameHeader& header,
+    const uint8_t* payload,
+    size_t payloadLen
+) {
+    if (clientId >= 32 || payload == nullptr || payloadLen == 0 ||
+        isServerClientAuthenticated(clientId)) {
+        return false;
+    }
+
+    const uint32_t now = millis();
+    if (m_wsAuthNonces[clientId].empty() ||
+        static_cast<int32_t>(now - m_wsAuthDeadlineMs[clientId]) > 0) {
+        Serial.printf("[Transport][WSServer] Rejecting expired auth challenge for client %u.\n",
+                      static_cast<unsigned>(clientId));
+        if (m_wsServer != nullptr) {
+            m_wsServer->disconnect(clientId);
+        }
+        return false;
+    }
+
+    JsonDocument doc;
+    const DeserializationError err = deserializeMsgPack(doc, payload, payloadLen);
+    if (err) {
+        Serial.printf("[Transport][WSServer] Invalid HELLO payload from client %u.\n",
+                      static_cast<unsigned>(clientId));
+        if (m_wsServer != nullptr) {
+            m_wsServer->disconnect(clientId);
+        }
+        return false;
+    }
+
+    const char* hostDevice = doc["deviceId"] | "";
+    const char* hostPublicKeyHex = doc["ed25519PublicKeyHex"] | "";
+    const char* challengeNonce = doc["authChallengeNonce"] | "";
+    const char* signatureHex = doc["authSignatureHex"] | "";
+    const bool validSignatureLength = crypto::isValidHexLength(signatureHex, 64) ||
+                                      crypto::isValidHexLength(signatureHex, 128);
+    if (hostDevice[0] == '\0' ||
+        !crypto::isValidHexLength(hostPublicKeyHex, 64) ||
+        challengeNonce[0] == '\0' ||
+        std::strcmp(challengeNonce, m_wsAuthNonces[clientId].c_str()) != 0 ||
+        !validSignatureLength) {
+        Serial.printf("[Transport][WSServer] Invalid auth fields from client %u.\n",
+                      static_cast<unsigned>(clientId));
+        if (m_wsServer != nullptr) {
+            m_wsServer->disconnect(clientId);
+        }
+        return false;
+    }
+
+    uint8_t presentedPublicKey[32]{0};
+    if (!crypto::parseHex(hostPublicKeyHex, presentedPublicKey, sizeof(presentedPublicKey)) ||
+        !isTrustedHostPublicKey(presentedPublicKey)) {
+        Serial.printf("[Transport][WSServer] SECURITY REJECT: unpaired host key from client %u.\n",
+                      static_cast<unsigned>(clientId));
+        if (m_wsServer != nullptr) {
+            m_wsServer->disconnect(clientId);
+        }
+        return false;
+    }
+
+    std::string authMessage;
+    authMessage.reserve(256);
+    authMessage.append(m_deviceIdStr);
+    authMessage.push_back('|');
+    authMessage.append(challengeNonce);
+    authMessage.push_back('|');
+    authMessage.append(hostDevice);
+    authMessage.push_back('|');
+    authMessage.append(hostPublicKeyHex);
+
+    uint8_t signature[64]{0};
+    const size_t signatureBytes = std::strlen(signatureHex) == 128 ? 64 : 32;
+    const bool parsedSignature = crypto::parseHex(signatureHex, signature, signatureBytes);
+    bool verified = false;
+    if (parsedSignature && std::strlen(signatureHex) == 128) {
+        verified = crypto::ed25519Verify(
+            signature,
+            reinterpret_cast<const uint8_t*>(authMessage.data()),
+            authMessage.size(),
+            presentedPublicKey
+        );
+    } else if (parsedSignature && std::strlen(signatureHex) == 64) {
+        uint8_t secret[32]{0};
+        if (loadProvisionedDeviceSecret(secret)) {
+            uint8_t expected[32]{0};
+            verified = crypto::hmacSha256(
+                secret,
+                sizeof(secret),
+                reinterpret_cast<const uint8_t*>(authMessage.data()),
+                authMessage.size(),
+                expected
+            ) && crypto::constantTimeEqual(expected, signature, sizeof(expected));
+            crypto::secureZero(expected, sizeof(expected));
+        }
+        crypto::secureZero(secret, sizeof(secret));
+    }
+    crypto::secureZero(signature, sizeof(signature));
+    crypto::secureZero(presentedPublicKey, sizeof(presentedPublicKey));
+
+    if (!verified) {
+        Serial.printf("[Transport][WSServer] SECURITY REJECT: invalid challenge proof from client %u.\n",
+                      static_cast<unsigned>(clientId));
+        if (m_wsServer != nullptr) {
+            m_wsServer->disconnect(clientId);
+        }
+        return false;
+    }
+
+    m_authenticatedClientMask |= (1u << clientId);
+    m_wsAuthNonces[clientId].clear();
+    m_wsAuthDeadlineMs[clientId] = 0;
+    Serial.printf("[Transport][WSServer] Authenticated paired host '%s' on client %u.\n",
+                  hostDevice, static_cast<unsigned>(clientId));
+    sendHandshakeResponse(header.seqId, hostDevice, nullptr);
+    return true;
 }
 
 bool AgenticTransport::dispatchIncomingRawPacket(
@@ -661,6 +1403,19 @@ bool AgenticTransport::dispatchIncomingRawPacket(
         return false;
     }
 
+    const FrameType type = static_cast<FrameType>(header->frameType);
+    const bool isServerClient = !isOutbound && clientId < 32 &&
+                                (m_connectedClientMask & (1u << clientId)) != 0;
+    if (isServerClient && !isServerClientAuthenticated(clientId) &&
+        type != FrameType::HelloHandshake) {
+        Serial.printf("[Transport][WSServer] SECURITY REJECT: control frame %u before authentication from client %u.\n",
+                      static_cast<unsigned>(header->frameType), static_cast<unsigned>(clientId));
+        if (m_wsServer != nullptr) {
+            m_wsServer->disconnect(clientId);
+        }
+        return false;
+    }
+
     // Store verified frame into 256KB Octal PSRAM ring buffer
     if (m_rxRingBuffer != nullptr) {
         m_rxRingBuffer->write(data, length);
@@ -668,18 +1423,31 @@ bool AgenticTransport::dispatchIncomingRawPacket(
 
     const uint8_t* payload = data + sizeof(PetBotFrameHeader);
     const size_t payloadLen = header->payloadLen;
-    const FrameType type = static_cast<FrameType>(header->frameType);
-
+    if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
     m_activeClientId = clientId;
     m_isOutboundActive = isOutbound;
+    m_lastHeartbeatReceivedMs = millis();
+    if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
 
     // Handle internal protocol state transitions (Handshake, Mode, Heartbeat)
-    handleInternalFrame(*header, payload, payloadLen);
+    handleInternalFrame(*header, payload, payloadLen, clientId, isOutbound);
 
-    // Route to user-registered callback
+    if (isServerClient &&
+        type == FrameType::HelloHandshake && !isServerClientAuthenticated(clientId)) {
+        return false;
+    }
+
+    // Copy callback out under m_handlerMutex before invoking to avoid lock inversion / deadlock
+    FrameHandler handlerCopy;
+    if (m_handlerMutex) xSemaphoreTake(m_handlerMutex, portMAX_DELAY);
     auto it = m_frameHandlers.find(type);
-    if (it != m_frameHandlers.end() && it->second) {
-        it->second(*header, payload, payloadLen);
+    if (it != m_frameHandlers.end()) {
+        handlerCopy = it->second;
+    }
+    if (m_handlerMutex) xSemaphoreGive(m_handlerMutex);
+
+    if (handlerCopy) {
+        handlerCopy(*header, payload, payloadLen);
     }
 
     return true;
@@ -688,22 +1456,44 @@ bool AgenticTransport::dispatchIncomingRawPacket(
 void AgenticTransport::handleInternalFrame(
     const PetBotFrameHeader& header,
     const uint8_t* payload,
-    size_t payloadLen
+    size_t payloadLen,
+    uint8_t clientId,
+    bool isOutbound
 ) {
     const FrameType type = static_cast<FrameType>(header.frameType);
 
     switch (type) {
         case FrameType::HelloHandshake: {
             Serial.println("[Transport] Processing HELLO_HANDSHAKE frame...");
-            if (payloadLen > 0) {
+            const bool isServerClient = !isOutbound && clientId < 32 &&
+                                        (m_connectedClientMask & (1u << clientId)) != 0;
+            if (isServerClient) {
+                if (!isServerClientAuthenticated(clientId)) {
+                    authenticateServerClient(clientId, header, payload, payloadLen);
+                } else {
+                    Serial.printf("[Transport][WSServer] SECURITY REJECT: duplicate HELLO from client %u.\n",
+                                  static_cast<unsigned>(clientId));
+                    if (m_wsServer != nullptr) {
+                        m_wsServer->disconnect(clientId);
+                    }
+                }
+                break;
+            }
+            char hostDevice[96] = "";
+            char authChallengeNonce[129] = "";
+            if (payload != nullptr && payloadLen > 0) {
                 JsonDocument doc;
                 DeserializationError err = deserializeMsgPack(doc, payload, payloadLen);
                 if (!err) {
-                    const char* hostDevice = doc["deviceId"] | "desktop-host";
-                    Serial.printf("[Transport] Handshake from host: %s\n", hostDevice);
+                    const char* dId = doc["deviceId"] | "";
+                    const char* nonce = doc["authChallengeNonce"] | "";
+                    std::snprintf(hostDevice, sizeof(hostDevice), "%s", dId);
+                    std::snprintf(authChallengeNonce, sizeof(authChallengeNonce), "%s", nonce);
+                    Serial.printf("[Transport] Handshake from host: %s\n",
+                                  hostDevice[0] != '\0' ? hostDevice : "(unspecified)");
                 }
             }
-            sendHandshakeResponse(header.seqId);
+            sendHandshakeResponse(header.seqId, hostDevice, authChallengeNonce);
             break;
         }
 
@@ -745,14 +1535,93 @@ void AgenticTransport::handleInternalFrame(
     }
 }
 
-void AgenticTransport::sendHandshakeResponse(uint16_t reqSeqId) {
+void AgenticTransport::sendHandshakeResponse(
+    uint16_t reqSeqId,
+    const char* hostDeviceId,
+    const char* authChallengeNonce
+) {
+    uint64_t sdCapBytes = 0;
+    uint64_t sdFreeBytes = 0;
+    auto& storage = petbot::hal::StorageHal::instance();
+    if (storage.isSdMounted()) {
+        const auto sdStats = storage.getStats(petbot::hal::StorageDevice::MicroSD);
+        if (sdStats.isMounted) {
+            sdCapBytes = sdStats.totalBytes;
+            sdFreeBytes = sdStats.freeBytes;
+        }
+    }
+
     JsonDocument doc;
     doc["deviceId"] = m_deviceIdStr;
     doc["firmwareVersion"] = "1.0.0";
+    doc["wifiConnected"] = isWifiConnected();
+    if (isWifiConnected()) {
+        doc["wifiIp"] = getLocalIp().toString().c_str();
+    }
+    doc["wsPort"] = m_config.wsPort;
     doc["psramFreeBytes"] = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    doc["sdCardCapacityBytes"] = 32ULL * 1024 * 1024 * 1024; // 32GB SD Vault
-    doc["sdCardFreeBytes"] = 28ULL * 1024 * 1024 * 1024;
+    doc["sdCardCapacityBytes"] = sdCapBytes;
+    doc["sdCardFreeBytes"] = sdFreeBytes;
     doc["ed25519PublicKeyHex"] = m_publicKeyHex;
+
+    if (authChallengeNonce != nullptr && authChallengeNonce[0] != '\0') {
+        doc["authChallengeNonce"] = authChallengeNonce;
+
+        uint8_t secret[32]{0};
+        bool hasSecret = Touch2FAManager::instance().getDeviceSecret(secret);
+        if (!hasSecret) {
+            Preferences provPrefs;
+            if (provPrefs.begin("petbot_prov", true)) {
+                const String nvsSecretHex = provPrefs.getString("secret", "");
+                provPrefs.end();
+                if (nvsSecretHex.length() == 64 &&
+                    crypto::parseHex(nvsSecretHex.c_str(), secret, sizeof(secret))) {
+                    hasSecret = true;
+                }
+            }
+        }
+        if (!hasSecret && storage.exists("/flash/secrets/device_secret.bin")) {
+            size_t sLen = 0;
+            uint8_t* buf = storage.readFileToPsram("/flash/secrets/device_secret.bin", &sLen, nullptr, false);
+            if (buf != nullptr && sLen == sizeof(secret)) {
+                std::memcpy(secret, buf, sizeof(secret));
+                hasSecret = true;
+            }
+            if (buf != nullptr) {
+                crypto::secureZero(buf, sLen);
+                storage.freeBuffer(buf);
+            }
+        }
+
+        if (hasSecret && !crypto::isAllZero(secret, sizeof(secret))) {
+            std::string authMsg;
+            authMsg.reserve(256);
+            if (hostDeviceId != nullptr && hostDeviceId[0] != '\0') {
+                authMsg.append(hostDeviceId);
+                authMsg.push_back('|');
+            }
+            authMsg.append(authChallengeNonce);
+            authMsg.push_back('|');
+            authMsg.append(m_deviceIdStr);
+            authMsg.push_back('|');
+            authMsg.append(m_publicKeyHex);
+
+            uint8_t digest[32]{0};
+            if (crypto::hmacSha256(
+                    secret,
+                    sizeof(secret),
+                    reinterpret_cast<const uint8_t*>(authMsg.data()),
+                    authMsg.size(),
+                    digest)) {
+                char sigHex[65]{0};
+                crypto::toLowerHex(digest, sizeof(digest), sigHex);
+                doc["authSignatureHex"] = sigHex;
+                crypto::secureZero(sigHex, sizeof(sigHex));
+            }
+            crypto::secureZero(digest, sizeof(digest));
+        }
+        crypto::secureZero(secret, sizeof(secret));
+    }
 
     JsonArray caps = doc["capabilities"].to<JsonArray>();
     caps.add("audio_pcm");
@@ -761,10 +1630,17 @@ void AgenticTransport::sendHandshakeResponse(uint16_t reqSeqId) {
     caps.add("widgets");
     caps.add("touch_2fa");
 
-    char buffer[512];
-    const size_t packedLen = serializeMsgPack(doc, buffer, sizeof(buffer));
+    const size_t neededBytes = measureMsgPack(doc);
+    uint8_t stackBuf[768];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* outPtr = stackBuf;
+    if (neededBytes > sizeof(stackBuf)) {
+        heapBuf.resize(neededBytes);
+        outPtr = heapBuf.data();
+    }
+    const size_t packedLen = serializeMsgPack(doc, outPtr, neededBytes);
 
-    sendFrame(FrameType::HelloHandshake, reinterpret_cast<const uint8_t*>(buffer), packedLen, 0, reqSeqId);
+    sendFrame(FrameType::HelloHandshake, outPtr, packedLen, 0, reqSeqId);
     Serial.printf("[Transport] Sent HELLO_HANDSHAKE response (%u bytes)\n", static_cast<unsigned int>(packedLen));
 }
 
@@ -801,6 +1677,10 @@ void AgenticTransport::transitionToMode(RobotMode newMode) {
     m_currentMode = newMode;
     m_beaconPayload.mode = static_cast<uint8_t>(newMode);
     updateBleBeacon();
+    if (WiFi.isConnected()) {
+        MDNS.addServiceTxt("petbot", "tcp", "mode",
+                           newMode == RobotMode::AgenticConnected ? "agentic" : "normal");
+    }
 
     if (newMode == RobotMode::AgenticConnected) {
         m_lastHeartbeatReceivedMs = millis();
@@ -839,11 +1719,36 @@ void AgenticTransport::tickHeartbeatWatchdog() {
             sendHeartbeatPing();
         }
 
-        // Host drop timeout: if host drops for >6 seconds (6000ms), gracefully revert
+        // Host drop timeout: close stalled WS sockets and gracefully revert to NORMAL_OFFLINE
         if (now - m_lastHeartbeatReceivedMs > m_config.heartbeatTimeoutMs) {
             Serial.printf("[Transport] Host dropped! Heartbeat silence: %u ms (> %u ms). Gracefully reverting to NORMAL_OFFLINE.\n",
                           static_cast<unsigned int>(now - m_lastHeartbeatReceivedMs),
                           static_cast<unsigned int>(m_config.heartbeatTimeoutMs));
+
+            if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
+            if (m_hasConnectedClient && m_wsServer != nullptr) {
+                m_wsServer->disconnect();
+                m_hasConnectedClient = false;
+                m_connectedClientMask = 0;
+                m_authenticatedClientMask = 0;
+                m_wsAuthNonces.fill(std::string{});
+                m_wsAuthDeadlineMs.fill(0);
+            }
+            if (m_outboundConnected && m_wsClient != nullptr) {
+                m_wsClient->disconnect();
+                m_outboundConnected = false;
+                m_outboundTcpReady = false;
+                m_isOutboundActive = false;
+            }
+            std::vector<PendingWsPacket> pendingBatch;
+        if (!m_pendingWsPackets.empty()) {
+            pendingBatch.swap(m_pendingWsPackets);
+        }
+        if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
+
+        for (const auto& pkt : pendingBatch) {
+            dispatchIncomingRawPacket(pkt.data.data(), pkt.data.size(), pkt.clientId, pkt.isOutbound);
+        }
 
             transitionToMode(RobotMode::NormalOffline);
             ui::UIManager::instance().showToast("Offline Mode (Host Disconnected)", 3000);
@@ -872,20 +1777,28 @@ bool AgenticTransport::sendFrameToClient(
     uint8_t flags,
     uint16_t seqId
 ) {
+    if ((payload == nullptr && payloadLen > 0) || payloadLen > PETBOT_MAX_WS_PAYLOAD_BYTES) {
+        Serial.printf("[Transport] Invalid frame payload length: %u\n", static_cast<unsigned int>(payloadLen));
+        return false;
+    }
+
     const size_t totalBytes = sizeof(PetBotFrameHeader) + payloadLen + sizeof(uint32_t);
 
-    // Dynamic buffer allocation in PSRAM or internal stack
+    // Dynamic buffer allocation in PSRAM or fixed stack buffer (no alloca)
+    uint8_t stackBuf[1024];
     uint8_t* frameBuffer = nullptr;
     bool allocatedInPsram = false;
+    bool allocatedOnHeap = false;
 
-    if (totalBytes <= 1024) {
-        frameBuffer = static_cast<uint8_t*>(alloca(totalBytes));
+    if (totalBytes <= sizeof(stackBuf)) {
+        frameBuffer = stackBuf;
     } else {
         frameBuffer = static_cast<uint8_t*>(heap_caps_malloc(totalBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (frameBuffer != nullptr) {
             allocatedInPsram = true;
         } else {
             frameBuffer = static_cast<uint8_t*>(malloc(totalBytes));
+            allocatedOnHeap = (frameBuffer != nullptr);
         }
     }
 
@@ -893,6 +1806,8 @@ bool AgenticTransport::sendFrameToClient(
         Serial.println("[Transport] Failed to allocate buffer for frame transmission!");
         return false;
     }
+
+    if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
 
     // Build 12-byte packed Little-Endian header
     PetBotFrameHeader* header = reinterpret_cast<PetBotFrameHeader*>(frameBuffer);
@@ -926,6 +1841,9 @@ bool AgenticTransport::sendFrameToClient(
     } else if (m_bleClientConnected && m_bleTxChar != nullptr) {
         constexpr size_t BLE_NOTIFY_CHUNK_BYTES = 240;
         for (size_t offset = 0; offset < totalBytes; offset += BLE_NOTIFY_CHUNK_BYTES) {
+            if (!m_bleClientConnected || m_bleTxChar == nullptr) {
+                break;
+            }
             const size_t chunkLen = std::min(BLE_NOTIFY_CHUNK_BYTES, totalBytes - offset);
             m_bleTxChar->setValue(frameBuffer + offset, chunkLen);
             m_bleTxChar->notify();
@@ -933,12 +1851,14 @@ bool AgenticTransport::sendFrameToClient(
                 delay(1);
             }
         }
-        sentOk = true;
+        sentOk = m_bleClientConnected;
     }
+
+    if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
 
     if (allocatedInPsram) {
         heap_caps_free(frameBuffer);
-    } else if (totalBytes > 1024) {
+    } else if (allocatedOnHeap) {
         free(frameBuffer);
     }
 
@@ -948,6 +1868,7 @@ bool AgenticTransport::sendFrameToClient(
 void AgenticTransport::taskEntry(void* param) {
     auto* self = static_cast<AgenticTransport*>(param);
     self->taskLoop();
+    self->m_taskExited.store(true);
     vTaskDelete(nullptr);
 }
 
@@ -958,17 +1879,74 @@ void AgenticTransport::taskLoop() {
         // 1. Maintain Wi-Fi state & mDNS
         checkWifiStatus();
 
-        // 2. Poll WebSocket Server events
+        // 2. Poll WebSocket Server & Client events under recursive TX mutex (release before blocking TCP probe)
+        if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
         if (m_wsServer != nullptr) {
             m_wsServer->loop();
         }
+        bool needProbe = false;
+        std::string probeHost;
+        uint16_t probePort = 0;
+        IPAddress probeIp(0, 0, 0, 0);
+        const uint32_t nowMs = millis();
 
-        // 3. Poll WebSocket Client events
-        if (m_wsClient != nullptr) {
-            m_wsClient->loop();
+        if (m_wsClient != nullptr && m_outboundConfigured) {
+            if (!m_outboundConnected) {
+                if (!m_outboundTcpReady) {
+                    if (isWifiConnected() &&
+                        (m_lastOutboundProbeMs == 0 || (nowMs - m_lastOutboundProbeMs) >= 10000)) {
+                        m_lastOutboundProbeMs = nowMs;
+                        needProbe = true;
+                        probeHost = m_outboundHost;
+                        probePort = m_outboundPort;
+                        probeIp = m_outboundHostIp;
+                    }
+                } else if ((nowMs - m_outboundConnectStartMs) > 4000) {
+                    // Timeout stalled handshake cleanly before WiFiClient retries can freeze Core 0
+                    m_outboundTcpReady = false;
+                    m_lastOutboundProbeMs = nowMs;
+                    m_wsClient->disconnect();
+                }
+            }
+            if (m_outboundConnected || m_outboundTcpReady) {
+                m_wsClient->loop();
+            }
+        }
+        std::vector<PendingWsPacket> pendingBatch;
+        if (!m_pendingWsPackets.empty()) {
+            pendingBatch.swap(m_pendingWsPackets);
+        }
+        if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
+
+        for (const auto& pkt : pendingBatch) {
+            dispatchIncomingRawPacket(pkt.data.data(), pkt.data.size(), pkt.clientId, pkt.isOutbound);
         }
 
-        // 4. Tick Heartbeat timer & watchdog
+        if (needProbe && !probeHost.empty() && probePort > 0) {
+            if (probeOutboundTcpReachable(probeHost.c_str(), probePort, probeIp, 80)) {
+                if (m_txMutex) xSemaphoreTakeRecursive(m_txMutex, portMAX_DELAY);
+                if (m_wsClient != nullptr && m_outboundConfigured &&
+                    m_outboundHost == probeHost && m_outboundPort == probePort) {
+                    m_outboundHostIp = probeIp;
+                    m_outboundTcpReady = true;
+                    m_outboundConnectStartMs = millis();
+                    m_wsClient->begin(m_outboundHost.c_str(), m_outboundPort, m_outboundPath.c_str());
+                    m_wsClient->setReconnectInterval(10000);
+                    m_wsClient->enableHeartbeat(10000, 6000, 3);
+                }
+                std::vector<PendingWsPacket> pendingBatch;
+        if (!m_pendingWsPackets.empty()) {
+            pendingBatch.swap(m_pendingWsPackets);
+        }
+        if (m_txMutex) xSemaphoreGiveRecursive(m_txMutex);
+
+        for (const auto& pkt : pendingBatch) {
+            dispatchIncomingRawPacket(pkt.data.data(), pkt.data.size(), pkt.clientId, pkt.isOutbound);
+        }
+            }
+        }
+
+        // 3. Tick Heartbeat timer & watchdog
         tickHeartbeatWatchdog();
 
         // Yield CPU smoothly on Core 0

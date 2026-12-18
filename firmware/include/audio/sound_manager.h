@@ -4,6 +4,7 @@
 #include <functional>
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 
 namespace petbot::firmware::audio {
 
@@ -38,7 +39,12 @@ public:
 
     using SoundDispatchHook = std::function<void(SoundEffect)>;
     void setDispatchHook(SoundDispatchHook hook) {
-        m_hook = std::move(hook);
+        if (m_hookMutex != nullptr && xSemaphoreTake(m_hookMutex, portMAX_DELAY) == pdTRUE) {
+            m_hook = std::move(hook);
+            xSemaphoreGive(m_hookMutex);
+        } else {
+            m_hook = std::move(hook);
+        }
     }
 
     /**
@@ -51,6 +57,7 @@ private:
     ~SoundManager();
 
     QueueHandle_t m_soundQueue{nullptr};
+    SemaphoreHandle_t m_hookMutex{nullptr};
     SoundDispatchHook m_hook{nullptr};
 };
 

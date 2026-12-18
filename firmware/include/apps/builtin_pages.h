@@ -106,19 +106,15 @@ private:
     void renderAnalogClock(Canvas128x160& canvas, uint32_t nowMs) noexcept;
     void renderWeatherCard(Canvas128x160& canvas, int16_t y) noexcept;
     void renderWeatherIcon(Canvas128x160& canvas, int16_t cx, int16_t cy, WeatherCondition cond) noexcept;
-    void renderPeekingPetEyes(Canvas128x160& canvas, uint32_t nowMs) noexcept;
 
     void loadWeatherState() noexcept;
     void saveWeatherState() noexcept;
 
-    uint8_t clockMode_{0}; // 0 = Digital Cyberpunk, 1 = Analog Watch
+    uint8_t clockMode_{0}; // 0 = Minimalist Digital, 1 = Swiss Analog Watch
     WeatherCache weather_{};
     uint32_t epochOffsetSec_{0};
     int32_t tzOffsetSec_{0};
     char dateLabel_[20]{"SUN 15 NOV 2026"};
-    uint32_t nextBlinkMs_{3500};
-    bool peekingBlinkClosed_{false};
-    uint32_t blinkEndMs_{0};
 };
 
 // ============================================================================
@@ -172,7 +168,6 @@ private:
     void saveStats() noexcept;
 
     void renderArcProgressGauge(Canvas128x160& canvas, int16_t cx, int16_t cy, int16_t r, float progress) noexcept;
-    void renderMiniPetAvatar(Canvas128x160& canvas, int16_t cx, int16_t cy, bool isFocus) noexcept;
     void renderCelebrationOverlay(Canvas128x160& canvas, uint32_t nowMs) noexcept;
 
     PomodoroPhase phase_{PomodoroPhase::Focus};
@@ -219,6 +214,7 @@ public:
     void render(Canvas128x160& canvas) override;
 
     void addOrUpdateNote(const char* title, const char* body, bool pinned) noexcept;
+    void syncNotes(const NoteItem* items, uint8_t count) noexcept;
     bool setNotePinnedByTitle(const char* query, bool pinned) noexcept;
     bool deleteNoteByTitle(const char* query) noexcept;
     [[nodiscard]] const NotesFile& getNotes() const noexcept { return notes_; }
@@ -266,6 +262,7 @@ public:
     void render(Canvas128x160& canvas) override;
 
     bool addHabit(const char* title) noexcept;
+    void syncHabits(const HabitItem* items, uint8_t count) noexcept;
     bool setHabitCompletedByName(const char* query, bool completed = true) noexcept;
     bool removeHabitByName(const char* query) noexcept;
     [[nodiscard]] const HabitsFile& getHabits() const noexcept { return habits_; }

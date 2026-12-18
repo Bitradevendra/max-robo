@@ -163,6 +163,7 @@ export class CryptoVault {
   private readonly baseDir: string;
   private readonly keysPath: string;
   private readonly pairedDevicesPath: string;
+  private persistenceAvailable = true;
 
   private identity: HarnessIdentityKeys;
   private pairedDevicesStore: PairedDevicesStore;
@@ -450,11 +451,110 @@ export class CryptoVault {
     }
   }
 
+  public static buildHandshakeChallengeMessage(
+    harnessDeviceId: string,
+    authChallengeNonce: string,
+    peerDeviceId: string,
+    peerPublicKeyHex: string
+  ): string {
+    return `${harnessDeviceId}|${authChallengeNonce}|${peerDeviceId}|${peerPublicKeyHex}`;
+  }
+
+  public computeHandshakeHmacHex(
+    sharedHmacSecretHex: string,
+    harnessDeviceId: string,
+    authChallengeNonce: string,
+    peerDeviceId: string,
+    peerPublicKeyHex: string
+  ): string {
+    const msg = CryptoVault.buildHandshakeChallengeMessage(
+      harnessDeviceId,
+      authChallengeNonce,
+      peerDeviceId,
+      peerPublicKeyHex
+    );
+    return crypto
+      .createHmac("sha256", Buffer.from(sharedHmacSecretHex, "hex"))
+      .update(msg)
+      .digest("hex");
+  }
+
+  public verifyHandshakeChallengeResponse(params: {
+    harnessDeviceId: string;
+    authChallengeNonce: string;
+    peerDeviceId: string;
+    peerPublicKeyHex: string;
+    signatureHex: string;
+    sharedHmacSecretHex?: string | undefined;
+  }): boolean {
+    const {
+      harnessDeviceId,
+      authChallengeNonce,
+      peerDeviceId,
+      peerPublicKeyHex,
+      signatureHex,
+      sharedHmacSecretHex,
+    } = params;
+
+    if (!authChallengeNonce || !signatureHex) {
+      return false;
+    }
+
+    const candidates = [
+      CryptoVault.buildHandshakeChallengeMessage(
+        harnessDeviceId,
+        authChallengeNonce,
+        peerDeviceId,
+        peerPublicKeyHex
+      ),
+      `${authChallengeNonce}|${peerDeviceId}|${peerPublicKeyHex}`,
+    ];
+
+    // 1. Ed25519 signature (128 hex chars = 64 bytes)
+    if (signatureHex.length === 128 && peerPublicKeyHex.length === 64) {
+      for (const msg of candidates) {
+        if (this.verifyPeerEd25519Signature(msg, signatureHex, peerPublicKeyHex)) {
+          return true;
+        }
+      }
+    }
+
+    // 2. Shared HMAC-SHA256 signature (64 hex chars = 32 bytes) for MCU hardware
+    if (
+      signatureHex.length === 64 &&
+      sharedHmacSecretHex &&
+      /^[0-9a-fA-F]{64}$/.test(sharedHmacSecretHex)
+    ) {
+      try {
+        const secret = Buffer.from(sharedHmacSecretHex, "hex");
+        const provided = Buffer.from(signatureHex, "hex");
+        if (provided.length === 32) {
+          for (const msg of candidates) {
+            const expected = crypto.createHmac("sha256", secret).update(msg).digest();
+            if (crypto.timingSafeEqual(expected, provided)) {
+              return true;
+            }
+          }
+        }
+      } catch {
+        return false;
+      }
+    }
+
+    return false;
+  }
+
   // --- Internal Storage & Key Loading ---
 
   private ensureBaseDirectory(): void {
-    if (!fs.existsSync(this.baseDir)) {
-      fs.mkdirSync(this.baseDir, { recursive: true, mode: 0o700 });
+    try {
+      if (!fs.existsSync(this.baseDir)) {
+        fs.mkdirSync(this.baseDir, { recursive: true, mode: 0o700 });
+      }
+    } catch {
+      // Keep the vault usable for the current process when the configured
+      // persistence directory is read-only. Pairing will be session-scoped.
+      this.persistenceAvailable = false;
     }
   }
 
@@ -504,14 +604,20 @@ export class CryptoVault {
       createdAt: Date.now(),
     };
 
-    fs.writeFileSync(this.keysPath, JSON.stringify(identity, null, 2), {
-      encoding: "utf-8",
-      mode: 0o600,
-    });
-    try {
-      fs.chmodSync(this.keysPath, 0o600);
-    } catch {
-      // Windows permission fallback
+    if (this.persistenceAvailable) {
+      try {
+        fs.writeFileSync(this.keysPath, JSON.stringify(identity, null, 2), {
+          encoding: "utf-8",
+          mode: 0o600,
+        });
+        try {
+          fs.chmodSync(this.keysPath, 0o600);
+        } catch {
+          // Windows permission fallback
+        }
+      } catch {
+        this.persistenceAvailable = false;
+      }
     }
 
     return identity;
@@ -540,14 +646,21 @@ export class CryptoVault {
 
   private savePairedDevicesStore(store?: PairedDevicesStore): void {
     const toSave = store ?? this.pairedDevicesStore;
-    fs.writeFileSync(this.pairedDevicesPath, JSON.stringify(toSave, null, 2), {
-      encoding: "utf-8",
-      mode: 0o600,
-    });
+    if (!this.persistenceAvailable) return;
     try {
-      fs.chmodSync(this.pairedDevicesPath, 0o600);
+      fs.writeFileSync(this.pairedDevicesPath, JSON.stringify(toSave, null, 2), {
+        encoding: "utf-8",
+        mode: 0o600,
+      });
+      try {
+        fs.chmodSync(this.pairedDevicesPath, 0o600);
+      } catch {
+        // Windows permission fallback
+      }
     } catch {
-      // Windows permission fallback
+      // Pairing remains available in memory for this process; callers can
+      // continue operating while the host filesystem is temporarily locked.
+      this.persistenceAvailable = false;
     }
   }
 }

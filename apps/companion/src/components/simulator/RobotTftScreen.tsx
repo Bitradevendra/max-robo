@@ -110,7 +110,7 @@ export const RobotTftScreen: React.FC<RobotTftScreenProps> = ({
             key={key}
             style={{
               ...style,
-              backgroundColor: toCssColor(node.bgColor, "#232634"),
+              backgroundColor: toCssColor(node.bgColor, "#27272A"),
               borderRadius: "4px",
               overflow: "hidden",
               display: "flex",
@@ -120,7 +120,7 @@ export const RobotTftScreen: React.FC<RobotTftScreenProps> = ({
               style={{
                 width: node.orientation === "horizontal" ? `${progressPct}%` : "100%",
                 height: node.orientation === "vertical" ? `${progressPct}%` : "100%",
-                backgroundColor: toCssColor(node.fgColor, "#00F0FF"),
+                backgroundColor: toCssColor(node.fgColor, "#FFFFFF"),
                 transition: "width 0.2s ease-out, height 0.2s ease-out",
                 borderRadius: "4px",
               }}
@@ -130,6 +130,21 @@ export const RobotTftScreen: React.FC<RobotTftScreenProps> = ({
       }
 
       case "PetExpression":
+        if (widget.manifest.id !== "widget-pet-face-00") {
+          return (
+            <div
+              key={key}
+              style={{
+                ...style,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <div className="w-5 h-5 rounded-full border-2 border-zinc-400" />
+            </div>
+          );
+        }
         return (
           <div
             key={key}
@@ -245,19 +260,29 @@ export const RobotTftScreen: React.FC<RobotTftScreenProps> = ({
           </div>
         );
 
-      case "List":
+      case "List": {
+        const rawBinding = node.itemsBinding
+          ? stateSlots[node.itemsBinding] ?? widget.state[node.itemsBinding]?.initialValue
+          : undefined;
+        const rows =
+          typeof rawBinding === "string" && rawBinding.trim().length > 0
+            ? rawBinding.split(/\n|\\n/).map((s) => s.trim()).filter(Boolean).slice(0, 6)
+            : ["Inbox Ready", "Vitals Good", "Wi-Fi Synced"];
         return (
           <div key={key} style={{ ...style, overflow: "hidden" }}>
-            {["Inbox Ready", "Vitals Good", "Wi-Fi Synced"].map((item, idx) => (
+            {rows.map((item, idx) => (
               <div
                 key={idx}
                 style={{
                   height: `${node.rowHeight}px`,
-                  fontSize: "11px",
-                  color: "#F4F5F8",
+                  fontSize: "10px",
+                  color: "#18181B",
                   display: "flex",
                   alignItems: "center",
-                  borderBottom: "1px solid #232634",
+                  borderBottom: "1px solid #E4E4E7",
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
                 }}
               >
                 {item}
@@ -265,6 +290,7 @@ export const RobotTftScreen: React.FC<RobotTftScreenProps> = ({
             ))}
           </div>
         );
+      }
 
       default:
         return null;

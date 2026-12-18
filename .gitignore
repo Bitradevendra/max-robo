@@ -25,6 +25,7 @@ out/
 # Environment and secrets
 .env
 .env.*.local
+.secrets/
 *.pem
 *.key
 *.jks
@@ -43,4 +44,17 @@ pnpm-debug.log*
 
 # Local temporary files
 .tmp/
+firmware/test/build/
+*.exe
 
+# Local Python/runtime/build artifacts
+.venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*.obj
+storage/
+
+
+# Cloned upstream Hermes Agent harness
+vendor/hermes-agent/

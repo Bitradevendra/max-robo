@@ -63,6 +63,7 @@ export class CompanionClient {
 }
 
 // Export UI & Services
+export * from "./services/ed25519-signer.js";
 export * from "./services/robot-connection.js";
 export * from "./services/web-audio-synth.js";
 export * from "./services/ai-studio-compiler.js";

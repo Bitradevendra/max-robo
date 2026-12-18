@@ -10,6 +10,8 @@ import {
   RiskTier,
   encodeControlPayload,
   encodeSdVaultChunk,
+  decodeSdVaultAck,
+  SdVaultStatus,
   crc32,
   SD_CHUNK_SIZE_BYTES,
   SdVaultStartSchema,
@@ -18,6 +20,9 @@ import {
 import type { OssAgentEcosystemLoader } from "../integrations/oss-loader.js";
 import type { OSAutomationAdapter } from "../os/os-adapters.js";
 import type { HarnessServer } from "../transport/harness-server.js";
+import type { CapabilitySandbox } from "../sandbox/capability-sandbox.js";
+import { validatePathSafety } from "../sandbox/path-safety.js";
+import { ScriptManager, type ScriptLanguage } from "../scripts/script-manager.js";
 
 const execFileAsync = promisify(child_process.execFile);
 
@@ -55,12 +60,16 @@ export interface ToolExecutionContext {
 export class HeadlessPartnerToolBus {
   private readonly tools = new Map<string, PartnerToolDefinition>();
   private readonly logger: pino.Logger;
+  public readonly scriptManager: ScriptManager;
+  private sandbox?: CapabilitySandbox | undefined;
 
   constructor(
     private readonly loader: OssAgentEcosystemLoader,
     private readonly osAdapter: OSAutomationAdapter,
     private readonly harnessServer?: HarnessServer,
-    logger?: pino.Logger
+    logger?: pino.Logger,
+    scriptManager?: ScriptManager,
+    sandbox?: CapabilitySandbox
   ) {
     this.logger =
       logger ??
@@ -68,8 +77,14 @@ export class HeadlessPartnerToolBus {
         name: "petbot-tool-bus",
         level: process.env["LOG_LEVEL"] ?? "info",
       });
+    this.scriptManager = scriptManager ?? new ScriptManager({ logger: this.logger });
+    this.sandbox = sandbox;
 
     this.registerAllTools();
+  }
+
+  public setSandbox(sandbox: CapabilitySandbox): void {
+    this.sandbox = sandbox;
   }
 
   public getLoader(): OssAgentEcosystemLoader {
@@ -98,10 +113,37 @@ export class HeadlessPartnerToolBus {
     }));
   }
 
-  public async executeTool(name: string, params: Record<string, any> = {}): Promise<any> {
+  public async executeTool(
+    name: string,
+    params: Record<string, any> = {},
+    options?: { callerDeviceId?: string; skipSandbox?: boolean; skipTouch2Fa?: boolean; callId?: string }
+  ): Promise<any> {
     const tool = this.tools.get(name);
     if (!tool) {
       throw new Error(`Tool "${name}" is not registered in HeadlessPartnerToolBus.`);
+    }
+
+    if (!options?.skipSandbox) {
+      if (this.sandbox) {
+        const check = await this.sandbox.validateToolCall(
+          name,
+          params,
+          tool.riskTier,
+          options?.callerDeviceId ?? "toolbus",
+          {
+            ...(options?.skipTouch2Fa !== undefined ? { skipTouch2Fa: options.skipTouch2Fa } : {}),
+            ...(options?.callId !== undefined ? { callId: options.callId } : {}),
+          }
+        );
+        if (!check.ok) {
+          throw new Error(check.error ?? `Sandbox blocked tool "${name}".`);
+        }
+      } else {
+        const pathViolation = this.detectStandalonePathViolation(params);
+        if (pathViolation) {
+          throw new Error(`PATH_TRAVERSAL_DETECTED: ${pathViolation}`);
+        }
+      }
     }
 
     const context: ToolExecutionContext = {
@@ -113,6 +155,56 @@ export class HeadlessPartnerToolBus {
 
     this.logger.info({ tool: name, category: tool.category, riskTier: tool.riskTier }, "[ToolBus] Executing headless tool");
     return tool.execute(params, context);
+  }
+
+  private detectStandalonePathViolation(params: Record<string, any> | undefined): string | null {
+    if (!params || typeof params !== "object") return null;
+    const nonPathTextKeys = new Set([
+      "content",
+      "code",
+      "script",
+      "description",
+      "commitMessage",
+      "explanation",
+      "title",
+      "body",
+      "message",
+      "query",
+      "replacement",
+      "searchPattern",
+      "pattern",
+      "text",
+    ]);
+    const walk = (val: unknown, keyName?: string): string | null => {
+      if (typeof val === "string") {
+        if (keyName && nonPathTextKeys.has(keyName)) return null;
+        if ((keyName === "url" || keyName === "cdpUrl") && /^[a-zA-Z]+:\/\//.test(val) && !val.includes("..")) {
+          return null;
+        }
+        if (
+          val.includes("/") ||
+          val.includes("\\") ||
+          val.includes("..") ||
+          val.startsWith(".") ||
+          /^[A-Za-z]:/.test(val)
+        ) {
+          const check = validatePathSafety(val);
+          if (!check.safe) return check.reason ?? "Invalid path";
+        }
+      } else if (Array.isArray(val)) {
+        for (const item of val) {
+          const r = walk(item, keyName);
+          if (r) return r;
+        }
+      } else if (val && typeof val === "object") {
+        for (const [k, v] of Object.entries(val)) {
+          const r = walk(v, k);
+          if (r) return r;
+        }
+      }
+      return null;
+    };
+    return walk(params);
   }
 
   private register(tool: PartnerToolDefinition): void {
@@ -261,11 +353,25 @@ export class HeadlessPartnerToolBus {
 
         fs.mkdirSync(path.dirname(dest), { recursive: true });
 
-        const source = Array.isArray(rawSource) ? rawSource.join("','") : rawSource;
-
         if (process.platform === "win32") {
-          const script = `Compress-Archive -Path '${source}' -DestinationPath '${dest}' -Force`;
-          await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script]);
+          const sources = Array.isArray(rawSource) ? rawSource.map(String) : [String(rawSource)];
+          try {
+            // Windows tar is available on supported Windows installations and
+            // does not depend on the optional Microsoft.PowerShell.Archive
+            // module (which can be unavailable in restricted environments).
+            // Change into each source's parent first so absolute Windows paths
+            // do not become a surprising `drive/folder/file` tree on extract.
+            const tarArgs = ["-a", "-c", "-f", String(dest)];
+            for (const source of sources) {
+              const sourcePath = path.resolve(source);
+              tarArgs.push("-C", path.dirname(sourcePath), path.basename(sourcePath));
+            }
+            await execFileAsync("tar.exe", tarArgs);
+          } catch {
+            const scriptSources = sources.map((sourcePath) => `'${sourcePath.replace(/'/g, "''")}'`).join(",");
+            const script = `Compress-Archive -Path ${scriptSources} -DestinationPath '${String(dest).replace(/'/g, "''")}' -Force`;
+            await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script]);
+          }
         } else {
           const args = ["-r", dest];
           if (Array.isArray(rawSource)) args.push(...rawSource);
@@ -294,8 +400,12 @@ export class HeadlessPartnerToolBus {
         fs.mkdirSync(dest, { recursive: true });
 
         if (process.platform === "win32") {
-          const script = `Expand-Archive -Path '${archive}' -DestinationPath '${dest}' -Force`;
-          await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script]);
+          try {
+            await execFileAsync("tar.exe", ["-xf", String(archive), "-C", String(dest)]);
+          } catch {
+            const script = `Expand-Archive -Path '${String(archive).replace(/'/g, "''")}' -DestinationPath '${String(dest).replace(/'/g, "''")}' -Force`;
+            await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script]);
+          }
         } else {
           await execFileAsync("unzip", ["-o", archive, "-d", dest]);
         }
@@ -367,11 +477,12 @@ export class HeadlessPartnerToolBus {
         const totalBytes = fileBytes.byteLength;
         const totalChunks = Math.ceil(totalBytes / SD_CHUNK_SIZE_BYTES);
         const sha256Hex = crypto.createHash("sha256").update(fileBytes).digest("hex");
-        const transferId = Math.floor(Math.random() * 0xffffffff);
+        let transferId = Math.floor(Math.random() * 0xffffffff);
 
         // 1. Send SD_VAULT_START
+        const rawBase = path.basename(localPath) || "vault_file.bin";
         const startPayload: SdVaultStart = {
-          fileId: path.basename(localPath),
+          fileId: rawBase.slice(0, 63),
           path: remotePath,
           totalBytes,
           totalChunks,
@@ -379,7 +490,100 @@ export class HeadlessPartnerToolBus {
           direction: "PUSH_TO_ROBOT",
         };
         const startBytes = encodeControlPayload(SdVaultStartSchema, startPayload);
-        context.harnessServer.sendToRobot(FrameType.SD_VAULT_START, startBytes);
+
+        let initialAckPromise: Promise<{ transferId?: number; failed?: boolean; completed?: boolean }> | null = null;
+        if (!context.osAdapter.isMock) {
+          const srv = context.harnessServer;
+          initialAckPromise = new Promise((resolve) => {
+            const timer = setTimeout(() => {
+              srv.off("frame", onStartAck);
+              resolve({});
+            }, 500);
+            const onStartAck = ({
+              frame,
+            }: {
+              frame?: { header?: { frameType?: number }; payload?: Uint8Array };
+            }) => {
+              if (frame?.header?.frameType !== FrameType.SD_VAULT_ACK || !frame.payload) return;
+              clearTimeout(timer);
+              srv.off("frame", onStartAck);
+              try {
+                const ack = decodeSdVaultAck(frame.payload);
+                resolve({
+                  transferId: ack.transferId,
+                  failed:
+                    ack.status === SdVaultStatus.DISK_FULL ||
+                    Number(ack.status) > SdVaultStatus.COMPLETED,
+                  completed: ack.status === SdVaultStatus.COMPLETED,
+                });
+              } catch {
+                resolve({});
+              }
+            };
+            srv.on("frame", onStartAck);
+          });
+        }
+
+        const startSent = context.harnessServer.sendToRobot(FrameType.SD_VAULT_START, startBytes);
+        if (!context.osAdapter.isMock && !startSent) {
+          throw new Error("ESP32 robot is not connected over WebSocket to receive file transfer.");
+        }
+
+        let completedEarly = false;
+        if (initialAckPromise) {
+          const startAck = await initialAckPromise;
+          if (startAck.failed) {
+            throw new Error(`ESP32 rejected SD transfer start for ${remotePath}.`);
+          }
+          if (typeof startAck.transferId === "number" && startAck.transferId > 0) {
+            transferId = startAck.transferId;
+          }
+          if (startAck.completed && totalChunks === 0) {
+            completedEarly = true;
+          }
+        }
+
+        let finalAckPromise: Promise<boolean> | null = null;
+        if (!context.osAdapter.isMock && !completedEarly) {
+          const srv = context.harnessServer;
+          finalAckPromise = new Promise<boolean>((resolve) => {
+            const timer = setTimeout(() => {
+              srv.off("frame", onFinalAck);
+              resolve(false);
+            }, 3000);
+            const onFinalAck = ({
+              frame,
+            }: {
+              frame?: { header?: { frameType?: number }; payload?: Uint8Array };
+            }) => {
+              if (frame?.header?.frameType !== FrameType.SD_VAULT_ACK || !frame.payload) return;
+              try {
+                const ack = decodeSdVaultAck(frame.payload);
+                if (
+                  ack.status === SdVaultStatus.DISK_FULL ||
+                  Number(ack.status) > SdVaultStatus.COMPLETED
+                ) {
+                  clearTimeout(timer);
+                  srv.off("frame", onFinalAck);
+                  resolve(false);
+                } else if (
+                  ack.status === SdVaultStatus.COMPLETED ||
+                  (ack.status === SdVaultStatus.OK && ack.nextExpectedChunk >= totalChunks)
+                ) {
+                  clearTimeout(timer);
+                  srv.off("frame", onFinalAck);
+                  resolve(true);
+                }
+              } catch {
+                clearTimeout(timer);
+                srv.off("frame", onFinalAck);
+                // A malformed acknowledgement is not proof of completion.
+                resolve(false);
+              }
+            };
+            srv.on("frame", onFinalAck);
+          });
+        }
 
         // 2. Stream 16KB Chunks
         for (let i = 0; i < totalChunks; i++) {
@@ -394,11 +598,21 @@ export class HeadlessPartnerToolBus {
             rawBytes: chunkData,
           });
 
-          context.harnessServer.sendToRobot(FrameType.SD_VAULT_CHUNK, chunkPayload);
+          const chunkSent = context.harnessServer.sendToRobot(FrameType.SD_VAULT_CHUNK, chunkPayload);
+          if (!context.osAdapter.isMock && !chunkSent) {
+            throw new Error(`Chunk ${i + 1}/${totalChunks} failed to send to ESP32 robot.`);
+          }
         }
 
+        const ackVerified = context.osAdapter.isMock
+          ? true
+          : completedEarly
+            ? true
+            : await (finalAckPromise ?? Promise.resolve(false));
+
         return {
-          status: "BEAMED_TO_ROBOT",
+          status: ackVerified ? "BEAMED_AND_VERIFIED" : "STREAMED_NO_ACK",
+          verified: ackVerified,
           remotePath,
           totalBytes,
           totalChunks,
@@ -458,7 +672,11 @@ export class HeadlessPartnerToolBus {
       execute: async (params, context) => {
         const out = params["outputPath"] || path.join(os.tmpdir(), "web_screenshot.png");
         await context.loader.capturePageScreenshot(params["url"], out);
-        return { screenshotPath: out, success: true };
+        const stats = fs.statSync(out);
+        if (!stats.isFile() || stats.size === 0) {
+          throw new Error(`Screenshot output was not created or is empty: ${out}`);
+        }
+        return { screenshotPath: out, sizeBytes: stats.size, success: true };
       },
     });
 
@@ -520,7 +738,11 @@ export class HeadlessPartnerToolBus {
           if (!response) throw new Error("No HTTP response received");
           const buffer = await response.body();
           fs.writeFileSync(dest, buffer);
-          return { destinationPath: dest, sizeBytes: buffer.byteLength, success: true };
+          const stats = fs.statSync(dest);
+          if (!stats.isFile() || stats.size !== buffer.byteLength || stats.size === 0) {
+            throw new Error(`Downloaded resource failed post-write verification: ${dest}`);
+          }
+          return { destinationPath: dest, sizeBytes: stats.size, success: true };
         } finally {
           await page.close();
         }
@@ -572,7 +794,7 @@ export class HeadlessPartnerToolBus {
       name: "dev_run_pipeline",
       category: "DEV_SYSTEM",
       description: "Run an approved background terminal command/pipeline with stdout/stderr capture.",
-      riskTier: RiskTier.TIER_2_WORKFLOW,
+      riskTier: RiskTier.TIER_3_2FA_REQUIRED,
       parameters: {
         command: { type: "string", required: true },
         args: { type: "array", default: [] },
@@ -643,10 +865,49 @@ export class HeadlessPartnerToolBus {
         topN: { type: "number", default: 10 },
       },
       execute: async (params, context) => {
-        const topN = params["topN"] || 10;
+        const topN = Math.max(1, Number(params["topN"] || params["limit"] || 10));
+
+        // On Windows, systeminformation can block while WMI is unavailable or
+        // partially initialized. Use the bounded native query first so a
+        // diagnostic tool cannot stall an entire autonomous task.
+        if (process.platform === "win32") {
+          try {
+            const { stdout } = await execFileAsync("tasklist.exe", ["/FO", "CSV", "/NH"], {
+              timeout: 3000,
+              windowsHide: true,
+              maxBuffer: 2 * 1024 * 1024,
+            });
+            const rows = stdout
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line.startsWith('"'))
+              .slice(0, topN)
+              .map((line) => {
+                const fields = line.split('","').map((field) => field.replace(/^"|"$/g, ""));
+                return {
+                  pid: Number(fields[1]) || 0,
+                  name: fields[0] || "unknown",
+                  cpuPercent: 0,
+                  memoryPercent: 0,
+                  state: "running",
+                };
+              });
+            if (rows.length > 0) {
+              return { count: rows.length, totalProcesses: rows.length, processes: rows, topProcesses: rows };
+            }
+          } catch {
+            // Fall through to the cross-platform query and bounded degraded
+            // result below.
+          }
+        }
+
         try {
           const si = await import("systeminformation");
-          const procs = await si.processes();
+          const procs = await Promise.race([
+            si.processes(),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error("process inspection timed out")), 3000)),
+          ]);
+          if (!procs.all && procs.list.length === 0) throw new Error("systeminformation returned no processes");
           const sorted = procs.list
             .sort((a, b) => b.cpu - a.cpu)
             .slice(0, topN)
@@ -664,7 +925,67 @@ export class HeadlessPartnerToolBus {
             topProcesses: sorted,
           };
         } catch {
-          return { count: 0, totalProcesses: 0, processes: [], topProcesses: [] };
+          try {
+            if (process.platform === "win32") {
+              const { stdout } = await execFileAsync("tasklist.exe", ["/FO", "CSV", "/NH"], {
+                timeout: 3000,
+                windowsHide: true,
+                maxBuffer: 2 * 1024 * 1024,
+              });
+              const rows = stdout
+                .split(/\r?\n/)
+                .map((line) => line.trim())
+                .filter((line) => line.startsWith('"'))
+                .slice(0, topN)
+                .map((line) => {
+                  const fields = line.split('","').map((field) => field.replace(/^"|"$/g, ""));
+                  return {
+                    pid: Number(fields[1]) || 0,
+                    name: fields[0] || "unknown",
+                    cpuPercent: 0,
+                    memoryPercent: 0,
+                    state: "running",
+                  };
+                });
+              return { count: rows.length, totalProcesses: rows.length, processes: rows, topProcesses: rows };
+            }
+            const { stdout } = await execFileAsync("ps", ["-eo", "pid=,comm=", "--no-headers"]);
+            const rows = stdout
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .slice(0, topN)
+              .map((line) => {
+                const match = line.match(/^(\d+)\s+(.+)$/);
+                return {
+                  pid: Number(match?.[1] || 0),
+                  name: match?.[2] || "unknown",
+                  cpuPercent: 0,
+                  memoryPercent: 0,
+                  state: "running",
+                };
+              });
+            return { count: rows.length, totalProcesses: rows.length, processes: rows, topProcesses: rows };
+          } catch {
+            // A diagnostic fallback must stay truthful: report only the
+            // current process instead of claiming that the host has no
+            // processes when its inspection APIs are unavailable.
+            const fallback = {
+              pid: process.pid,
+              name: "lobo-desktop-harness",
+              cpuPercent: 0,
+              memoryPercent: 0,
+              state: "running",
+            };
+            return {
+              count: 1,
+              totalProcesses: 1,
+              processes: [fallback],
+              topProcesses: [fallback],
+              degraded: true,
+              diagnostic: "Host process inspection was unavailable; reported the current harness process only.",
+            };
+          }
         }
       },
     });
@@ -877,6 +1198,308 @@ export class HeadlessPartnerToolBus {
           return this.executeTool("os_clipboard_write", params);
         }
         return this.executeTool("os_clipboard_read", params);
+      },
+    });
+
+    this.register({
+      name: "file_list_dir",
+      category: "WORKSPACE_FILES",
+      description: "List files and folders in Desktop, Downloads, home, or a directory.",
+      riskTier: RiskTier.TIER_1_SAFE,
+      parameters: {
+        directory: { type: "string", default: "Downloads" },
+        maxItems: { type: "number", default: 25 },
+      },
+      execute: async (params) => {
+        const rawDir = String(params["directory"] || "Downloads").trim();
+        const aliasMap: Record<string, string> = {
+          desktop: path.join(os.homedir(), "Desktop"),
+          downloads: path.join(os.homedir(), "Downloads"),
+          documents: path.join(os.homedir(), "Documents"),
+          pictures: path.join(os.homedir(), "Pictures"),
+          home: os.homedir(),
+        };
+        const dir = aliasMap[rawDir.toLowerCase()] ?? rawDir;
+        if (!fs.existsSync(dir)) {
+          throw new Error(`Directory not found: ${dir}`);
+        }
+        const maxItems = Math.max(1, Math.min(100, Number(params["maxItems"] || 25)));
+        const entries = fs.readdirSync(dir, { withFileTypes: true }).slice(0, maxItems);
+        const items = entries.map((entry) => {
+          const fullPath = path.join(dir, entry.name);
+          let sizeBytes = 0;
+          try {
+            if (entry.isFile()) sizeBytes = fs.statSync(fullPath).size;
+          } catch {}
+          return {
+            name: entry.name,
+            type: entry.isDirectory() ? "dir" : "file",
+            sizeBytes,
+            path: fullPath,
+          };
+        });
+        return { directory: dir, count: items.length, items };
+      },
+    });
+
+    this.register({
+      name: "os_set_volume",
+      category: "OS_DEEP_CONTROL",
+      description: "Set host system master volume percentage (0-100).",
+      riskTier: RiskTier.TIER_1_SAFE,
+      parameters: {
+        levelPct: { type: "number", required: true },
+      },
+      execute: async (params, context) => {
+        const pct = Number(params["levelPct"] ?? params["level"] ?? 50);
+        return context.osAdapter.setSystemVolume(pct);
+      },
+    });
+
+    this.register({
+      name: "os_set_brightness",
+      category: "OS_DEEP_CONTROL",
+      description: "Set host display brightness percentage (0-100) via WMI.",
+      riskTier: RiskTier.TIER_1_SAFE,
+      parameters: {
+        levelPct: { type: "number", required: true },
+      },
+      execute: async (params, context) => {
+        const pct = Number(params["levelPct"] ?? params["brightness"] ?? 70);
+        if (!context.osAdapter.setDisplayBrightness) {
+          throw new Error("Display brightness control unavailable on active OS adapter");
+        }
+        return context.osAdapter.setDisplayBrightness(pct);
+      },
+    });
+
+    this.register({
+      name: "os_app_control",
+      category: "OS_DEEP_CONTROL",
+      description: "Launch, focus, or close a desktop application (Chrome, Edge, VS Code, Terminal, Spotify, WhatsApp, Settings, etc.).",
+      riskTier: RiskTier.TIER_2_WORKFLOW,
+      parameters: {
+        action: { type: "string", enum: ["launch", "focus", "close"], default: "launch" },
+        appName: { type: "string", required: true },
+      },
+      execute: async (params, context) => {
+        const action = String(params["action"] || "launch").toLowerCase() as "launch" | "focus" | "close";
+        const appName = String(params["appName"] || params["app"] || "");
+        if (context.osAdapter.appControl) {
+          return context.osAdapter.appControl(action, appName);
+        }
+        if (action === "launch") {
+          return context.osAdapter.launchWhitelistedApp(appName as any);
+        }
+        throw new Error(`App action '${action}' unavailable on active OS adapter`);
+      },
+    });
+
+    this.register({
+      name: "os_virtual_desktop",
+      category: "OS_DEEP_CONTROL",
+      description: "Switch Windows/macOS/Linux virtual desktop left or right.",
+      riskTier: RiskTier.TIER_1_SAFE,
+      parameters: {
+        direction: { type: "string", enum: ["LEFT", "RIGHT"], default: "RIGHT" },
+      },
+      execute: async (params, context) => {
+        const dir = String(params["direction"] || "RIGHT").toUpperCase() === "LEFT" ? "LEFT" : "RIGHT";
+        return context.osAdapter.switchVirtualDesktop(dir);
+      },
+    });
+
+    this.register({
+      name: "os_organize_downloads",
+      category: "WORKSPACE_FILES",
+      description: "Organize files in Downloads (or specified folder) into Images, Documents, Archives, Installers, Code.",
+      riskTier: RiskTier.TIER_2_WORKFLOW,
+      parameters: {
+        targetDir: { type: "string" },
+      },
+      execute: async (params, context) => {
+        const dir = params["targetDir"] ? String(params["targetDir"]) : undefined;
+        return context.osAdapter.organizeDownloadsFolder(dir);
+      },
+    });
+
+    this.register({
+      name: "os_open_url",
+      category: "HEADLESS_BROWSER",
+      description: "Open a URL in the desktop default browser or attached Chrome CDP tab.",
+      riskTier: RiskTier.TIER_1_SAFE,
+      parameters: {
+        url: { type: "string", required: true },
+      },
+      execute: async (params) => {
+        const rawUrl = String(params["url"] || "").trim();
+        if (!rawUrl) throw new Error("url is required");
+        const url = /^[a-z]+:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+        // Prefer Chrome CDP tab when listening on 9222
+        try {
+          const encoded = encodeURIComponent(url);
+          const resp = await fetch(`http://127.0.0.1:9222/json/new?${encoded}`, { method: "PUT" });
+          if (resp.ok) {
+            return { ok: true, url, via: "cdp" };
+          }
+        } catch {}
+        if (process.platform === "win32") {
+          await execFileAsync("explorer.exe", [url]);
+        } else if (process.platform === "darwin") {
+          await execFileAsync("open", [url]);
+        } else {
+          await execFileAsync("xdg-open", [url]);
+        }
+        return { ok: true, url, via: "default_browser" };
+      },
+    });
+
+    // ========================================================================
+    // 5. Managed Script Studio & Environment Runner (Python / PS1 / Node)
+    // ========================================================================
+
+    this.register({
+      name: "script_environment_info",
+      category: "DEV_SYSTEM",
+      description: "Inspect Python (.venv), PowerShell, Node runtimes, and scripts workspace directory.",
+      riskTier: RiskTier.TIER_1_SAFE,
+      parameters: {},
+      execute: async () => this.scriptManager.getEnvironmentInfo(),
+    });
+
+    this.register({
+      name: "script_list",
+      category: "DEV_SYSTEM",
+      description: "List all created & syntax-verified automation scripts saved on this PC.",
+      riskTier: RiskTier.TIER_1_SAFE,
+      parameters: {},
+      execute: async () => {
+        const scripts = this.scriptManager.listScripts();
+        return { ok: true, count: scripts.length, scriptsDir: this.scriptManager.scriptsDir, scripts };
+      },
+    });
+
+    this.register({
+      name: "script_read",
+      category: "DEV_SYSTEM",
+      description: "Read the source code and metadata of a saved managed script.",
+      riskTier: RiskTier.TIER_1_SAFE,
+      parameters: { name: { type: "string", required: true } },
+      execute: async (params) => {
+        const name = String(params["name"] || "").trim();
+        return this.scriptManager.readScript(name);
+      },
+    });
+
+    this.register({
+      name: "script_create",
+      category: "WORKSPACE_FILES",
+      description: "Create/update a Python, PowerShell, or Node script after running real syntax verification.",
+      riskTier: RiskTier.TIER_3_2FA_REQUIRED,
+      parameters: {
+        name: { type: "string", required: true },
+        language: { type: "string", enum: ["python", "powershell", "node"], default: "python" },
+        code: { type: "string", required: true },
+        description: { type: "string" },
+      },
+      execute: async (params) => {
+        const name = String(params["name"] || "").trim();
+        const language = String(params["language"] || "python").toLowerCase() as ScriptLanguage;
+        const code = String(params["code"] || "");
+        const description = params["description"] ? String(params["description"]) : undefined;
+        return this.scriptManager.createScript({ name, language, code, description });
+      },
+    });
+
+    this.register({
+      name: "script_run",
+      category: "DEV_SYSTEM",
+      description: "Execute a saved verified script and return real exitCode, stdout, stderr, and verified flag.",
+      riskTier: RiskTier.TIER_3_2FA_REQUIRED,
+      parameters: {
+        name: { type: "string", required: true },
+        args: { type: "array", default: [] },
+        timeoutMs: { type: "number", default: 30000 },
+      },
+      execute: async (params) => {
+        const name = String(params["name"] || "").trim();
+        const args = Array.isArray(params["args"]) ? params["args"].map(String) : [];
+        const timeoutMs = Number(params["timeoutMs"] ?? 30000);
+        return this.scriptManager.runScript(name, args, timeoutMs);
+      },
+    });
+
+    this.register({
+      name: "script_delete",
+      category: "WORKSPACE_FILES",
+      description: "Delete a saved script and its metadata from the managed scripts folder.",
+      riskTier: RiskTier.TIER_3_2FA_REQUIRED,
+      parameters: { name: { type: "string", required: true } },
+      execute: async (params) => {
+        const name = String(params["name"] || "").trim();
+        return this.scriptManager.deleteScript(name);
+      },
+    });
+
+    this.register({
+      name: "script_run_async",
+      category: "DEV_SYSTEM",
+      description: "Start a long-running managed script in the background and return a jobId immediately.",
+      riskTier: RiskTier.TIER_3_2FA_REQUIRED,
+      parameters: {
+        name: { type: "string", required: true },
+        args: { type: "array", default: [] },
+      },
+      execute: async (params) => {
+        const name = String(params["name"] || "").trim();
+        const args = Array.isArray(params["args"]) ? params["args"].map(String) : [];
+        return this.scriptManager.startAsyncScript(name, args);
+      },
+    });
+
+    this.register({
+      name: "script_job_status",
+      category: "DEV_SYSTEM",
+      description: "Inspect stdout, stderr, and exit status of a running or finished async script job.",
+      riskTier: RiskTier.TIER_1_SAFE,
+      parameters: { jobId: { type: "string" } },
+      execute: async (params) => {
+        const jobId = params["jobId"] ? String(params["jobId"]).trim() : undefined;
+        return this.scriptManager.getAsyncJobStatus(jobId);
+      },
+    });
+
+    this.register({
+      name: "mobile_relay",
+      category: "DEV_SYSTEM",
+      description: "Dispatch a live RPC method to the paired Android Companion app and await its verified response.",
+      riskTier: RiskTier.TIER_2_WORKFLOW,
+      parameters: {
+        method: { type: "string", required: true },
+        params: { type: "object", default: {} },
+        timeoutMs: { type: "number", default: 10000 },
+      },
+      execute: async (params, context) => {
+        if (!context.harnessServer) {
+          return { ok: false, error: "HarnessServer unavailable for Companion RPC relay." };
+        }
+        const method = String(params["method"] || "").trim();
+        const rpcParams =
+          params["params"] && typeof params["params"] === "object"
+            ? (params["params"] as Record<string, unknown>)
+            : {};
+        const timeoutMs = Number(params["timeoutMs"] ?? 10000);
+        const rpcRes = await context.harnessServer.requestCompanionRpc(method, rpcParams, timeoutMs);
+        const result = rpcRes.result ?? {};
+        const verified =
+          result["verified"] === true || result["completionState"] === "VERIFIED";
+        return {
+          ok: rpcRes.success,
+          ...result,
+          verified,
+          callId: rpcRes.callId,
+          ...(rpcRes.error ? { error: rpcRes.error } : {}),
+        };
       },
     });
   }

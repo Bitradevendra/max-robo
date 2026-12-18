@@ -12,7 +12,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Required on Android 14+ when the foreground service continues microphone capture. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <!-- Standard Android Bluetooth LE Permissions (Legacy Android <= 11 capped at SDK 30) -->
     <uses-permission
@@ -42,6 +45,14 @@
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
+    <!-- Foreground Keep-Alive & Battery Unrestricted Service for Background Multi-Step Tasks & Low-Latency Voice -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
     <!-- Standard Android 11+ Package Visibility for Intent Actions & App Launcher -->
     <queries>
         <intent>
@@ -69,6 +80,15 @@
         </intent>
         <intent>
             <action android:name="android.intent.action.SET_TIMER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEARCH" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
         </intent>
     </queries>
 
@@ -119,6 +139,37 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+
+        <!-- Notification Listener Service for Reading & Replying to Messages -->
+        <service
+            android:name="com.petbot.companion.harness.PetBotNotificationListenerService"
+            android:label="Lobo Notification Access"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Accessibility Service for Screen Inspection & UI Interaction -->
+        <service
+            android:name="com.petbot.companion.harness.PetBotAccessibilityService"
+            android:label="Lobo Screen Control"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/petbot_accessibility_config" />
+        </service>
+
+        <!-- Foreground Service Keeping ESP32 Connection & Multi-Step Tasks Alive -->
+        <service
+            android:name="com.petbot.companion.harness.PetBotForegroundService"
+            android:foregroundServiceType="connectedDevice|dataSync|microphone"
+            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

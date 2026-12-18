@@ -6,7 +6,9 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
@@ -24,8 +26,40 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(PetBotMobileHarnessPlugin.class);
         super.onCreate(savedInstanceState);
 
+        final OnBackPressedCallback backCallback = new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+                if (webView == null) {
+                    setEnabled(false);
+                    getOnBackPressedDispatcher().onBackPressed();
+                    setEnabled(true);
+                    return;
+                }
+                final OnBackPressedCallback self = this;
+                webView.evaluateJavascript(
+                    "(() => { const ev = new CustomEvent('petbotBackPressed', { cancelable: true }); window.dispatchEvent(ev); return ev.defaultPrevented; })()",
+                    value -> {
+                        if (!"true".equals(value)) {
+                            self.setEnabled(false);
+                            getOnBackPressedDispatcher().onBackPressed();
+                            self.setEnabled(true);
+                        }
+                    }
+                );
+            }
+        };
+        getOnBackPressedDispatcher().addCallback(this, backCallback);
+
         if (getBridge() != null && getBridge().getWebView() != null) {
             WebView webView = getBridge().getWebView();
+            WebSettings settings = webView.getSettings();
+            settings.setJavaScriptEnabled(true);
+            settings.setDomStorageEnabled(true);
+            // Do not let arbitrary HTTP content be mixed into the app WebView.
+            // Authenticated local robot/desktop links are opened by the native
+            // bridge; the UI itself must remain HTTPS/local-only.
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
             webView.setVerticalScrollBarEnabled(true);
             webView.setScrollbarFadingEnabled(true);
             webView.setOverScrollMode(View.OVER_SCROLL_ALWAYS);

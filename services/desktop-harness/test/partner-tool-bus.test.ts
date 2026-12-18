@@ -189,29 +189,36 @@ describe("Autonomous Desktop Partner Harness - Headless Tool Bus & Robot Live HU
     const receivedFrames: { type: FrameType; payload: Uint8Array }[] = [];
 
     await new Promise<void>((resolve) => {
-      robotWs.on("open", () => {
-        // Send HELLO_HANDSHAKE
-        const handshake: HelloHandshake = {
-          deviceId: "esp32-s3-test-robot",
-          firmwareVersion: "1.0.0",
-          psramFreeBytes: 6000000,
-          sdCardCapacityBytes: 32000000000,
-          sdCardFreeBytes: 30000000000,
-          ed25519PublicKeyHex: robotPubKeyHex,
-          capabilities: ["screen_128x160", "touch_2fa", "TFT_128X160"],
-        };
-        const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
-        const frame = encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1);
-        robotWs.send(frame);
-      });
-
       robotWs.on("message", (data: Buffer) => {
         parser.push(new Uint8Array(data));
       });
 
       parser.onFrame((frame) => {
         receivedFrames.push({ type: frame.header.frameType, payload: frame.payload });
-        if (frame.header.frameType === FrameType.MODE_TRANSITION) {
+        if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+          const serverHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          const nonce = serverHello.authChallengeNonce!;
+          const authSignatureHex = crypto
+            .sign(
+              null,
+              Buffer.from(`${serverHello.deviceId}|${nonce}|esp32-s3-test-robot|${robotPubKeyHex}`, "utf-8"),
+              robotKeyPair.privateKey
+            )
+            .toString("hex");
+          const handshake: HelloHandshake = {
+            deviceId: "esp32-s3-test-robot",
+            firmwareVersion: "1.0.0",
+            psramFreeBytes: 6000000,
+            sdCardCapacityBytes: 32000000000,
+            sdCardFreeBytes: 30000000000,
+            ed25519PublicKeyHex: robotPubKeyHex,
+            capabilities: ["screen_128x160", "touch_2fa", "TFT_128X160"],
+            authChallengeNonce: nonce,
+            authSignatureHex,
+          };
+          const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
+          robotWs.send(encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1));
+        } else if (frame.header.frameType === FrameType.MODE_TRANSITION) {
           resolve();
         }
       });
@@ -303,27 +310,35 @@ describe("Autonomous Desktop Partner Harness - Headless Tool Bus & Robot Live HU
     let challengeReceived: Touch2FaChallenge | null = null;
 
     await new Promise<void>((resolve) => {
-      robotWs.on("open", () => {
-        const handshake: HelloHandshake = {
-          deviceId: "esp32-s3-2fa-robot",
-          firmwareVersion: "1.0.0",
-          psramFreeBytes: 6000000,
-          sdCardCapacityBytes: 32000000000,
-          sdCardFreeBytes: 30000000000,
-          ed25519PublicKeyHex: robotPubKeyHex,
-          capabilities: ["touch_2fa", "screen_128x160"],
-        };
-        const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
-        const frame = encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1);
-        robotWs.send(frame);
-      });
-
       robotWs.on("message", (data: Buffer) => {
         parser.push(new Uint8Array(data));
       });
 
       parser.onFrame((frame) => {
-        if (frame.header.frameType === FrameType.MODE_TRANSITION) {
+        if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+          const serverHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          const nonce = serverHello.authChallengeNonce!;
+          const authSignatureHex = crypto
+            .sign(
+              null,
+              Buffer.from(`${serverHello.deviceId}|${nonce}|esp32-s3-2fa-robot|${robotPubKeyHex}`, "utf-8"),
+              robotKeyPair.privateKey
+            )
+            .toString("hex");
+          const handshake: HelloHandshake = {
+            deviceId: "esp32-s3-2fa-robot",
+            firmwareVersion: "1.0.0",
+            psramFreeBytes: 6000000,
+            sdCardCapacityBytes: 32000000000,
+            sdCardFreeBytes: 30000000000,
+            ed25519PublicKeyHex: robotPubKeyHex,
+            capabilities: ["touch_2fa", "screen_128x160"],
+            authChallengeNonce: nonce,
+            authSignatureHex,
+          };
+          const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
+          robotWs.send(encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1));
+        } else if (frame.header.frameType === FrameType.MODE_TRANSITION) {
           resolve();
         } else if (frame.header.frameType === FrameType.TOUCH_2FA_CHALLENGE) {
           challengeReceived = decodeControlPayload(Touch2FaChallengeSchema, frame.payload);
@@ -393,27 +408,35 @@ describe("Autonomous Desktop Partner Harness - Headless Tool Bus & Robot Live HU
     const parser = new FrameStreamParser();
 
     await new Promise<void>((resolve) => {
-      robotWs.on("open", () => {
-        const handshake: HelloHandshake = {
-          deviceId: "esp32-s3-reject-robot",
-          firmwareVersion: "1.0.0",
-          psramFreeBytes: 6000000,
-          sdCardCapacityBytes: 32000000000,
-          sdCardFreeBytes: 30000000000,
-          ed25519PublicKeyHex: robotPubKeyHex,
-          capabilities: ["touch_2fa"],
-        };
-        const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
-        const frame = encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1);
-        robotWs.send(frame);
-      });
-
       robotWs.on("message", (data: Buffer) => {
         parser.push(new Uint8Array(data));
       });
 
       parser.onFrame((frame) => {
-        if (frame.header.frameType === FrameType.MODE_TRANSITION) {
+        if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+          const serverHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          const nonce = serverHello.authChallengeNonce!;
+          const authSignatureHex = crypto
+            .sign(
+              null,
+              Buffer.from(`${serverHello.deviceId}|${nonce}|esp32-s3-reject-robot|${robotPubKeyHex}`, "utf-8"),
+              robotKeyPair.privateKey
+            )
+            .toString("hex");
+          const handshake: HelloHandshake = {
+            deviceId: "esp32-s3-reject-robot",
+            firmwareVersion: "1.0.0",
+            psramFreeBytes: 6000000,
+            sdCardCapacityBytes: 32000000000,
+            sdCardFreeBytes: 30000000000,
+            ed25519PublicKeyHex: robotPubKeyHex,
+            capabilities: ["touch_2fa"],
+            authChallengeNonce: nonce,
+            authSignatureHex,
+          };
+          const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
+          robotWs.send(encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1));
+        } else if (frame.header.frameType === FrameType.MODE_TRANSITION) {
           resolve();
         } else if (frame.header.frameType === FrameType.TOUCH_2FA_CHALLENGE) {
           const challenge = decodeControlPayload(Touch2FaChallengeSchema, frame.payload);
@@ -465,12 +488,16 @@ describe("Autonomous Desktop Partner Harness - Headless Tool Bus & Robot Live HU
 
   it("integrates seamlessly into DesktopHarnessDaemon via RPC list_partner_tools and execute_partner_tool", async () => {
     const DAEMON_PORT = 9554;
+    const daemonDir = fs.mkdtempSync(path.join(os.tmpdir(), "petbot-daemon-toolbus-"));
     const daemon = new DesktopHarnessDaemon({
       port: DAEMON_PORT,
       host: "127.0.0.1",
       allowPairingMode: true,
       bonjourEnabled: false,
       enableTelemetryBroadcasting: false,
+      auditLogFilePath: path.join(daemonDir, "audit.jsonl"),
+      workflowsFilePath: path.join(daemonDir, "workflows.json"),
+      vaultOptions: { baseDir: daemonDir },
     });
     await daemon.start();
 
@@ -484,33 +511,53 @@ describe("Autonomous Desktop Partner Harness - Headless Tool Bus & Robot Live HU
     const parser = new FrameStreamParser();
     const responses: any[] = [];
 
-    await new Promise<void>((resolve) => {
-      clientWs.on("open", () => {
-        const handshake: HelloHandshake = {
-          deviceId: "companion-client-test",
-          firmwareVersion: "1.0.0",
-          psramFreeBytes: 0,
-          sdCardCapacityBytes: 0,
-          sdCardFreeBytes: 0,
-          ed25519PublicKeyHex: crypto.randomBytes(32).toString("hex"),
-          capabilities: ["rpc_client"],
-        };
-        const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
-        const frame = encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1);
-        clientWs.send(frame);
-      });
+    const clientKeys = crypto.generateKeyPairSync("ed25519");
+    const clientPubKeyHex = clientKeys.publicKey
+      .export({ type: "spki", format: "der" })
+      .subarray(-32)
+      .toString("hex");
 
+    const authPromise = new Promise<void>((resolve) => {
+      (daemon as any).server.once("authenticated", () => resolve());
+    });
+
+    await new Promise<void>((resolve) => {
       clientWs.on("message", (data: Buffer) => {
         parser.push(new Uint8Array(data));
       });
 
       parser.onFrame((frame) => {
-        if (frame.header.frameType === FrameType.HARNESS_RPC_RES) {
+        if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+          const serverHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          const nonce = serverHello.authChallengeNonce!;
+          const authSignatureHex = crypto
+            .sign(
+              null,
+              Buffer.from(`${serverHello.deviceId}|${nonce}|companion-client-test|${clientPubKeyHex}`, "utf-8"),
+              clientKeys.privateKey
+            )
+            .toString("hex");
+          const handshake: HelloHandshake = {
+            deviceId: "companion-client-test",
+            firmwareVersion: "1.0.0",
+            psramFreeBytes: 0,
+            sdCardCapacityBytes: 0,
+            sdCardFreeBytes: 0,
+            ed25519PublicKeyHex: clientPubKeyHex,
+            capabilities: ["rpc_client"],
+            authChallengeNonce: nonce,
+            authSignatureHex,
+          };
+          const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
+          clientWs.send(encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1));
+          resolve();
+        } else if (frame.header.frameType === FrameType.HARNESS_RPC_RES) {
           responses.push(frame.payload);
         }
-        resolve();
       });
     });
+
+    await authPromise;
 
     // 1. Send RPC list_partner_tools
     const listReq: HarnessRpcReq = {
@@ -541,5 +588,36 @@ describe("Autonomous Desktop Partner Harness - Headless Tool Bus & Robot Live HU
 
     clientWs.close();
     await daemon.stop();
+    try {
+      fs.rmSync(daemonDir, { recursive: true, force: true });
+    } catch {}
+  });
+
+  it("confines OssAgentEcosystemLoader native filesystem fallback to allowed workspace roots", async () => {
+    const allowedFile = path.join(tempDir, "safe.txt");
+    const writeSafe = await ossLoader.callMcpTool("filesystem", "write_file", {
+      path: allowedFile,
+      content: "safe workspace content",
+    });
+    expect(writeSafe.isError).toBeFalsy();
+
+    const readSafe = await ossLoader.callMcpTool("filesystem", "read_file", {
+      path: allowedFile,
+    });
+    expect(readSafe.isError).toBeFalsy();
+    expect(readSafe.content[0]?.text).toBe("safe workspace content");
+
+    // Sensitive dotfile & outside-root access must be rejected
+    const blockedDotfile = await ossLoader.callMcpTool("filesystem", "read_file", {
+      path: path.join(os.homedir(), ".ssh", "id_rsa"),
+    });
+    expect(blockedDotfile.isError).toBe(true);
+    expect(blockedDotfile.content[0]?.text).toContain("Security");
+
+    const blockedEtc = await ossLoader.callMcpTool("filesystem", "read_file", {
+      path: "/etc/passwd",
+    });
+    expect(blockedEtc.isError).toBe(true);
+    expect(blockedEtc.content[0]?.text).toContain("Security");
   });
 });

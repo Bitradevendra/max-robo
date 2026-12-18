@@ -562,22 +562,60 @@ describe("VirtualRobotServer Full-Stack Network Integration", () => {
 
   it("accepts binary WebSocket connections and responds to frames", async () => {
     const ws = new WebSocket(`ws://127.0.0.1:${wsPort}`);
+    let resolvePong: ((frame: DecodedFrame) => void) | null = null;
+    const receivedFramePromise = new Promise<DecodedFrame>((resolve) => {
+      resolvePong = resolve;
+    });
+
+    let authResponseSent = false;
+    const authReady = new Promise<void>((resolve, reject) => {
+      ws.on("message", (data) => {
+        const buf = Buffer.isBuffer(data) ? new Uint8Array(data) : new Uint8Array(data as ArrayBuffer);
+        const decoded = decodeFrame(buf);
+        if (decoded.header.frameType === FrameType.HELLO_HANDSHAKE && !authResponseSent) {
+          try {
+            const serverHello = decodeControlPayload(HelloHandshakeSchema, decoded.payload);
+            const keyPair = crypto.generateKeyPairSync("ed25519");
+            const publicKeyDer = keyPair.publicKey.export({ type: "spki", format: "der" });
+            const publicKeyHex = publicKeyDer.subarray(-32).toString("hex");
+            const companionDeviceId = "test-companion";
+            const signedMessage = Buffer.from(
+              `${serverHello.deviceId}|${serverHello.authChallengeNonce}|${companionDeviceId}|${publicKeyHex}`,
+              "utf8"
+            );
+            const signatureHex = crypto.sign(null, signedMessage, keyPair.privateKey).toString("hex");
+            const companionHello = encodeControlPayload(HelloHandshakeSchema, {
+              deviceId: companionDeviceId,
+              firmwareVersion: "test-companion",
+              psramFreeBytes: 0,
+              sdCardCapacityBytes: 0,
+              sdCardFreeBytes: 0,
+              ed25519PublicKeyHex: publicKeyHex,
+              capabilities: ["COMPANION_APP"],
+              authChallengeNonce: serverHello.authChallengeNonce,
+              authSignatureHex: signatureHex,
+            });
+            authResponseSent = true;
+            ws.send(encodeFrame(FrameType.HELLO_HANDSHAKE, companionHello, 2));
+            resolve();
+          } catch (err) {
+            reject(err);
+          }
+          return;
+        }
+        if (decoded.header.frameType === FrameType.HEARTBEAT_PONG) {
+          resolvePong?.(decoded);
+        }
+      });
+    });
 
     await new Promise<void>((resolve, reject) => {
       ws.on("open", () => resolve());
       ws.on("error", (err) => reject(err));
     });
 
+    await authReady;
     const pingFrame = encodeFrame(FrameType.HEARTBEAT_PING, new Uint8Array(0), 1234);
-
-    const receivedFramePromise = new Promise<DecodedFrame>((resolve) => {
-      ws.on("message", (data) => {
-        const buf = Buffer.isBuffer(data) ? new Uint8Array(data) : new Uint8Array(data as ArrayBuffer);
-        const decoded = decodeFrame(buf);
-        resolve(decoded);
-      });
-    });
-
     ws.send(pingFrame);
 
     const received = await receivedFramePromise;

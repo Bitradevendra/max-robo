@@ -287,6 +287,95 @@ bool UIManager::unregisterWidgetPage(const char* pageId) {
     return unregisterPage(pageId);
 }
 
+bool UIManager::reorderWidgetPages(const std::vector<std::string>& orderedIds) {
+#ifdef ESP32
+    if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return false;
+    }
+#endif
+
+    if (m_widgetSlots.empty()) {
+#ifdef ESP32
+        if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+        return true;
+    }
+
+    std::shared_ptr<IAppPage> prevActive =
+        (m_activePageIndex < m_pages.size()) ? m_pages[m_activePageIndex] : nullptr;
+
+    std::vector<std::shared_ptr<IAppPage>> reorderedWidgets;
+    reorderedWidgets.reserve(m_widgetSlots.size());
+    for (const auto& targetId : orderedIds) {
+        for (const auto& slot : m_widgetSlots) {
+            if (slot && targetId == slot->getPageId()) {
+                bool alreadyAdded = false;
+                for (const auto& added : reorderedWidgets) {
+                    if (added == slot) {
+                        alreadyAdded = true;
+                        break;
+                    }
+                }
+                if (!alreadyAdded) {
+                    reorderedWidgets.push_back(slot);
+                }
+            }
+        }
+    }
+    for (const auto& slot : m_widgetSlots) {
+        if (!slot) continue;
+        bool alreadyAdded = false;
+        for (const auto& added : reorderedWidgets) {
+            if (added == slot) {
+                alreadyAdded = true;
+                break;
+            }
+        }
+        if (!alreadyAdded) {
+            reorderedWidgets.push_back(slot);
+        }
+    }
+
+    // Preserve built-in pages in their relative order before appending reordered widgets
+    std::vector<std::shared_ptr<IAppPage>> rebuiltPages;
+    rebuiltPages.reserve(m_pages.size());
+    for (const auto& page : m_pages) {
+        bool isWidget = false;
+        for (const auto& w : m_widgetSlots) {
+            if (w == page) {
+                isWidget = true;
+                break;
+            }
+        }
+        if (!isWidget && page) {
+            rebuiltPages.push_back(page);
+        }
+    }
+    for (const auto& w : reorderedWidgets) {
+        rebuiltPages.push_back(w);
+    }
+
+    m_widgetSlots = std::move(reorderedWidgets);
+    m_pages = std::move(rebuiltPages);
+
+    if (prevActive) {
+        for (size_t i = 0; i < m_pages.size(); ++i) {
+            if (m_pages[i] == prevActive) {
+                m_activePageIndex = i;
+                break;
+            }
+        }
+    }
+    if (m_activePageIndex >= m_pages.size() && !m_pages.empty()) {
+        m_activePageIndex = 0;
+    }
+
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+    return true;
+}
+
 size_t UIManager::getBuiltinPageCount() const {
     size_t count = 0;
 #ifdef ESP32
@@ -324,7 +413,7 @@ inline const char* resolvePageIdAlias(const char* pageId) noexcept {
     if (strcmp(pageId, "timer") == 0 || strcmp(pageId, "focus") == 0) return "pomodoro";
     if ((pageId[0] == 't' && pageId[1] == 'o' && pageId[2] == 'd' && pageId[3] == 'o' && pageId[4] == '\0') || strcmp(pageId, "note") == 0) return "notes";
     if (strcmp(pageId, "habit") == 0 || strcmp(pageId, "routine") == 0) return "habits";
-    if (strcmp(pageId, "pc") == 0 || strcmp(pageId, "monitor") == 0) return "pc_telemetry";
+    if (strcmp(pageId, "pc") == 0 || strcmp(pageId, "monitor") == 0 || strcmp(pageId, "telemetry") == 0) return "pc_telemetry";
     if (strcmp(pageId, "vault") == 0) return "sd_vault";
     return pageId;
 }
@@ -356,7 +445,8 @@ bool UIManager::navigateToPage(const char* pageId, bool animate) {
     const char* resolvedId = resolvePageIdAlias(pageId);
     if (resolvedId == nullptr) return false;
 
-    const char* targetTitle = nullptr;
+    std::shared_ptr<IAppPage> oldPage;
+    std::shared_ptr<IAppPage> newPage;
 
 #ifdef ESP32
     if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
@@ -375,7 +465,9 @@ bool UIManager::navigateToPage(const char* pageId, bool animate) {
 
             const size_t oldIdx = m_activePageIndex;
             m_activePageIndex = i;
-            targetTitle = m_pages[i]->getPageTitle();
+            oldPage = m_pages[oldIdx];
+            newPage = m_pages[i];
+            const char* targetTitle = newPage->getPageTitle();
 
             if (animate) {
                 m_transition.active = true;
@@ -384,17 +476,15 @@ bool UIManager::navigateToPage(const char* pageId, bool animate) {
                 m_transition.fromIdx = oldIdx;
                 m_transition.toIdx = i;
                 m_transition.direction = (i > oldIdx) ? 1 : -1;
+            } else {
+                m_transition.active = false;
             }
 
-            m_pages[oldIdx]->onExit();
-            m_pages[i]->onEnter();
-
-            // Set HUD toast for page title
             if (targetTitle != nullptr) {
                 strncpy(m_toast.message, targetTitle, sizeof(m_toast.message) - 1);
                 m_toast.message[sizeof(m_toast.message) - 1] = '\0';
                 m_toast.showTimestampMs = millis();
-                m_toast.durationMs = 1500;
+                m_toast.durationMs = 1200;
                 m_toast.active = true;
                 m_toast.opacity = 0.0f;
             }
@@ -402,6 +492,9 @@ bool UIManager::navigateToPage(const char* pageId, bool animate) {
 #ifdef ESP32
             if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
 #endif
+            // Run page lifecycle hooks OUTSIDE m_mutex so SPI/storage work never stalls Core 1 render
+            if (oldPage) oldPage->onExit();
+            if (newPage) newPage->onEnter();
             Serial.printf("[UIManager] Navigated to page: %s\n", pageId);
             return true;
         }
@@ -414,6 +507,9 @@ bool UIManager::navigateToPage(const char* pageId, bool animate) {
 }
 
 void UIManager::nextPage() {
+    std::shared_ptr<IAppPage> oldPage;
+    std::shared_ptr<IAppPage> newPage;
+
 #ifdef ESP32
     if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
         return;
@@ -424,6 +520,8 @@ void UIManager::nextPage() {
         const size_t oldIdx = m_activePageIndex;
         const size_t newIdx = (oldIdx + 1) % m_pages.size();
         m_activePageIndex = newIdx;
+        oldPage = m_pages[oldIdx];
+        newPage = m_pages[newIdx];
 
         m_transition.active = true;
         m_transition.startMs = millis();
@@ -432,16 +530,12 @@ void UIManager::nextPage() {
         m_transition.toIdx = newIdx;
         m_transition.direction = 1;
 
-        m_pages[oldIdx]->onExit();
-        m_pages[newIdx]->onEnter();
-
-        // Queue top HUD toast for new page title
-        const char* title = m_pages[newIdx]->getPageTitle();
+        const char* title = newPage->getPageTitle();
         if (title != nullptr) {
             strncpy(m_toast.message, title, sizeof(m_toast.message) - 1);
             m_toast.message[sizeof(m_toast.message) - 1] = '\0';
             m_toast.showTimestampMs = millis();
-            m_toast.durationMs = 1500;
+            m_toast.durationMs = 1200;
             m_toast.active = true;
             m_toast.opacity = 0.0f;
         }
@@ -450,9 +544,14 @@ void UIManager::nextPage() {
 #ifdef ESP32
     if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
 #endif
+    if (oldPage) oldPage->onExit();
+    if (newPage) newPage->onEnter();
 }
 
 void UIManager::prevPage() {
+    std::shared_ptr<IAppPage> oldPage;
+    std::shared_ptr<IAppPage> newPage;
+
 #ifdef ESP32
     if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
         return;
@@ -463,6 +562,8 @@ void UIManager::prevPage() {
         const size_t oldIdx = m_activePageIndex;
         const size_t newIdx = (oldIdx == 0) ? (m_pages.size() - 1) : (oldIdx - 1);
         m_activePageIndex = newIdx;
+        oldPage = m_pages[oldIdx];
+        newPage = m_pages[newIdx];
 
         m_transition.active = true;
         m_transition.startMs = millis();
@@ -471,16 +572,12 @@ void UIManager::prevPage() {
         m_transition.toIdx = newIdx;
         m_transition.direction = -1;
 
-        m_pages[oldIdx]->onExit();
-        m_pages[newIdx]->onEnter();
-
-        // Queue top HUD toast for new page title
-        const char* title = m_pages[newIdx]->getPageTitle();
+        const char* title = newPage->getPageTitle();
         if (title != nullptr) {
             strncpy(m_toast.message, title, sizeof(m_toast.message) - 1);
             m_toast.message[sizeof(m_toast.message) - 1] = '\0';
             m_toast.showTimestampMs = millis();
-            m_toast.durationMs = 1500;
+            m_toast.durationMs = 1200;
             m_toast.active = true;
             m_toast.opacity = 0.0f;
         }
@@ -489,6 +586,8 @@ void UIManager::prevPage() {
 #ifdef ESP32
     if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
 #endif
+    if (oldPage) oldPage->onExit();
+    if (newPage) newPage->onEnter();
 }
 
 std::shared_ptr<IAppPage> UIManager::getActivePage() const {
@@ -543,7 +642,11 @@ void UIManager::handleTouch(const TouchGestureEvent& evt) {
     }
 
     if (petbot::firmware::agentic::VoiceStreamer::instance().isUpsellPromptActive()) {
-        if (evt.gesture == petbot::hal::TouchGesture::SingleTap) {
+        if (evt.gesture == petbot::hal::TouchGesture::SingleTap ||
+            evt.gesture == petbot::hal::TouchGesture::LeftTap ||
+            evt.gesture == petbot::hal::TouchGesture::RightTap ||
+            evt.gesture == petbot::hal::TouchGesture::DualTap ||
+            evt.gesture == petbot::hal::TouchGesture::SideTap) {
             petbot::firmware::agentic::VoiceStreamer::instance().dismissUpsellPrompt();
             return;
         }
@@ -581,7 +684,7 @@ void UIManager::update(uint32_t nowMs) {
 
         if (elapsed < FADE_MS) {
             m_toast.opacity = static_cast<float>(elapsed) / static_cast<float>(FADE_MS);
-        } else if (elapsed < m_toast.durationMs - FADE_MS) {
+        } else if (m_toast.durationMs > FADE_MS && elapsed < m_toast.durationMs - FADE_MS) {
             m_toast.opacity = 1.0f;
         } else if (elapsed < m_toast.durationMs) {
             const uint32_t remaining = m_toast.durationMs - elapsed;
@@ -641,6 +744,7 @@ void UIManager::render(Canvas128x160& canvas) {
     char toastText[64]{0};
     float toastAlpha = 0.0f;
     size_t pageCount = 0;
+    size_t activeIdxCopy = 0;
     SlideTransition transCopy{};
 
 #ifdef ESP32
@@ -648,6 +752,7 @@ void UIManager::render(Canvas128x160& canvas) {
 #endif
     {
         pageCount = m_pages.size();
+        activeIdxCopy = m_activePageIndex;
         if (!m_pages.empty() && m_activePageIndex < m_pages.size()) {
             activePage = m_pages[m_activePageIndex];
         }
@@ -724,19 +829,32 @@ void UIManager::render(Canvas128x160& canvas) {
                     std::memcpy(dstRow, rowBuf, W * sizeof(uint16_t));
                 }
 
-                // Sleek glowing vertical cyan seam line
+                // Crisp monochrome 1px vertical seam line
                 const int16_t seamX = (transCopy.direction >= 0) ? (W - D) : D;
                 if (seamX >= 0 && seamX < W) {
-                    canvas.drawFastVLine(seamX, 0, H, petbot::hal::colors::Cyan);
+                    canvas.drawFastVLine(seamX, 0, H, petbot::hal::colors::White);
                 }
             } else {
                 // Fallback wipe if PSRAM scratch buffer was not fitted
                 activePage->render(canvas);
                 const int16_t wipeX = static_cast<int16_t>(easedT * static_cast<float>(Canvas128x160::width()));
-                canvas.drawFastVLine(wipeX, 0, Canvas128x160::height(), petbot::hal::colors::Cyan);
+                canvas.drawFastVLine(wipeX, 0, Canvas128x160::height(), petbot::hal::colors::White);
             }
         } else {
+#ifdef ESP32
+            if (m_mutex != nullptr) {
+                if (xSemaphoreTake(m_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+                    if (m_transition.active && m_transition.startMs == transCopy.startMs) {
+                        m_transition.active = false;
+                    }
+                    xSemaphoreGive(m_mutex);
+                }
+            } else {
+                m_transition.active = false;
+            }
+#else
             m_transition.active = false;
+#endif
             if (activePage) {
                 activePage->render(canvas);
             }
@@ -751,13 +869,13 @@ void UIManager::render(Canvas128x160& canvas) {
     }
 
     // 2. Render subtle top page-indicator pill bar on utility pages (keep Pet Home pure & uncluttered)
-    if (pageCount > 1 && (m_activePageIndex > 0 || m_transition.active)) {
-        drawPageIndicators(canvas);
+    if (pageCount > 1 && (activeIdxCopy > 0 || transCopy.active)) {
+        drawPageIndicators(canvas, pageCount, activeIdxCopy);
     }
 
     // 3. Render Top HUD Toast Overlay if active
     if (showToast && toastAlpha > 0.01f) {
-        drawToastOverlay(canvas);
+        drawToastOverlay(canvas, toastText, toastAlpha);
     }
 
     // 4. Render Voice AI Pro Upsell Prompt Modal if active
@@ -771,14 +889,13 @@ void UIManager::render(Canvas128x160& canvas) {
     }
 }
 
-void UIManager::drawPageIndicators(Canvas128x160& canvas) {
-    const size_t count = m_pages.size();
+void UIManager::drawPageIndicators(Canvas128x160& canvas, size_t count, size_t activeIndex) {
     if (count <= 1) return;
 
-    // Subtle top page-indicator pill bar at y = 3
-    constexpr int16_t PILL_Y = 3;
+    // Subtle monochrome top page-indicator pill bar at y = 2
+    constexpr int16_t PILL_Y = 2;
     constexpr int16_t PILL_H = 2;
-    constexpr int16_t PILL_W = 12;
+    constexpr int16_t PILL_W = 10;
     constexpr int16_t PILL_GAP = 4;
 
     const int16_t totalW = static_cast<int16_t>(count * PILL_W + (count - 1) * PILL_GAP);
@@ -786,29 +903,29 @@ void UIManager::drawPageIndicators(Canvas128x160& canvas) {
 
     for (size_t i = 0; i < count; ++i) {
         const int16_t px = startX + static_cast<int16_t>(i * (PILL_W + PILL_GAP));
-        if (i == m_activePageIndex) {
-            canvas.fillRect(px, PILL_Y, PILL_W, PILL_H, petbot::hal::colors::Cyan);
+        if (i == activeIndex) {
+            canvas.fillRect(px, PILL_Y, PILL_W, PILL_H, petbot::hal::colors::White);
         } else {
             canvas.fillRect(px, PILL_Y, PILL_W, PILL_H, petbot::hal::colors::DarkGray);
         }
     }
 }
 
-void UIManager::drawToastOverlay(Canvas128x160& canvas) {
-    if (!m_toast.active || m_toast.opacity <= 0.0f) return;
+void UIManager::drawToastOverlay(Canvas128x160& canvas, const char* toastText, float toastAlpha) {
+    if (!toastText || toastText[0] == '\0' || toastAlpha <= 0.0f) return;
 
-    const uint8_t alpha = static_cast<uint8_t>(m_toast.opacity * 255.0f);
-    constexpr int16_t TOAST_H = 18;
-    constexpr int16_t TOAST_Y = 7; // Top HUD placement
-    constexpr int16_t TOAST_X = 6;
-    constexpr int16_t TOAST_W = 116;
+    const uint8_t alpha = static_cast<uint8_t>(std::clamp(toastAlpha, 0.0f, 1.0f) * 255.0f);
+    constexpr int16_t TOAST_H = 16;
+    constexpr int16_t TOAST_Y = 6;
+    constexpr int16_t TOAST_W = 128;
+    constexpr int16_t TOAST_X = (Canvas128x160::width() - TOAST_W) / 2; // Centered on 160px landscape
 
-    // Dark semi-transparent background with glowing border
+    // Pure monochrome pill with sharp 1px white outline
     const uint16_t toastBg = petbot::hal::Canvas128x160::blendAlpha(
-        petbot::hal::colors::DarkGray, petbot::hal::colors::Black, alpha
+        Canvas128x160::colorRGB(20, 20, 20), petbot::hal::colors::Black, alpha
     );
     const uint16_t toastBorder = petbot::hal::Canvas128x160::blendAlpha(
-        petbot::hal::colors::Cyan, petbot::hal::colors::Black, alpha
+        petbot::hal::colors::White, petbot::hal::colors::Black, alpha
     );
     const uint16_t toastTextCol = petbot::hal::Canvas128x160::blendAlpha(
         petbot::hal::colors::White, petbot::hal::colors::Black, alpha
@@ -818,12 +935,12 @@ void UIManager::drawToastOverlay(Canvas128x160& canvas) {
     canvas.drawRoundRect(TOAST_X, TOAST_Y, TOAST_W, TOAST_H, 3, toastBorder);
 
     // Center text inside top HUD toast
-    const size_t len = strlen(m_toast.message);
-    const int16_t textW = static_cast<int16_t>(len * 6); // 5x7 font = 6px per char
+    const size_t len = strlen(toastText);
+    const int16_t textW = static_cast<int16_t>(len * 6);
     const int16_t textX = std::max<int16_t>(TOAST_X + 4, TOAST_X + (TOAST_W - textW) / 2);
-    const int16_t textY = TOAST_Y + 5;
+    const int16_t textY = TOAST_Y + 4;
 
-    canvas.drawText(textX, textY, m_toast.message, toastTextCol, toastBg, 1, true);
+    canvas.drawText(textX, textY, toastText, toastTextCol, toastBg, 1, true);
 }
 
 void UIManager::updateTelemetry(uint32_t frameTimeUs) noexcept {
@@ -843,11 +960,10 @@ void UIManager::renderTelemetryOverlay(Canvas128x160& canvas) noexcept {
     constexpr int16_t HUD_W = 144;
     constexpr int16_t HUD_H = 38;
 
-    // Semi-transparent dark background
+    // Crisp monochrome diagnostic card
     canvas.fillRoundRect(HUD_X, HUD_Y, HUD_W, HUD_H, 3, petbot::hal::colors::Black);
-    canvas.drawRoundRect(HUD_X, HUD_Y, HUD_W, HUD_H, 3, petbot::hal::colors::Cyan);
+    canvas.drawRoundRect(HUD_X, HUD_Y, HUD_W, HUD_H, 3, petbot::hal::colors::White);
 
-    // Metrics
     const size_t freeSramKb = petbot::hal::PsramMemoryManager::getFreeDmaHeap() / 1024;
     const size_t freePsramKb = petbot::hal::PsramMemoryManager::getFreePsram() / 1024;
 
@@ -858,51 +974,50 @@ void UIManager::renderTelemetryOverlay(Canvas128x160& canvas) noexcept {
     char line3[32];
     snprintf(line3, sizeof(line3), "PSRAM: %lu KB free", static_cast<unsigned long>(freePsramKb));
 
-    canvas.drawText(HUD_X + 4, HUD_Y + 4, line1, petbot::hal::colors::Green, petbot::hal::colors::Black, 1, true);
-    canvas.drawText(HUD_X + 4, HUD_Y + 14, line2, petbot::hal::colors::Cyan, petbot::hal::colors::Black, 1, true);
-    canvas.drawText(HUD_X + 4, HUD_Y + 24, line3, petbot::hal::colors::Yellow, petbot::hal::colors::Black, 1, true);
+    canvas.drawText(HUD_X + 4, HUD_Y + 4, line1, petbot::hal::colors::White, petbot::hal::colors::Black, 1, true);
+    canvas.drawText(HUD_X + 4, HUD_Y + 14, line2, petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
+    canvas.drawText(HUD_X + 4, HUD_Y + 24, line3, petbot::hal::colors::Gray, petbot::hal::colors::Black, 1, true);
 }
 
 void UIManager::drawTopStatusBar(Canvas128x160& canvas, uint32_t nowMs) {
     if (nowMs == 0) nowMs = millis();
 
-    // Subtle dark background bar at y = 0..11
-    canvas.fillRect(0, 0, Canvas128x160::width(), 12,
-                    Canvas128x160::blendAlpha(petbot::hal::colors::DarkGray, petbot::hal::colors::Black, 180));
+    // Crisp monochrome top bar
+    canvas.fillRect(0, 0, Canvas128x160::width(), 12, Canvas128x160::colorRGB(16, 16, 16));
+    canvas.drawFastHLine(0, 12, Canvas128x160::width(), Canvas128x160::colorRGB(44, 44, 44));
 
     const RobotMode mode = getRobotMode();
     const bool isAgentic = (mode == RobotMode::AgenticConnected);
 
-    // 1. Left: Mode indicator (OFFLINE vs AGENT)
+    // 1. Left: Mode indicator (OFFLINE vs ONLINE)
     if (isAgentic) {
-        canvas.fillCircle(5, 6, 2, petbot::hal::colors::Cyan);
-        canvas.drawText(9, 2, "AGENT", petbot::hal::colors::Cyan, petbot::hal::colors::Black, 1, true);
+        canvas.fillCircle(5, 6, 2, petbot::hal::colors::White);
+        canvas.drawText(9, 2, "LINK", petbot::hal::colors::White, petbot::hal::colors::Black, 1, true);
 
-        // Wi-Fi RSSI Bars at x = 39..45
         const bool wifiConnected = petbot::firmware::agentic::AgenticTransport::instance().isWifiConnected();
         const int8_t rssi = wifiConnected ? WiFi.RSSI() : -100;
 
-        const uint16_t bar1Col = (wifiConnected && rssi >= -85) ? petbot::hal::colors::Green : petbot::hal::colors::DarkGray;
-        const uint16_t bar2Col = (wifiConnected && rssi >= -70) ? petbot::hal::colors::Green : petbot::hal::colors::DarkGray;
-        const uint16_t bar3Col = (wifiConnected && rssi >= -55) ? petbot::hal::colors::Green : petbot::hal::colors::DarkGray;
+        const uint16_t bar1Col = (wifiConnected && rssi >= -85) ? petbot::hal::colors::White : petbot::hal::colors::DarkGray;
+        const uint16_t bar2Col = (wifiConnected && rssi >= -70) ? petbot::hal::colors::White : petbot::hal::colors::DarkGray;
+        const uint16_t bar3Col = (wifiConnected && rssi >= -55) ? petbot::hal::colors::White : petbot::hal::colors::DarkGray;
 
-        canvas.drawFastVLine(39, 7, 3, bar1Col);
-        canvas.drawFastVLine(41, 5, 5, bar2Col);
-        canvas.drawFastVLine(43, 3, 7, bar3Col);
+        canvas.drawFastVLine(36, 7, 3, bar1Col);
+        canvas.drawFastVLine(38, 5, 5, bar2Col);
+        canvas.drawFastVLine(40, 3, 7, bar3Col);
     } else {
-        canvas.fillCircle(5, 6, 2, petbot::hal::colors::DarkGray);
-        canvas.drawText(9, 2, "OFFLINE", petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
+        canvas.drawCircle(5, 6, 2, petbot::hal::colors::Gray);
+        canvas.drawText(9, 2, "LOCAL", petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
     }
 
-    // 2. Voice AI Active Mic Indicator
+    // 2. Voice Active Mic Indicator
     if (petbot::firmware::agentic::VoiceStreamer::instance().isVoiceStreaming()) {
         const bool pulse = ((nowMs / 300) % 2) == 0;
-        const uint16_t micCol = pulse ? petbot::hal::colors::Red : petbot::hal::colors::Yellow;
+        const uint16_t micCol = pulse ? petbot::hal::colors::White : petbot::hal::colors::Gray;
         canvas.fillCircle(51, 6, 2, micCol);
         canvas.drawText(55, 2, "MIC", micCol, petbot::hal::colors::Black, 1, true);
     }
 
-    // 3. Center: Clock HH:MM (160px landscape layout)
+    // 3. Clock HH:MM
     const uint32_t totalSec = (nowMs / 1000);
     const uint32_t hh = (totalSec / 3600) % 24;
     const uint32_t mm = (totalSec / 60) % 60;
@@ -913,7 +1028,7 @@ void UIManager::drawTopStatusBar(Canvas128x160& canvas, uint32_t nowMs) {
     // 4. Right: Battery icon (12x6)
     const int16_t batX = Canvas128x160::width() - 18;
     canvas.drawRect(batX, 3, 12, 6, petbot::hal::colors::LightGray);
-    canvas.fillRect(batX + 2, 4, 7, 4, petbot::hal::colors::Green);
+    canvas.fillRect(batX + 2, 4, 7, 4, petbot::hal::colors::White);
     canvas.drawFastVLine(batX + 12, 4, 4, petbot::hal::colors::LightGray);
 }
 

@@ -27,6 +27,10 @@ DisplayHal::~DisplayHal() noexcept {
         vSemaphoreDelete(flushDoneSem_);
         flushDoneSem_ = nullptr;
     }
+    if (spiMutex_) {
+        vSemaphoreDelete(spiMutex_);
+        spiMutex_ = nullptr;
+    }
     if (spiDevice_) {
         spi_bus_remove_device(spiDevice_);
         spiDevice_ = nullptr;
@@ -90,8 +94,9 @@ bool DisplayHal::init(const DisplayConfig& config) noexcept {
     ledc_channel.duty           = 255; // Default full brightness
     ledc_channel.hpoint         = 0;
     ledc_channel_config(&ledc_channel);
+    backlightInitialized_ = false;
 
-    // 5. Initialize SPI Master Bus with DMA on SPI2_HOST (FSPI)
+    // 5. Initialize SPI Master Bus with DMA on SPI3_HOST (dedicated display controller; SPI2/FSPI belongs to MicroSD)
     spi_bus_config_t buscfg{};
     buscfg.mosi_io_num     = config_.pinMosi;
     buscfg.miso_io_num     = -1;
@@ -100,13 +105,13 @@ bool DisplayHal::init(const DisplayConfig& config) noexcept {
     buscfg.quadhd_io_num   = -1;
     buscfg.max_transfer_sz = static_cast<int>(DMA_SLICE_BYTES + 32);
 
-    esp_err_t ret = spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO);
+    esp_err_t ret = spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO);
     if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
         Serial.printf("[DisplayHal] ERROR: spi_bus_initialize failed: 0x%x\n", ret);
         return false;
     }
 
-    // 6. Register ST7735 device on SPI bus (40 MHz)
+    // 6. Register ST7735 device on SPI bus
     spi_device_interface_config_t devcfg{};
     devcfg.clock_speed_hz = static_cast<int>(config_.spiSpeedHz);
     devcfg.mode           = 0; // SPI Mode 0 (CPOL=0, CPHA=0)
@@ -114,7 +119,7 @@ bool DisplayHal::init(const DisplayConfig& config) noexcept {
     devcfg.queue_size     = 4;  // Ping-Pong queue depth
     devcfg.flags          = SPI_DEVICE_NO_DUMMY;
 
-    ret = spi_bus_add_device(SPI2_HOST, &devcfg, &spiDevice_);
+    ret = spi_bus_add_device(SPI3_HOST, &devcfg, &spiDevice_);
     if (ret != ESP_OK) {
         Serial.printf("[DisplayHal] ERROR: spi_bus_add_device failed: 0x%x\n", ret);
         return false;
@@ -123,6 +128,7 @@ bool DisplayHal::init(const DisplayConfig& config) noexcept {
     // 7. Synchronization primitives and background DMA task
     flushDoneSem_ = xSemaphoreCreateBinary();
     xSemaphoreGive(flushDoneSem_);
+    spiMutex_ = xSemaphoreCreateRecursiveMutex();
 
     BaseType_t taskRet = xTaskCreatePinnedToCore(
         &DisplayHal::dmaWorkerTask,
@@ -153,7 +159,8 @@ bool DisplayHal::init(const DisplayConfig& config) noexcept {
     waitForFlushDone(100);
 
     isInitialized_ = true;
-    Serial.println("[DisplayHal] ST7735 128x160 60FPS DMA Display Driver Initialized at 40MHz.");
+    Serial.printf("[DisplayHal] ST7735 128x160 30FPS DMA Display Driver Initialized at %lu Hz.\n",
+                  static_cast<unsigned long>(config_.spiSpeedHz));
     return true;
 }
 
@@ -171,6 +178,7 @@ void DisplayHal::hardwareReset() noexcept {
 
 void DisplayHal::sendCommand(uint8_t cmd) noexcept {
 #ifdef ESP32
+    if (spiMutex_) xSemaphoreTakeRecursive(spiMutex_, portMAX_DELAY);
     gpio_set_level(static_cast<gpio_num_t>(config_.pinDc), 0); // DC = 0 (Command)
     gpio_set_level(static_cast<gpio_num_t>(config_.pinCs), 0); // CS = 0 (Active)
 
@@ -180,6 +188,7 @@ void DisplayHal::sendCommand(uint8_t cmd) noexcept {
     spi_device_polling_transmit(spiDevice_, &t);
 
     gpio_set_level(static_cast<gpio_num_t>(config_.pinCs), 1); // CS = 1 (Idle)
+    if (spiMutex_) xSemaphoreGiveRecursive(spiMutex_);
 #else
     (void)cmd;
 #endif
@@ -188,6 +197,7 @@ void DisplayHal::sendCommand(uint8_t cmd) noexcept {
 void DisplayHal::sendData(const uint8_t* data, size_t length) noexcept {
 #ifdef ESP32
     if (!data || length == 0) return;
+    if (spiMutex_) xSemaphoreTakeRecursive(spiMutex_, portMAX_DELAY);
     gpio_set_level(static_cast<gpio_num_t>(config_.pinDc), 1); // DC = 1 (Data)
     gpio_set_level(static_cast<gpio_num_t>(config_.pinCs), 0); // CS = 0 (Active)
 
@@ -197,6 +207,7 @@ void DisplayHal::sendData(const uint8_t* data, size_t length) noexcept {
     spi_device_polling_transmit(spiDevice_, &t);
 
     gpio_set_level(static_cast<gpio_num_t>(config_.pinCs), 1); // CS = 1 (Idle)
+    if (spiMutex_) xSemaphoreGiveRecursive(spiMutex_);
 #else
     (void)data;
     (void)length;
@@ -342,6 +353,9 @@ void DisplayHal::updateMadctl() noexcept {
 // ============================================================================
 void DisplayHal::setBacklightPct(uint8_t pct) noexcept {
     if (pct > 100) pct = 100;
+    if (backlightInitialized_ && pct == backlightPct_) {
+        return;
+    }
     backlightPct_ = pct;
 #ifdef ESP32
     const uint32_t duty = (static_cast<uint32_t>(pct) * 255U) / 100U;
@@ -355,6 +369,7 @@ void DisplayHal::setBacklightPct(uint8_t pct) noexcept {
         static_cast<ledc_channel_t>(petbot::hal::pins::TFT_BL_LEDC_CHANNEL)
     );
 #endif
+    backlightInitialized_ = true;
 }
 
 void DisplayHal::setRotation(uint8_t rotation) noexcept {
@@ -383,7 +398,17 @@ void DisplayHal::setOffsets(uint8_t colOffset, uint8_t rowOffset) noexcept {
 void DisplayHal::swapAndFlushDMA(bool waitPrevious) noexcept {
     if (waitPrevious) {
         waitForFlushDone(100);
+    } else if (isFlushing_.load(std::memory_order_acquire)) {
+        // Skip swap if previous DMA flush is still active to avoid tearing
+        return;
     }
+
+#ifdef ESP32
+    if (spiMutex_) xSemaphoreTakeRecursive(spiMutex_, portMAX_DELAY);
+    if (flushDoneSem_) {
+        xSemaphoreTake(flushDoneSem_, 0);
+    }
+#endif
 
     // Atomically swap front and back buffer pointers
     uint16_t* const temp = frontBuffer_;
@@ -398,7 +423,10 @@ void DisplayHal::swapAndFlushDMA(bool waitPrevious) noexcept {
     if (dmaTaskHandle_) {
         isFlushing_.store(true, std::memory_order_release);
         xTaskNotifyGive(dmaTaskHandle_);
+    } else if (flushDoneSem_) {
+        xSemaphoreGive(flushDoneSem_);
     }
+    if (spiMutex_) xSemaphoreGiveRecursive(spiMutex_);
 #else
     isFlushing_.store(false, std::memory_order_relaxed);
 #endif
@@ -435,6 +463,8 @@ void DisplayHal::dmaWorkerTask(void* param) noexcept {
 void DisplayHal::runDmaFlushPipeline() noexcept {
 #ifdef ESP32
     const int64_t startUs = esp_timer_get_time();
+
+    if (spiMutex_) xSemaphoreTakeRecursive(spiMutex_, portMAX_DELAY);
 
     // 1. Prepare display address window for full 160x128 landscape frame
     setAddrWindow(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1);
@@ -508,6 +538,8 @@ void DisplayHal::runDmaFlushPipeline() noexcept {
 
     // 3. De-assert CS
     gpio_set_level(static_cast<gpio_num_t>(config_.pinCs), 1);
+
+    if (spiMutex_) xSemaphoreGiveRecursive(spiMutex_);
 
     // 4. Calculate timing and rolling FPS
     const int64_t endUs = esp_timer_get_time();

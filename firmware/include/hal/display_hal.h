@@ -91,7 +91,7 @@ struct DisplayConfig {
     int pinRst{petbot::hal::pins::PIN_TFT_RST};
     int pinBl{petbot::hal::pins::PIN_TFT_BL};
 
-    uint32_t spiSpeedHz{40000000}; // 40 MHz SPI Clock
+    uint32_t spiSpeedHz{24000000}; // 24 MHz SPI Clock (stable for ST7735S)
     uint8_t  colOffset{0};         // Hardware ST7735 panel column offset
     uint8_t  rowOffset{0};         // Hardware ST7735 panel row offset
     uint8_t  rotation{1};          // 1: Horizontal Landscape (160x128, pins on LEFT), 0: Portrait, 2: Inv Portrait, 3: Inv Landscape
@@ -200,6 +200,7 @@ private:
 
     DisplayConfig config_{};
     bool isInitialized_{false};
+    bool backlightInitialized_{false};
     uint8_t backlightPct_{100};
 
     // Dual 40,960 Byte Framebuffers in Octal PSRAM
@@ -218,6 +219,7 @@ private:
     spi_device_handle_t spiDevice_{nullptr};
     TaskHandle_t dmaTaskHandle_{nullptr};
     SemaphoreHandle_t flushDoneSem_{nullptr};
+    SemaphoreHandle_t spiMutex_{nullptr};
     spi_transaction_t dmaTransactions_[2]{};
 #endif
 

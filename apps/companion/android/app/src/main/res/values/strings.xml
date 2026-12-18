@@ -4,4 +4,5 @@
     <string name="title_activity_main">Lobo Companion</string>
     <string name="package_name">com.petbot.companion</string>
     <string name="custom_url_scheme">com.petbot.companion</string>
+    <string name="accessibility_service_description">Allows Lobo Companion to inspect on-screen UI elements and perform user-requested taps, scrolls, or text replies when voice control is active.</string>
 </resources>

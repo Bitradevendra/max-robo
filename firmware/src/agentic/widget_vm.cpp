@@ -255,7 +255,7 @@ bool WidgetVM::loadBytecode(const uint8_t* data, size_t len) {
         }
 
         // Visibility
-        if (nObj.containsKey("v")) {
+        if (!nObj["v"].isNull()) {
             if (nObj["v"].is<bool>()) {
                 node->visibleSlot = nObj["v"].as<bool>() ? -1 : -2;
             } else {
@@ -269,7 +269,7 @@ bool WidgetVM::loadBytecode(const uint8_t* data, size_t len) {
             case NodeType::Container: {
                 node->bg = nObj["bg"] | 0;
                 node->r = nObj["r"] | 0;
-                if (nObj.containsKey("bc")) {
+                if (!nObj["bc"].isNull()) {
                     node->bc = nObj["bc"].as<uint16_t>();
                     node->hasBorder = true;
                 }
@@ -277,8 +277,13 @@ bool WidgetVM::loadBytecode(const uint8_t* data, size_t len) {
 
                 JsonArray chArr = nObj["ch"].as<JsonArray>();
                 if (!chArr.isNull() && chArr.size() > 0) {
-                    node->childCount = chArr.size();
-                    node->children = static_cast<UiNode**>(m_arena.alloc(sizeof(UiNode*) * node->childCount));
+                    const size_t safeChildCount = std::min<size_t>(chArr.size(), 64);
+                    auto** childrenArr = static_cast<UiNode**>(m_arena.alloc(sizeof(UiNode*) * safeChildCount));
+                    if (childrenArr == nullptr) {
+                        return nullptr;
+                    }
+                    node->childCount = static_cast<uint8_t>(safeChildCount);
+                    node->children = childrenArr;
                     for (uint8_t i = 0; i < node->childCount; ++i) {
                         node->children[i] = self(self, chArr[i].as<JsonObject>());
                     }
@@ -341,12 +346,21 @@ bool WidgetVM::loadBytecode(const uint8_t* data, size_t len) {
     };
 
     m_rootNode = parseNode(parseNode, doc["ui"].as<JsonObject>());
+    if (m_rootNode == nullptr) {
+        Serial.println("[WidgetVM] Failed to parse root UI node or PSRAM arena exhausted.");
+        return false;
+    }
 
     // 9. Parse Triggers & Automations ("trig")
     JsonArray trigArr = doc["trig"].as<JsonArray>();
     if (!trigArr.isNull() && trigArr.size() > 0) {
-        m_triggerCount = trigArr.size();
-        m_triggers = static_cast<TriggerRule*>(m_arena.alloc(sizeof(TriggerRule) * m_triggerCount));
+        const size_t safeTrigCount = std::min<size_t>(trigArr.size(), 64);
+        m_triggers = static_cast<TriggerRule*>(m_arena.alloc(sizeof(TriggerRule) * safeTrigCount));
+        if (m_triggers == nullptr) {
+            Serial.println("[WidgetVM] Failed to allocate triggers in PSRAM arena.");
+            return false;
+        }
+        m_triggerCount = static_cast<uint8_t>(safeTrigCount);
 
         for (uint8_t i = 0; i < m_triggerCount; ++i) {
             JsonObject tObj = trigArr[i].as<JsonObject>();
@@ -354,7 +368,7 @@ bool WidgetVM::loadBytecode(const uint8_t* data, size_t len) {
             rule.event = static_cast<EventType>(tObj["ev"] | 1);
 
             // Condition
-            if (tObj.containsKey("cond")) {
+            if (!tObj["cond"].isNull()) {
                 JsonArray cArr = tObj["cond"].as<JsonArray>();
                 if (cArr.size() >= 3) {
                     rule.condition.hasCondition = true;
@@ -383,16 +397,24 @@ bool WidgetVM::loadBytecode(const uint8_t* data, size_t len) {
             // Actions
             JsonArray actsArr = tObj["acts"].as<JsonArray>();
             if (!actsArr.isNull() && actsArr.size() > 0) {
-                rule.actionCount = actsArr.size();
-                rule.actions = static_cast<TriggerAction*>(m_arena.alloc(sizeof(TriggerAction) * rule.actionCount));
+                const size_t safeActCount = std::min<size_t>(actsArr.size(), 64);
+                rule.actions = static_cast<TriggerAction*>(m_arena.alloc(sizeof(TriggerAction) * safeActCount));
+                if (rule.actions == nullptr) {
+                    return false;
+                }
+                rule.actionCount = static_cast<uint8_t>(safeActCount);
 
                 for (uint8_t a = 0; a < rule.actionCount; ++a) {
                     JsonArray aItem = actsArr[a].as<JsonArray>();
                     TriggerAction& act = rule.actions[a];
+                    if (aItem.isNull() || aItem.size() < 2) {
+                        continue;
+                    }
                     act.type = static_cast<ActionType>(aItem[0].as<uint8_t>());
 
                     switch (act.type) {
                         case ActionType::MutateState:
+                            if (aItem.size() < 3) break;
                             act.targetSlot = aItem[1].as<uint8_t>();
                             act.mutOp = static_cast<MutateOp>(aItem[2].as<uint8_t>());
                             if (aItem.size() >= 4) {
@@ -418,16 +440,17 @@ bool WidgetVM::loadBytecode(const uint8_t* data, size_t len) {
 
                         case ActionType::PlaySound:
                             act.soundId = static_cast<SoundId>(aItem[1].as<uint8_t>());
-                            act.soundFreqHz = aItem[2] | 1000;
-                            act.soundDurationMs = aItem[3] | 150;
+                            act.soundFreqHz = (aItem.size() >= 3) ? (aItem[2] | 1000) : 1000;
+                            act.soundDurationMs = (aItem.size() >= 4) ? (aItem[3] | 150) : 150;
                             break;
 
                         case ActionType::SetExpression:
                             act.emotion = static_cast<EmotionType>(aItem[1].as<uint8_t>());
-                            act.expressionDurationMs = aItem[2] | 2000;
+                            act.expressionDurationMs = (aItem.size() >= 3) ? (aItem[2] | 2000) : 2000;
                             break;
 
                         case ActionType::EmitHarnessRpc: {
+                            if (aItem.size() < 3) break;
                             const char* actId = aItem[1].as<const char*>();
                             if (actId != nullptr) {
                                 strncpy(act.rpcActionId, actId, sizeof(act.rpcActionId) - 1);
@@ -954,9 +977,12 @@ void WidgetVM::renderNode(Canvas128x160& canvas, const UiNode* node) {
         }
 
         case NodeType::PetExpression: {
-            petbot::firmware::ui::ExpressionEngine::instance().render(
-                canvas, node->x, node->y, node->w, node->h, node->emotion
-            );
+            // Do NOT render robot/pet eyes inside utility or custom widgets; show minimal geometric status glyph
+            const int16_t cx = node->x + (node->w / 2);
+            const int16_t cy = node->y + (node->h / 2);
+            const int16_t rad = std::clamp<int16_t>(std::min(node->w, node->h) / 3, 4, 12);
+            canvas.drawCircle(cx, cy, rad, petbot::hal::colors::White);
+            canvas.fillCircle(cx, cy, std::max<int16_t>(2, rad / 3), petbot::hal::colors::White);
             break;
         }
 
@@ -1106,25 +1132,33 @@ void WidgetVM::executeAction(const TriggerAction& act) {
         }
 
         case ActionType::EmitHarnessRpc: {
-            // Serialize FrameType::HarnessRpcReq and dispatch over AgenticTransport
+            // Serialize FrameType::HarnessRpcReq as MsgPack matching HarnessRpcReqSchema ({ callId, method, params })
             JsonDocument doc;
-            doc["actionId"] = act.rpcActionId;
-            doc["riskTier"] = static_cast<uint8_t>(act.rpcRiskTier);
+            char callBuf[32];
+            std::snprintf(callBuf, sizeof(callBuf), "vm_%lu", static_cast<unsigned long>(millis()));
+            doc["callId"] = callBuf;
+            doc["method"] = act.rpcActionId;
+            JsonObject params = doc["params"].to<JsonObject>();
+            params["riskTier"] = static_cast<uint8_t>(act.rpcRiskTier);
             if (std::strlen(act.rpcPayloadJson) > 0) {
                 JsonDocument pDoc;
-                if (!deserializeJson(pDoc, act.rpcPayloadJson)) {
-                    doc["payload"] = pDoc;
+                if (!deserializeJson(pDoc, act.rpcPayloadJson) && pDoc.is<JsonObject>()) {
+                    for (JsonPair kv : pDoc.as<JsonObject>()) {
+                        params[kv.key()] = kv.value();
+                    }
                 }
             }
 
-            std::string frameJson;
-            serializeJson(doc, frameJson);
-
-            petbot::firmware::agentic::AgenticTransport::instance().sendFrame(
-                petbot::protocol::FrameType::HarnessRpcReq,
-                reinterpret_cast<const uint8_t*>(frameJson.data()),
-                frameJson.length()
-            );
+            const size_t packedLen = measureMsgPack(doc);
+            if (packedLen > 0 && packedLen <= 1024) {
+                uint8_t packedBuf[1024];
+                const size_t written = serializeMsgPack(doc, packedBuf, packedLen);
+                petbot::firmware::agentic::AgenticTransport::instance().sendFrame(
+                    petbot::protocol::FrameType::HarnessRpcReq,
+                    packedBuf,
+                    written
+                );
+            }
             break;
         }
 

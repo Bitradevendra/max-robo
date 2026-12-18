@@ -7,15 +7,13 @@ import {
   Hand,
   Mic,
   Check,
-  ChevronDown,
-  ChevronUp,
   Smartphone,
   Laptop,
+  Wifi,
 } from "lucide-react";
 import {
   usePetBotStore,
   type SideDoubleTapAction,
-  type AndroidMirrorSettings,
 } from "../../store/usePetBotStore.js";
 import { webAudioSynth } from "../../services/web-audio-synth.js";
 
@@ -34,13 +32,6 @@ const SIDE_DOUBLE_TAP_OPTIONS: {
   { value: "NEXT_WIDGET", label: "Next Screen" },
 ];
 
-const MIRROR_APPS: { key: keyof AndroidMirrorSettings; label: string }[] = [
-  { key: "mirrorCalls", label: "Calls" },
-  { key: "mirrorWhatsApp", label: "WhatsApp" },
-  { key: "mirrorCalendar", label: "Calendar" },
-  { key: "mirrorSlack", label: "Slack" },
-];
-
 export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = ({
   showToast,
 }) => {
@@ -50,20 +41,25 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
     isMobilePartnerActive,
     triggerMobileTakeover,
     yieldMobileToDesktop,
-    androidMirrorSettings,
-    setAndroidMirrorSetting,
+    desktopHarnessConnected,
+    desktopHarnessHost,
+    isAutoDiscoveringMesh,
+    autoDiscoverMesh,
+    connectDesktopHarness,
   } = usePetBotStore();
 
   const [activeFilter, setActiveFilter] = useState<SettingsFilter>("SOUND");
-  const [showAlertsDrawer, setShowAlertsDrawer] = useState(false);
+  const [pcHostInput, setPcHostInput] = useState<string>(desktopHarnessHost || "");
 
   const handleToggleMobilePartner = async () => {
     webAudioSynth.play("TICK");
     if (isMobilePartnerActive) {
       await yieldMobileToDesktop();
+      await usePetBotStore.getState().setVoiceHostLocked(false);
       showToast("Switched host to Desktop");
     } else {
       await triggerMobileTakeover();
+      await usePetBotStore.getState().setVoiceHostLocked(true);
       showToast("Phone set as active host");
     }
   };
@@ -95,27 +91,46 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleToggleMobilePartner()}
-          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
-            isMobilePartnerActive
-              ? "bg-zinc-950 border-zinc-950 text-white"
-              : "bg-white border-zinc-300 text-zinc-800 hover:border-zinc-950"
-          }`}
-        >
-          {isMobilePartnerActive ? (
-            <>
-              <Smartphone className="w-3.5 h-3.5" />
-              <span>Host: Phone</span>
-            </>
-          ) : (
-            <>
-              <Laptop className="w-3.5 h-3.5" />
-              <span>Host: Desktop</span>
-            </>
-          )}
-        </button>
+        <div className="flex items-center gap-2">
+          <span
+            className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium flex items-center space-x-1.5 ${
+              desktopHarnessConnected
+                ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                : "bg-zinc-50 border-zinc-200 text-zinc-600"
+            }`}
+          >
+            <Wifi className="w-3 h-3" />
+            <span>
+              {desktopHarnessConnected
+                ? `PC Linked${desktopHarnessHost ? ` (${desktopHarnessHost})` : ""}`
+                : isAutoDiscoveringMesh
+                  ? "Scanning Wi-Fi..."
+                  : "PC Standby"}
+            </span>
+          </span>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleMobilePartner()}
+            className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+              isMobilePartnerActive
+                ? "bg-zinc-950 border-zinc-950 text-white"
+                : "bg-white border-zinc-300 text-zinc-800 hover:border-zinc-950"
+            }`}
+          >
+            {isMobilePartnerActive ? (
+              <>
+                <Smartphone className="w-3.5 h-3.5" />
+                <span>Host: Phone</span>
+              </>
+            ) : (
+              <>
+                <Laptop className="w-3.5 h-3.5" />
+                <span>Host: Desktop</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Filter 1: Sound & Display */}
@@ -127,9 +142,18 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
                 <Volume2 className="w-3.5 h-3.5" />
                 <span>Speaker Volume</span>
               </span>
-              <span className="font-mono font-semibold text-zinc-950">Max (100%)</span>
+              <span className="font-mono font-semibold text-zinc-950">
+                {hardwareSettings.volumePct}%
+              </span>
             </div>
-            <div className="w-full h-2 rounded-full bg-zinc-950" />
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={hardwareSettings.volumePct}
+              onChange={(e) => void updateHardwareSettings({ volumePct: Number(e.target.value) })}
+              className="w-full accent-zinc-950 cursor-pointer"
+            />
           </div>
 
           <div className="space-y-1.5">
@@ -156,10 +180,13 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
             <button
               type="button"
               onClick={() => {
+                const nextDim = !hardwareSettings.nightDimScheduleEnabled;
                 webAudioSynth.play("TICK");
                 void updateHardwareSettings({
-                  nightDimScheduleEnabled: !hardwareSettings.nightDimScheduleEnabled,
+                  nightDimScheduleEnabled: nextDim,
+                  brightnessPct: nextDim ? 25 : 100,
                 });
+                showToast(nextDim ? "Night Dimmer ON (25%)" : "Day Brightness (100%)");
               }}
               className="flex items-center space-x-2 text-xs text-zinc-800"
             >
@@ -234,39 +261,95 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
             </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
-            {(["Hi ESP", "Hey Lobo", "Hey PetBot"] as const).map((phrase) => {
-              const active = hardwareSettings.wakeWordPhrase === phrase;
-              return (
-                <button
-                  key={phrase}
-                  type="button"
-                  onClick={() => {
-                    webAudioSynth.play("CHIRP");
-                    void updateHardwareSettings({ wakeWordPhrase: phrase });
-                    showToast(`Wake word: "${phrase}"`);
-                  }}
-                  className={`py-2 px-2 rounded-lg text-xs font-medium border text-center transition-colors ${
-                    active
-                      ? "bg-zinc-950 border-zinc-950 text-white"
-                      : "bg-zinc-50 border-zinc-200 text-zinc-700 hover:border-zinc-400"
-                  }`}
-                >
-                  {phrase}
-                </button>
-              );
-            })}
+          <div className="flex items-center justify-between pt-2 border-t border-zinc-100">
+            <div>
+              <div className="text-xs font-medium text-zinc-900">
+                Voice Microphone Source
+              </div>
+              <div className="text-[11px] text-zinc-500">
+                Prefer Phone / PC host mic (default) or switch back to Lobo&apos;s onboard I2S mic.
+              </div>
+            </div>
+            <div className="flex items-center p-0.5 rounded-lg bg-zinc-100 border border-zinc-200 text-xs font-medium shrink-0 ml-2">
+              <button
+                type="button"
+                onClick={() => {
+                  webAudioSynth.play("TICK");
+                  void updateHardwareSettings({ micSource: "HOST" });
+                  showToast("Mic source: Host (Phone / PC)");
+                }}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  (hardwareSettings.micSource ?? "HOST") !== "ROBOT"
+                    ? "bg-white text-zinc-950 shadow-sm"
+                    : "text-zinc-600"
+                }`}
+              >
+                Host
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  webAudioSynth.play("TICK");
+                  void updateHardwareSettings({ micSource: "ROBOT" });
+                  showToast("Mic source: Lobo (ESP32)");
+                }}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  (hardwareSettings.micSource ?? "HOST") === "ROBOT"
+                    ? "bg-white text-zinc-950 shadow-sm"
+                    : "text-zinc-600"
+                }`}
+              >
+                Lobo
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-zinc-100">
+            <div>
+              <div className="text-xs font-medium text-zinc-900">
+                Phone Mic Fast Wake (AudioRecord + LAN)
+              </div>
+              <div className="text-[11px] text-zinc-500">
+                Single persistent AudioRecord + LAN Whisper/AI that wakes Lobo&apos;s screen silently without popup loops.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                webAudioSynth.play("TICK");
+                const nextVal = !(hardwareSettings.phoneMicWakeEnabled ?? true);
+                void updateHardwareSettings({ phoneMicWakeEnabled: nextVal });
+                showToast(nextVal ? "Phone fast wake on" : "Phone fast wake off");
+              }}
+              className={`px-3 py-1 rounded-md text-xs font-medium border shrink-0 ml-2 ${
+                (hardwareSettings.phoneMicWakeEnabled ?? true)
+                  ? "bg-zinc-950 border-zinc-950 text-white"
+                  : "bg-white border-zinc-300 text-zinc-600"
+              }`}
+            >
+              {(hardwareSettings.phoneMicWakeEnabled ?? true) ? "Enabled" : "Off"}
+            </button>
+          </div>
+
+          <div className="p-2.5 rounded-lg bg-zinc-950 text-white border border-zinc-900 flex items-center justify-between">
+            <div>
+              <div className="text-xs font-semibold">Fixed Wake Word: &quot;Hey Lobo&quot;</div>
+              <div className="text-[11px] text-zinc-300 mt-0.5">
+                Lobo streams hands-free audio continuously and captures commands in a fast 6.0s window.
+              </div>
+            </div>
+            <Check className="w-4 h-4 text-emerald-400 shrink-0 ml-2" />
           </div>
         </div>
       )}
 
-      {/* Filter 3: Touch & Alert Mirroring */}
+      {/* Filter 3: Dual-Ear Touch & Capabilities */}
       {activeFilter === "TOUCH" && (
         <div className="space-y-3 pt-1">
           <div className="space-y-1.5">
             <div className="flex items-center space-x-1.5 text-xs font-medium text-zinc-900">
               <Hand className="w-3.5 h-3.5" />
-              <span>Side Button Double-Tap Action</span>
+              <span>Dual-Ear Quick Action (GPIO 1 &amp; GPIO 2)</span>
             </div>
             <div className="grid grid-cols-3 gap-2">
               {SIDE_DOUBLE_TAP_OPTIONS.map((opt) => {
@@ -278,7 +361,7 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
                     onClick={() => {
                       webAudioSynth.play("TICK");
                       void updateHardwareSettings({ sideDoubleTapAction: opt.value });
-                      showToast(`Double-tap: ${opt.label}`);
+                      showToast(`Quick action: ${opt.label}`);
                     }}
                     className={`py-2 px-2.5 rounded-lg border text-xs font-medium flex items-center justify-center space-x-1 ${
                       active
@@ -294,44 +377,53 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
             </div>
           </div>
 
-          <div className="pt-2 border-t border-zinc-100">
-            <button
-              type="button"
-              onClick={() => setShowAlertsDrawer(!showAlertsDrawer)}
-              className="w-full flex items-center justify-between text-xs font-medium text-zinc-700 hover:text-zinc-950 py-1"
-            >
-              <span>Phone Alert Mirror Filters</span>
-              {showAlertsDrawer ? (
-                <ChevronUp className="w-4 h-4" />
-              ) : (
-                <ChevronDown className="w-4 h-4" />
-              )}
-            </button>
-
-            {showAlertsDrawer && (
-              <div className="flex flex-wrap gap-1.5 pt-2">
-                {MIRROR_APPS.map(({ key, label }) => {
-                  const enabled = androidMirrorSettings[key];
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => {
-                        webAudioSynth.play("TICK");
-                        setAndroidMirrorSetting(key, !enabled);
-                      }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                        enabled
-                          ? "bg-zinc-950 border-zinc-950 text-white"
-                          : "bg-white border-zinc-200 text-zinc-600"
-                      }`}
-                    >
-                      {label}
-                    </button>
+          <div className="pt-2 border-t border-zinc-100 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-zinc-900">Same-Wi-Fi PC &amp; Robot Auto-Link</span>
+              <button
+                type="button"
+                disabled={isAutoDiscoveringMesh}
+                onClick={async () => {
+                  webAudioSynth.play("TICK");
+                  const res = await autoDiscoverMesh();
+                  showToast(
+                    res.desktopConnected || res.robotConnected
+                      ? "Wi-Fi mesh linked automatically"
+                      : "No LAN devices answered yet; retrying automatically"
                   );
-                })}
-              </div>
-            )}
+                }}
+                className="px-2.5 py-1 rounded-md border border-zinc-300 bg-white hover:border-zinc-950 text-[11px] font-medium text-zinc-800 disabled:opacity-50"
+              >
+                {isAutoDiscoveringMesh ? "Scanning..." : "Scan Wi-Fi"}
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={pcHostInput}
+                onChange={(e) => setPcHostInput(e.target.value)}
+                placeholder={desktopHarnessHost || "PC IP override (auto-discovered on Wi-Fi)"}
+                className="flex-1 px-2.5 py-1.5 rounded-lg border border-zinc-300 bg-zinc-50 text-xs text-zinc-900 outline-none focus:border-zinc-950"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  const targetHost = pcHostInput.trim() || desktopHarnessHost || "";
+                  if (!targetHost) {
+                    await autoDiscoverMesh();
+                    return;
+                  }
+                  const ok = await connectDesktopHarness(targetHost, 8788);
+                  showToast(ok ? `Connected PC (${targetHost})` : `Could not reach ${targetHost}:8788`);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-zinc-950 text-white text-xs font-medium hover:bg-zinc-800"
+              >
+                Link PC
+              </button>
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              Automatically discovers &amp; connects to your ESP32 robot and PC Desktop Harness when on the same Wi-Fi network.
+            </p>
           </div>
         </div>
       )}

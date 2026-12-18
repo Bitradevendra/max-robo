@@ -8,11 +8,13 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.util.Log
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 
 /**
  * PetBot Mobile "Send & Collect" Share Receiver
@@ -37,6 +39,7 @@ class PetBotShareReceiverActivity : Activity() {
         )
 
         private val memoryRegistry = CopyOnWriteArrayList<StagedVaultFile>()
+        private val ioExecutor = Executors.newSingleThreadExecutor()
 
         fun getStagingDir(context: Context): File {
             val dir = File(context.cacheDir, STAGING_DIR)
@@ -53,7 +56,9 @@ class PetBotShareReceiverActivity : Activity() {
 
             for (f in files) {
                 if (f.isFile) {
-                    val mime = context.contentResolver.getType(Uri.fromFile(f)) ?: "application/octet-stream"
+                    val extMime = MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(f.extension.lowercase())
+                    val mime = extMime ?: context.contentResolver.getType(Uri.fromFile(f)) ?: "application/octet-stream"
                     list.add(
                         StagedVaultFile(
                             id = f.name,
@@ -85,19 +90,44 @@ class PetBotShareReceiverActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        try {
-            when (intent?.action) {
-                Intent.ACTION_SEND -> handleSingleSend(intent)
-                Intent.ACTION_SEND_MULTIPLE -> handleMultipleSend(intent)
-                else -> {
-                    Log.w(TAG, "Unhandled intent action: ${intent?.action}")
+        val currentIntent = intent
+        ioExecutor.execute {
+            var savedCount = 0
+            var lastName = ""
+            var hadError = false
+            try {
+                when (currentIntent?.action) {
+                    Intent.ACTION_SEND -> {
+                        val res = handleSingleSend(currentIntent)
+                        savedCount = res.first
+                        lastName = res.second
+                    }
+                    Intent.ACTION_SEND_MULTIPLE -> {
+                        val res = handleMultipleSend(currentIntent)
+                        savedCount = res.first
+                        lastName = res.second
+                    }
+                    else -> {
+                        Log.w(TAG, "Unhandled intent action: ${currentIntent?.action}")
+                    }
+                }
+            } catch (e: Exception) {
+                hadError = true
+                Log.e(TAG, "Failed to process shared file: ${e.message}", e)
+            }
+
+            runOnUiThread {
+                if (hadError || savedCount == 0) {
+                    Toast.makeText(this, "Lobo Vault: Failed to import shared item", Toast.LENGTH_SHORT).show()
+                } else if (savedCount == 1) {
+                    Toast.makeText(this, "Saved $lastName to Lobo Pocket Vault", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Saved $savedCount files to Lobo Pocket Vault", Toast.LENGTH_SHORT).show()
+                }
+                if (!isFinishing && !isDestroyed) {
+                    finish()
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to process shared file: ${e.message}", e)
-            Toast.makeText(this, "Lobo Vault: Failed to import file", Toast.LENGTH_SHORT).show()
-        } finally {
-            finish()
         }
     }
 
@@ -123,36 +153,76 @@ class PetBotShareReceiverActivity : Activity() {
             ?: "shared_${System.currentTimeMillis()}.bin"
     }
 
-    private fun handleSingleSend(intent: Intent) {
+    private fun makeUniqueTargetFile(stagingDir: File, safeName: String): File {
+        var candidate = File(stagingDir, safeName)
+        if (!candidate.exists()) return candidate
+        val dot = safeName.lastIndexOf('.')
+        val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+        val ext = if (dot > 0) safeName.substring(dot) else ""
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(stagingDir, "${stem}_${System.currentTimeMillis()}_${counter++}$ext")
+        }
+        return candidate
+    }
+
+    private fun handleSingleSend(intent: Intent): Pair<Int, String> {
         val uri = extractSingleUri(intent)
+            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
 
         if (uri != null) {
-            saveUriToStaging(uri, intent.type)
+            val savedName = saveUriToStaging(uri, intent.type ?: contentResolver.getType(uri))
+            return if (savedName != null) 1 to savedName else 0 to ""
         } else if (!text.isNullOrBlank()) {
-            saveTextToStaging(text)
+            val savedName = saveTextToStaging(text)
+            return 1 to savedName
         }
+        return 0 to ""
     }
 
-    private fun handleMultipleSend(intent: Intent) {
-        val uris = extractMultipleUris(intent) ?: return
+    private fun handleMultipleSend(intent: Intent): Pair<Int, String> {
+        val uris = LinkedHashSet<Uri>()
+        extractMultipleUris(intent)?.let { uris.addAll(it) }
+        val clip = intent.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        }
+        var count = 0
+        var lastName = ""
         for (uri in uris) {
-            saveUriToStaging(uri, intent.type)
+            val savedName = saveUriToStaging(uri, contentResolver.getType(uri) ?: intent.type)
+            if (savedName != null) {
+                count++
+                lastName = savedName
+            }
         }
+        return count to lastName
     }
 
-    private fun saveUriToStaging(uri: Uri, mimeType: String?) {
+    private fun saveUriToStaging(uri: Uri, mimeType: String?): String? {
         val rawName = queryFileName(uri) ?: "shared_${System.currentTimeMillis()}.${getExtFromMime(mimeType)}"
         val safeName = sanitizeFileName(rawName)
         val stagingDir = getStagingDir(this)
-        val targetFile = File(stagingDir, safeName)
+        val targetFile = makeUniqueTargetFile(stagingDir, safeName)
 
-        contentResolver.openInputStream(uri)?.use { input ->
+        val stream = contentResolver.openInputStream(uri)
+        if (stream == null) {
+            Log.w(TAG, "Unable to open InputStream for shared URI: $uri")
+            return null
+        }
+        stream.use { input ->
             FileOutputStream(targetFile).use { output ->
                 input.copyTo(output)
             }
         }
 
+        if (memoryRegistry.size >= 64) {
+            memoryRegistry.clear()
+        }
         val item = StagedVaultFile(
             id = UUID.randomUUID().toString(),
             fileName = targetFile.name,
@@ -164,19 +234,22 @@ class PetBotShareReceiverActivity : Activity() {
         memoryRegistry.add(item)
 
         Log.i(TAG, "Staged shared file for Lobo MicroSD: ${targetFile.name} (${targetFile.length()} bytes)")
-        Toast.makeText(this, "Saved ${targetFile.name} to Lobo Pocket Vault", Toast.LENGTH_SHORT).show()
+        return targetFile.name
     }
 
-    private fun saveTextToStaging(text: String) {
+    private fun saveTextToStaging(text: String): String {
         val stagingDir = getStagingDir(this)
         val fileName = "quick_note_${System.currentTimeMillis()}.txt"
-        val targetFile = File(stagingDir, fileName)
+        val targetFile = makeUniqueTargetFile(stagingDir, fileName)
 
         targetFile.writeText(text, Charsets.UTF_8)
 
+        if (memoryRegistry.size >= 64) {
+            memoryRegistry.clear()
+        }
         val item = StagedVaultFile(
             id = UUID.randomUUID().toString(),
-            fileName = fileName,
+            fileName = targetFile.name,
             mimeType = "text/plain",
             sizeBytes = targetFile.length(),
             filePath = targetFile.absolutePath,
@@ -184,8 +257,8 @@ class PetBotShareReceiverActivity : Activity() {
         )
         memoryRegistry.add(item)
 
-        Log.i(TAG, "Staged shared text note for Lobo MicroSD: $fileName")
-        Toast.makeText(this, "Saved Note to Lobo Pocket Vault", Toast.LENGTH_SHORT).show()
+        Log.i(TAG, "Staged shared text note for Lobo MicroSD: ${targetFile.name}")
+        return targetFile.name
     }
 
     private fun queryFileName(uri: Uri): String? {
@@ -208,6 +281,8 @@ class PetBotShareReceiverActivity : Activity() {
     }
 
     private fun getExtFromMime(mime: String?): String {
+        val resolved = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+        if (!resolved.isNullOrBlank()) return resolved
         return when (mime) {
             "image/jpeg" -> "jpg"
             "image/png" -> "png"

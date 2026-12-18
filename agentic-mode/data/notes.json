@@ -1,0 +1,16 @@
+[
+  {
+    "id": "note-1",
+    "title": "Agentic Mode Protocol",
+    "content": "Port 8443 handles binary PB frames with CRC32.\nPort 8765 handles JSON events for Desktop UI.",
+    "pinned": true,
+    "updated_at": 1795971728
+  },
+  {
+    "id": "note-2",
+    "title": "Hardware Pins Reminder",
+    "content": "ST7735: SCLK=12, MOSI=11, RST=14, DC=9, CS=10, BLK=21.\nTTP223 Ears: Left=GPIO 1, Right=GPIO 2.\nNever use GPIO 33-37 (Octal PSRAM).",
+    "pinned": false,
+    "updated_at": 1795971728
+  }
+]

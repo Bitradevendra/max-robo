@@ -1,6 +1,7 @@
-import React from "react";
+import React, { useEffect } from "react";
 import { usePetBotStore, type NavTab } from "../../store/usePetBotStore.js";
 import { LiveRobotPill } from "./LiveRobotPill.js";
+import { PermissionReadinessBanner } from "./PermissionReadinessBanner.js";
 import { Touch2FaModal } from "../modals/Touch2FaModal.js";
 import { RobotProvisionModal } from "../modals/RobotProvisionModal.js";
 import {
@@ -22,8 +23,32 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     setActiveTab,
     connectionState,
     connect,
+    isProvisionModalOpen,
     setProvisionModalOpen,
+    active2FaChallenge,
+    respondTo2Fa,
   } = usePetBotStore();
+
+  useEffect(() => {
+    const onBack = (ev: Event) => {
+      if (active2FaChallenge) {
+        ev.preventDefault();
+        void respondTo2Fa(false);
+        return;
+      }
+      if (isProvisionModalOpen) {
+        ev.preventDefault();
+        setProvisionModalOpen(false);
+        return;
+      }
+      if (activeTab !== "HUB") {
+        ev.preventDefault();
+        setActiveTab("HUB");
+      }
+    };
+    window.addEventListener("petbotBackPressed", onBack);
+    return () => window.removeEventListener("petbotBackPressed", onBack);
+  }, [activeTab, setActiveTab, isProvisionModalOpen, setProvisionModalOpen, active2FaChallenge, respondTo2Fa]);
 
   const navItems: { id: NavTab; label: string; icon: React.FC<{ className?: string; strokeWidth?: number }> }[] = [
     { id: "HUB", label: "Home", icon: Home },
@@ -106,6 +131,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         <div className="w-full px-4 sm:px-6 pt-3">
           <div className="max-w-5xl mx-auto">
             <LiveRobotPill />
+            <PermissionReadinessBanner />
           </div>
         </div>
 

@@ -175,7 +175,7 @@ describe("Zustand PetBotStore", () => {
       volumePct: 60,
       brightnessPct: 80,
       silenceReturnSec: 30,
-      wakeWordPhrase: "Hey PetBot",
+      wakeWordPhrase: "Hey Lobo",
       sideDoubleTapAction: "MEDIA_PLAY_PAUSE",
     });
 
@@ -183,7 +183,7 @@ describe("Zustand PetBotStore", () => {
     expect(hw.volumePct).toBe(60);
     expect(hw.brightnessPct).toBe(80);
     expect(hw.silenceReturnSec).toBe(30);
-    expect(hw.wakeWordPhrase).toBe("Hey PetBot");
+    expect(hw.wakeWordPhrase).toBe("Hey Lobo");
     expect(hw.sideDoubleTapAction).toBe("MEDIA_PLAY_PAUSE");
 
     store.setAndroidMirrorSetting("mirrorSlack", true);
@@ -511,67 +511,144 @@ describe("SdVaultClient & MicroSD Send/Collect Protocol", () => {
   });
 
   it("sends file to robot vault in 16KB chunks and tracks progress", async () => {
+    const { robotConnection } = await import("../src/services/robot-connection.js");
     const { sdVaultClient } = await import("../src/services/sd-vault-client.js");
 
-    // 40 KB file -> 3 chunks of 16KB
-    const dummyBytes = new Uint8Array(40000);
-    dummyBytes.fill(0x3c);
+    robotConnection.bootSimulator();
+    try {
+      // 40 KB file -> 3 chunks of 16KB
+      const dummyBytes = new Uint8Array(40000);
+      dummyBytes.fill(0x3c);
 
-    const progressReports: number[] = [];
-    const speedReports: number[] = [];
+      const progressReports: number[] = [];
+      const speedReports: number[] = [];
 
-    const fileItem = await sdVaultClient.sendFileToRobotVault(
-      {
-        name: "test_robot_sound.wav",
-        type: "audio/wav",
-        bytes: dummyBytes,
-      },
-      (pct, speed) => {
-        progressReports.push(pct);
-        speedReports.push(speed);
-      }
-    );
+      const fileItem = await sdVaultClient.sendFileToRobotVault(
+        {
+          name: "test_robot_sound.wav",
+          type: "audio/wav",
+          bytes: dummyBytes,
+        },
+        (pct, speed) => {
+          progressReports.push(pct);
+          speedReports.push(speed);
+        }
+      );
 
-    expect(fileItem.id).toBeTruthy();
-    expect(fileItem.name).toBe("test_robot_sound.wav");
-    expect(fileItem.sizeBytes).toBe(40000);
-    expect(fileItem.type).toBe("audio");
-    expect(fileItem.sha256Hex).toHaveLength(64);
-    expect(progressReports.length).toBeGreaterThan(0);
-    expect(progressReports[progressReports.length - 1]).toBe(100);
+      expect(fileItem.id).toBeTruthy();
+      expect(fileItem.name).toBe("test_robot_sound.wav");
+      expect(fileItem.sizeBytes).toBe(40000);
+      expect(fileItem.type).toBe("audio");
+      expect(fileItem.sha256Hex).toHaveLength(64);
+      expect(progressReports.length).toBeGreaterThan(0);
+      expect(progressReports[progressReports.length - 1]).toBe(100);
 
-    // Check file appears in vault list
-    const list = await sdVaultClient.listFiles();
-    const found = list.find((f) => f.id === fileItem.id);
-    expect(found).toBeDefined();
+      // Check file appears in vault list
+      const list = await sdVaultClient.listFiles();
+      const found = list.find((f) => f.id === fileItem.id);
+      expect(found).toBeDefined();
 
-    // Collect / Download file back
-    const collectProgress: number[] = [];
-    const collectedBlob = await sdVaultClient.collectFileFromRobotVault(fileItem.id, (pct) => {
-      collectProgress.push(pct);
-    });
-    expect(collectedBlob.size).toBe(40000);
-    expect(collectProgress[collectProgress.length - 1]).toBe(100);
+      // Collect / Download file back
+      const collectProgress: number[] = [];
+      const collectedBlob = await sdVaultClient.collectFileFromRobotVault(fileItem.id, (pct) => {
+        collectProgress.push(pct);
+      });
+      expect(collectedBlob.size).toBe(40000);
+      expect(collectProgress[collectProgress.length - 1]).toBe(100);
 
-    // Delete file
-    const deleted = await sdVaultClient.deleteFile(fileItem.id);
-    expect(deleted).toBe(true);
+      // Delete file
+      const deleted = await sdVaultClient.deleteFile(fileItem.id);
+      expect(deleted).toBe(true);
+    } finally {
+      robotConnection.disconnect();
+    }
+  });
+
+  it("fails fast when sending vault file without an active transport connection", async () => {
+    const { robotConnection } = await import("../src/services/robot-connection.js");
+    const { sdVaultClient } = await import("../src/services/sd-vault-client.js");
+
+    robotConnection.disconnect();
+    await expect(
+      sdVaultClient.sendFileToRobotVault({
+        name: "offline_fail.txt",
+        type: "text/plain",
+        bytes: new Uint8Array([1, 2, 3, 4]),
+      })
+    ).rejects.toThrow("Failed to transmit SD_VAULT_START");
   });
 
   it("projects image file to robot display screen", async () => {
+    const { robotConnection } = await import("../src/services/robot-connection.js");
     const { sdVaultClient } = await import("../src/services/sd-vault-client.js");
 
-    const dummyImgBytes = new Uint8Array(500);
-    const item = await sdVaultClient.sendFileToRobotVault({
-      name: "wallpaper_display_test.png",
-      type: "image/png",
-      bytes: dummyImgBytes,
+    robotConnection.bootSimulator();
+    try {
+      const dummyImgBytes = new Uint8Array(500);
+      const item = await sdVaultClient.sendFileToRobotVault({
+        name: "wallpaper_display_test.png",
+        type: "image/png",
+        bytes: dummyImgBytes,
+      });
+
+      const success = await sdVaultClient.displayImageOnRobot(item.id);
+      expect(success).toBe(true);
+
+      await sdVaultClient.deleteFile(item.id);
+    } finally {
+      robotConnection.disconnect();
+    }
+  });
+});
+
+describe("Security & Robustness Regressions (Firmware Modal, Voice Parser, Connection Reset)", () => {
+  it("rejects empty firmware selection and all-zero Ed25519 signatures in FirmwareUpdateModal", async () => {
+    const { validateAndPrepareFirmwareBytes, isValidEd25519SignatureHex } = await import(
+      "../src/components/hub/FirmwareUpdateModal.js"
+    );
+
+    expect(isValidEd25519SignatureHex("00".repeat(64))).toBe(false);
+    expect(isValidEd25519SignatureHex("ab".repeat(64))).toBe(true);
+
+    const noFile = await validateAndPrepareFirmwareBytes({
+      fileName: "",
+      bytes: new Uint8Array(0),
     });
+    expect(noFile.ok).toBe(false);
 
-    const success = await sdVaultClient.displayImageOnRobot(item.id);
-    expect(success).toBe(true);
+    const zeroSigBin = await validateAndPrepareFirmwareBytes({
+      fileName: "firmware.bin",
+      bytes: new Uint8Array([1, 2, 3, 4]),
+      rawVersion: "v2.0.0",
+      rawSignatureHex: "00".repeat(64),
+    });
+    expect(zeroSigBin.ok).toBe(false);
+  });
 
-    await sdVaultClient.deleteFile(item.id);
+  it("clears buffered uplink audio chunks on RobotConnectionManager.disconnect()", async () => {
+    const { RobotConnectionManager } = await import("../src/services/robot-connection.js");
+    const mgr = new RobotConnectionManager();
+    (mgr as any).uplinkAudioChunks.push(new Uint8Array(320));
+    (mgr as any).uplinkTotalBytes = 320;
+
+    mgr.disconnect();
+
+    expect((mgr as any).uplinkAudioChunks).toHaveLength(0);
+    expect((mgr as any).uplinkTotalBytes).toBe(0);
+  });
+
+  it("prevents unanchored substring hijacking in executeVoiceCommand (e.g. 'bring' != 'ring')", async () => {
+    const { usePetBotStore } = await import("../src/store/usePetBotStore.js");
+    const prevNvKey = usePetBotStore.getState().nvidiaApiKey;
+    const prevKey = usePetBotStore.getState().geminiApiKey;
+    usePetBotStore.setState({ nvidiaApiKey: "", geminiApiKey: "" });
+    try {
+      const res = await usePetBotStore.getState().executeVoiceCommand("bring my notebook tomorrow");
+      expect(res.actions).not.toContain("RINGER_NORMAL");
+      expect(res.actions).not.toContain("RINGER_SILENT");
+    } finally {
+      usePetBotStore.setState({ nvidiaApiKey: prevNvKey, geminiApiKey: prevKey });
+    }
   });
 });
 
@@ -724,6 +801,244 @@ describe("Phase 4 End-to-End Protocol & AI Studio Integration", () => {
     expect(decodedDownlink.eyeGazeX).toBe(5);
     expect(decodedDownlink.eyeGazeY).toBe(-2);
     expect(decodedDownlink.audioData.length).toBe(640);
+  });
+});
+
+describe("Strict Hey Lobo Wake Word & Task-vs-Speech Separation", () => {
+  it("matches only Hey Lobo (and phonetic variants) when idle and allows follow-ups in command mode", async () => {
+    const { matchMobileWakeAndExtract } = await import(
+      "../src/services/gemini-voice-client.js"
+    );
+
+    const wakeOnly = matchMobileWakeAndExtract("Hey Lobo!", false);
+    expect(wakeOnly.matched).toBe(true);
+    expect(wakeOnly.wakeOnly).toBe(true);
+    expect(wakeOnly.commandText).toBe("");
+
+    const withCmd = matchMobileWakeAndExtract("hey low bow set a timer for 5 minutes", false);
+    expect(withCmd.matched).toBe(true);
+    expect(withCmd.wakeOnly).toBe(false);
+    expect(withCmd.commandText).toBe("set a timer for 5 minutes");
+
+    for (const rejected of ["Hi ESP", "Hey PetBot", "lobo", "ok lobo", "open youtube"]) {
+      const res = matchMobileWakeAndExtract(rejected, false);
+      expect(res.matched).toBe(false);
+    }
+
+    const followUp = matchMobileWakeAndExtract("open chrome and check downloads", true);
+    expect(followUp.matched).toBe(true);
+    expect(followUp.commandText).toBe("open chrome and check downloads");
+  });
+
+  it("splits multi-device tasks from speechText and strips JSON, paths, tool IDs, and URLs", async () => {
+    const { splitTasksAndSpeechResponse } = await import(
+      "../src/services/gemini-voice-client.js"
+    );
+
+    const split = splitTasksAndSpeechResponse({
+      transcript: "Hey Lobo open YouTube on my phone and check Downloads on my PC",
+      speechText:
+        "**Opening** YouTube (`OPEN_APP`) and checking C:\\Users\\iamir\\Downloads via DESKTOP_TOOL {ok:true} https://youtube.com right now!",
+      spokenReply: "Fallback",
+      emotion: EmotionId.HAPPY,
+      action: { type: "OPEN_APP", params: { appName: "YouTube" } },
+      tasks: [
+        { type: "OPEN_APP", params: { appName: "YouTube" } },
+        { type: "DESKTOP_TOOL", params: { toolName: "file_list_dir", params: { path: "Downloads" } } },
+        { type: "ADD_HABIT", params: { title: "Hydrate" } },
+      ],
+      usedGemini: true,
+    });
+
+    expect(split.tasks.length).toBe(3);
+    expect(split.tasks[0]?.targetDevice).toBe("PHONE");
+    expect(split.tasks[1]?.targetDevice).toBe("DESKTOP");
+    expect(split.tasks[2]?.targetDevice).toBe("ROBOT");
+    expect(split.targetSummary).toBe("MULTI");
+
+    expect(split.speechText).not.toContain("OPEN_APP");
+    expect(split.speechText).not.toContain("DESKTOP_TOOL");
+    expect(split.speechText).not.toContain("C:\\Users");
+    expect(split.speechText).not.toContain("{ok:true}");
+    expect(split.speechText).not.toContain("https://");
+    expect(split.speechText).not.toContain("**");
+    expect(split.speechText.length).toBeLessThanOrEqual(220);
+  });
+
+  it("normalizes unambiguous media requests without hijacking media controls", async () => {
+    const { inferDeterministicVoiceAction } = await import(
+      "../src/services/gemini-voice-client.js"
+    );
+
+    expect(inferDeterministicVoiceAction("Hey Lobo play F1 show latest on YouTube")).toEqual({
+      type: "PLAY_MEDIA",
+      params: { query: "F1 show latest", app: "youtube" },
+    });
+    expect(inferDeterministicVoiceAction("listen to Daft Punk on Spotify")).toEqual({
+      type: "PLAY_MEDIA",
+      params: { query: "Daft Punk", app: "spotify" },
+    });
+    expect(inferDeterministicVoiceAction("pause")).toBeNull();
+    expect(inferDeterministicVoiceAction("play music")).toBeNull();
+  });
+
+  it("requires an explicit NVIDIA key, supports UI key updates, and routes text/WAV requests to integrate.api.nvidia.com", async () => {
+    const {
+      DEFAULT_NVIDIA_API_KEY,
+      getSavedNvidiaApiKey,
+      saveNvidiaApiKey,
+      resetNvidiaApiKey,
+      processTextWithGemini,
+      processVoiceWavWithGemini,
+      pcm16ToWavBytes,
+      resetGeminiModelCacheForTest,
+    } = await import("../src/services/gemini-voice-client.js");
+    resetGeminiModelCacheForTest();
+
+    expect(DEFAULT_NVIDIA_API_KEY).toBe("");
+
+    const testNvidiaKey = "nvapi-test-key";
+    saveNvidiaApiKey(testNvidiaKey);
+    expect(getSavedNvidiaApiKey()).toBe(testNvidiaKey);
+
+    usePetBotStore.getState().setNvidiaApiKey("nvapi-custom-test-key");
+    expect(usePetBotStore.getState().nvidiaApiKey).toBe("nvapi-custom-test-key");
+    usePetBotStore.getState().resetNvidiaApiKey();
+    expect(usePetBotStore.getState().nvidiaApiKey).toBe(DEFAULT_NVIDIA_API_KEY);
+    resetNvidiaApiKey();
+
+    const captured: Array<{ url: string; body: any }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      captured.push({ url, body });
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  transcript: "Hey Lobo open YouTube",
+                  speechText: "Opening YouTube now.",
+                  emotion: "HAPPY",
+                  tasks: [{ targetDevice: "PHONE", type: "OPEN_APP", params: { appName: "YouTube" } }],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    try {
+      const ctx = { habits: [], widgets: ["Pet Face"], persona: "Nova" };
+      const textRes = await processTextWithGemini("open youtube", ctx, testNvidiaKey);
+      expect(textRes?.action.type).toBe("OPEN_APP");
+      expect(textRes?.speechText).toBe("Opening YouTube now.");
+
+      const wav = pcm16ToWavBytes(new Uint8Array(640), 16000);
+      const audioRes = await processVoiceWavWithGemini(wav, ctx, testNvidiaKey);
+      expect(audioRes.transcript).toBe("Hey Lobo open YouTube");
+      expect(audioRes.action.type).toBe("OPEN_APP");
+
+      expect(captured.length).toBe(2);
+      expect(captured[0]?.url).toBe("https://integrate.api.nvidia.com/v1/chat/completions");
+      expect(captured[0]?.body?.chat_template_kwargs?.enable_thinking).toBe(false);
+      expect(captured[1]?.url).toBe("https://integrate.api.nvidia.com/v1/chat/completions");
+      expect(captured[1]?.body?.model).toBe("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning");
+      expect(captured[1]?.body?.messages?.[1]?.content?.[1]?.type).toBe("input_audio");
+    } finally {
+      globalThis.fetch = origFetch;
+      usePetBotStore.setState({ nvidiaApiKey: "" });
+      resetGeminiModelCacheForTest();
+    }
+  });
+
+  it("uses the direct PLAY_MEDIA fast path and still requires verified playback", async () => {
+    const { DEFAULT_NVIDIA_API_KEY, resetGeminiModelCacheForTest } = await import(
+      "../src/services/gemini-voice-client.js"
+    );
+    resetGeminiModelCacheForTest();
+    usePetBotStore.getState().setNvidiaApiKey("nvapi-test-key");
+
+    let stepCall = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      stepCall++;
+      if (stepCall === 1) {
+        // Initial planner returns ONLY OPEN_APP with continueLoop:false — agent MUST refuse early exit and inspect UI!
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    transcript: "play f1 show",
+                    speechText: "Opening YouTube.",
+                    emotion: "HAPPY",
+                    continueLoop: false,
+                    tasks: [{ targetDevice: "PHONE", type: "OPEN_APP", params: { appName: "YouTube" } }],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (stepCall === 2) {
+        // Follow-up planner inspects screen and clicks video
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    speechText: "Clicking F1 Show.",
+                    emotion: "FOCUSED",
+                    continueLoop: true,
+                    action: { type: "CLICK_ELEMENT", params: { textMatch: "F1" } },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      // Step 3: verifies playback / done
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  speechText: "Playing F1 Show now.",
+                  emotion: "HAPPY",
+                  continueLoop: false,
+                  action: { type: "NONE", params: {} },
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await usePetBotStore.getState().executeVoiceCommand("play f1 show");
+      expect(stepCall).toBeGreaterThanOrEqual(2);
+      expect(res.actions.some((a) => a.includes("play_media"))).toBe(true);
+      expect(res.actions.some((a) => a.includes("open_app"))).toBe(false);
+      expect(res.spokenText.length).toBeGreaterThan(0);
+    } finally {
+      globalThis.fetch = origFetch;
+      usePetBotStore.setState({ nvidiaApiKey: "" });
+      resetGeminiModelCacheForTest();
+    }
   });
 });
 

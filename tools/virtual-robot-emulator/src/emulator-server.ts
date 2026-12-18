@@ -1,4 +1,5 @@
 import * as http from "node:http";
+import * as crypto from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { Bonjour } from "bonjour-service";
 import pino from "pino";
@@ -9,6 +10,7 @@ import {
   MDNS_SERVICE_NAME,
   encodeFrame,
   encodeControlPayload,
+  decodeControlPayload,
   HelloHandshakeSchema,
   type HelloHandshake,
 } from "@petbot/protocol";
@@ -42,6 +44,7 @@ export class VirtualRobotServer {
   private harnessUnsub: (() => void) | null = null;
 
   private connectedClients = new Set<WebSocket>();
+  private authenticatedClients = new Set<WebSocket>();
   private sseClients = new Set<http.ServerResponse>();
 
   constructor(options: VirtualRobotServerOptions = {}) {
@@ -123,9 +126,92 @@ export class VirtualRobotServer {
         const clientIp = req.socket.remoteAddress || "unknown";
         this.logger.info(`[WS] Client paired from ${clientIp}`);
         this.connectedClients.add(socket);
+        const authChallengeNonce = crypto.randomBytes(24).toString("hex");
+        let authenticated = false;
+
+        const serverHello: HelloHandshake = {
+          deviceId: this.robot.getTelemetrySnapshot().deviceId,
+          firmwareVersion: this.robot.getTelemetrySnapshot().firmwareVersion,
+          psramFreeBytes: 6 * 1024 * 1024,
+          sdCardCapacityBytes: 32 * 1024 * 1024 * 1024,
+          sdCardFreeBytes: 30 * 1024 * 1024 * 1024,
+          ed25519PublicKeyHex: this.robot.getPublicKeyHex(),
+          capabilities: ["TFT_160X128", "TOUCH_CAP", "I2S_AUDIO", "PSRAM_8MB", "SD_MMC"],
+          authChallengeNonce,
+        };
+        const challengeFrame = encodeFrame(
+          FrameType.HELLO_HANDSHAKE,
+          encodeControlPayload(HelloHandshakeSchema, serverHello),
+          1
+        );
+        // Let the client finish installing its binary-message handler before
+        // the first challenge leaves the socket. This mirrors the firmware's
+        // post-connect challenge while keeping the software twin deterministic
+        // across Node WebSocket implementations.
+        setTimeout(() => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(challengeFrame);
+          }
+        }, 0);
 
         const parser = new FrameStreamParser();
         parser.onFrame((frame) => {
+          if (!authenticated) {
+            if (frame.header.frameType !== FrameType.HELLO_HANDSHAKE) {
+              return;
+            }
+
+            try {
+              const peerHello = HelloHandshakeSchema.parse(
+                decodeControlPayload(HelloHandshakeSchema, frame.payload)
+              );
+              if (
+                peerHello.authChallengeNonce !== authChallengeNonce ||
+                !peerHello.authSignatureHex ||
+                !/^[0-9a-fA-F]{64}$/.test(peerHello.ed25519PublicKeyHex)
+              ) {
+                throw new Error("Invalid companion challenge response");
+              }
+
+              const publicKey = crypto.createPublicKey({
+                key: Buffer.concat([
+                  Buffer.from("302a300506032b6570032100", "hex"),
+                  Buffer.from(peerHello.ed25519PublicKeyHex, "hex"),
+                ]),
+                format: "der",
+                type: "spki",
+              });
+              const signedMessage = Buffer.from(
+                `${serverHello.deviceId}|${authChallengeNonce}|${peerHello.deviceId}|${peerHello.ed25519PublicKeyHex}`,
+                "utf8"
+              );
+              const verified = crypto.verify(
+                null,
+                signedMessage,
+                publicKey,
+                Buffer.from(peerHello.authSignatureHex, "hex")
+              );
+              if (!verified) {
+                throw new Error("Companion challenge signature rejected");
+              }
+
+              authenticated = true;
+              this.authenticatedClients.add(socket);
+              this.logger.info({ clientIp, deviceId: peerHello.deviceId }, "[WS] Companion authenticated");
+            } catch (err) {
+              this.logger.warn(
+                { clientIp, err: err instanceof Error ? err.message : String(err) },
+                "[WS] Companion authentication failed"
+              );
+              try {
+                socket.close(1008, "Authentication required");
+              } catch {
+                // ignore close failure
+              }
+              return;
+            }
+          }
+
           this.robot.handleInboundFrame(frame);
           this.notifySseClients();
         });
@@ -141,7 +227,8 @@ export class VirtualRobotServer {
         socket.on("close", () => {
           this.logger.info(`[WS] Client disconnected from ${clientIp}`);
           this.connectedClients.delete(socket);
-          if (this.connectedClients.size === 0) {
+          this.authenticatedClients.delete(socket);
+          if (this.authenticatedClients.size === 0) {
             this.robot.onConnectionSevered();
           }
         });
@@ -149,7 +236,8 @@ export class VirtualRobotServer {
         socket.on("error", (err) => {
           this.logger.warn({ err }, `[WS] Client socket error`);
           this.connectedClients.delete(socket);
-          if (this.connectedClients.size === 0) {
+          this.authenticatedClients.delete(socket);
+          if (this.authenticatedClients.size === 0) {
             this.robot.onConnectionSevered();
           }
         });
@@ -162,7 +250,7 @@ export class VirtualRobotServer {
   }
 
   private broadcastBinaryFrame(frame: Uint8Array): void {
-    for (const client of this.connectedClients) {
+    for (const client of this.authenticatedClients) {
       if (client.readyState === WebSocket.OPEN) {
         client.send(frame);
       }
@@ -380,6 +468,7 @@ export class VirtualRobotServer {
       client.close();
     }
     this.connectedClients.clear();
+    this.authenticatedClients.clear();
 
     for (const client of this.sseClients) {
       client.end();

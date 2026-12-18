@@ -1,0 +1,11 @@
+.env
+.venv/
+.hermes_blank/
+.pytest_cache/
+__pycache__/
+*.pyc
+models/
+dist/
+build/
+*.spec
+esp32-firmware/.pio/

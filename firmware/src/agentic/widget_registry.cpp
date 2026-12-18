@@ -75,7 +75,7 @@ std::shared_ptr<WidgetVM> WidgetRegistry::loadWidgetFromFile(const char* filePat
 
     const std::string widgetId = vm->getPageId();
     m_widgets[widgetId] = vm;
-    petbot::firmware::ui::UIManager::instance().registerPage(vm);
+    petbot::firmware::ui::UIManager::instance().registerWidgetPage(vm);
 
     Serial.printf("[WidgetRegistry] Loaded and registered widget \"%s\" (%s) from file.\n",
                   vm->getPageTitle(), widgetId.c_str());
@@ -99,18 +99,24 @@ bool WidgetRegistry::handleWidgetDeployFrame(const uint8_t* payload, size_t leng
     }
 
     const std::string widgetId = vm->getPageId();
+    for (char c : widgetId) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) {
+            Serial.println("[WidgetRegistry] Rejected invalid widgetId characters.");
+            return false;
+        }
+    }
     const uint32_t reloadElapsedUs = micros() - startUs;
     Serial.printf("[WidgetRegistry] Hot-reloaded widget \"%s\" in %u us (<15ms goal achieved).\n",
                   widgetId.c_str(), static_cast<unsigned>(reloadElapsedUs));
 
     // 2. Persist .pbwg binary to /sd/widgets/<id>.pbwg
-    char filePath[64];
+    char filePath[88];
     snprintf(filePath, sizeof(filePath), "/widgets/%s.pbwg", widgetId.c_str());
     petbot::hal::StorageHal::instance().writeFileAtomic(filePath, payload, length, false);
 
     // 3. Register with UIManager and trigger immediate slide transition
     m_widgets[widgetId] = vm;
-    petbot::firmware::ui::UIManager::instance().registerPage(vm);
+    petbot::firmware::ui::UIManager::instance().registerWidgetPage(vm);
     petbot::firmware::ui::UIManager::instance().navigateToPage(widgetId.c_str(), true);
 
     // 4. Sleek UI toast and sound confirmation
@@ -127,15 +133,20 @@ bool WidgetRegistry::removeWidget(const char* widgetId) {
 
     auto it = m_widgets.find(widgetId);
     if (it != m_widgets.end()) {
-        petbot::firmware::ui::UIManager::instance().unregisterPage(widgetId);
+        for (const char* p = widgetId; *p != '\0'; ++p) {
+            if (!(std::isalnum(static_cast<unsigned char>(*p)) || *p == '_' || *p == '-')) {
+                return false;
+            }
+        }
+        petbot::firmware::ui::UIManager::instance().unregisterWidgetPage(widgetId);
         m_widgets.erase(it);
 
         // Delete from storage
-        char filePath[64];
+        char filePath[88];
         snprintf(filePath, sizeof(filePath), "/widgets/%s.pbwg", widgetId);
         petbot::hal::StorageHal::instance().remove(filePath);
 
-        char statePath[64];
+        char statePath[96];
         snprintf(statePath, sizeof(statePath), "/state/widget_%s.state", widgetId);
         petbot::hal::StorageHal::instance().remove(statePath);
 

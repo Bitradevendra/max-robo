@@ -1,0 +1,72 @@
+name: Build LOBO Mobile APK & Windows Desktop EXE
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '**/desktop-ui/**'
+      - '**/packaging/android/**'
+      - '**/packaging/windows/**'
+      - '.github/workflows/build-clients.yml'
+
+jobs:
+  build-android-apk:
+    name: Build LOBO-Mobile.apk (Android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate project root
+        id: paths
+        run: |
+          if [ -f "agentic-mode/packaging/android/build_apk.sh" ]; then
+            echo "root=agentic-mode" >> "$GITHUB_OUTPUT"
+          else
+            echo "root=." >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Build LOBO-Mobile.apk
+        run: |
+          cd "${{ steps.paths.outputs.root }}/packaging/android"
+          chmod +x ./build_apk.sh
+          ./build_apk.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LOBO-Mobile-APK
+          path: ${{ steps.paths.outputs.root }}/dist/LOBO-Mobile.apk
+
+  build-windows-exe:
+    name: Build LOBO-Desktop.exe (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build LOBO-Desktop.exe via build_lobo_windows.ps1
+        shell: pwsh
+        run: |
+          $root = if (Test-Path "agentic-mode\packaging\windows\build_lobo_windows.ps1") { "agentic-mode" } else { "." }
+          & "$root\packaging\windows\build_lobo_windows.ps1" -Clean
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LOBO-Desktop-Windows
+          path: |
+            **/dist/LOBO-Desktop.exe
+            **/dist/LOBO-DynamicIsland.exe
+            **/dist/Start-LOBO-Windows.ps1

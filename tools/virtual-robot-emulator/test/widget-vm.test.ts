@@ -407,7 +407,7 @@ describe("PSRAM Declarative Widget & No-Code Automation Runtime (WidgetVM)", () 
 
     const regCpp = fs.readFileSync(widgetRegistryCppPath, "utf-8");
     expect(regCpp).toContain("petbot::protocol::FrameType::WidgetDeploy");
-    expect(regCpp).toContain("UIManager::instance().registerPage(vm);");
+    expect(regCpp).toContain("UIManager::instance().registerWidgetPage(vm);");
     expect(regCpp).toContain("UIManager::instance().navigateToPage(widgetId.c_str(), true);");
     expect(regCpp).toContain("StorageHal::instance().writeFileAtomic(filePath, payload, length, false);");
     expect(regCpp).toContain("SoundId::HappyTrill");

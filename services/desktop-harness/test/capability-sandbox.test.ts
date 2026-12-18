@@ -49,14 +49,25 @@ describe("CapabilitySandbox & Policy Gate", () => {
       expect(res2.reason).toContain("Path traversal sequence '..' detected");
     });
 
-    it("rejects system root and OS critical directories", () => {
+    it("rejects system root, OS subtrees, and UNC network directories", () => {
       const resUnix = validatePathSafety("/etc");
       expect(resUnix.safe).toBe(false);
       expect(resUnix.reason).toContain("system root directory");
 
+      const resUnixSub = validatePathSafety("/etc/passwd");
+      expect(resUnixSub.safe).toBe(false);
+      expect(resUnixSub.reason).toContain("system root directory");
+
       const resWin = validatePathSafety("C:\\Windows");
       expect(resWin.safe).toBe(false);
       expect(resWin.reason).toContain("system root directory");
+
+      const resWinSub = validatePathSafety("C:\\Windows\\System32\\cmd.exe");
+      expect(resWinSub.safe).toBe(false);
+      expect(resWinSub.reason).toContain("system root directory");
+
+      const resUnc = validatePathSafety("\\\\evil-server\\share\\payload.exe");
+      expect(resUnc.safe).toBe(false);
     });
 
     it("rejects sensitive credential directories and files (~/.ssh, ~/.petbot, etc.)", () => {
@@ -334,6 +345,21 @@ describe("CapabilitySandbox & Policy Gate", () => {
       const entry = auditLogger.getEntryById("task_long_running");
       expect(entry?.status).toBe("KILLED_BY_USER");
       expect(entry?.humanSummary).toContain("Aborted by emergency kill-switch");
+    });
+  });
+
+  describe("Drive-relative path detection in detectPathViolations", () => {
+    it("flags Windows drive-relative paths like C:secret.txt in tool parameters", () => {
+      const violation = sandbox.detectPathViolations({ path: "C:secret.txt" });
+      expect(violation).toBeTruthy();
+      expect(violation).toContain("drive-relative");
+
+      // Non-path text fields like content/code are not falsely blocked
+      const safeContent = sandbox.detectPathViolations({
+        path: path.join(os.tmpdir(), "notes.txt"),
+        content: "See C:notes or .env for details",
+      });
+      expect(safeContent).toBeNull();
     });
   });
 });

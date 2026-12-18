@@ -1,0 +1,22 @@
+[
+  {
+    "id": "widget-sys-01",
+    "name": "System Health",
+    "title": "CPU / RAM / TEMP",
+    "metricText": "CPU 18% \u00b7 RAM 42%",
+    "icon": "cpu",
+    "accentColor": "#16A34A",
+    "refreshSource": "system_stat",
+    "refreshIntervalMs": 1000
+  },
+  {
+    "id": "widget-pomo-01",
+    "name": "25m Deep Work",
+    "title": "FOCUS TIMER",
+    "metricText": "25:00 REMAINING",
+    "icon": "clock",
+    "accentColor": "#D97706",
+    "refreshSource": "clock",
+    "refreshIntervalMs": 500
+  }
+]

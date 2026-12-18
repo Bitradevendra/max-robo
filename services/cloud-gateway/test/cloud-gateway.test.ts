@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { createHmac } from "node:crypto";
 import WebSocket from "ws";
 import {
   buildCloudGatewayServer,
@@ -29,6 +30,9 @@ describe("Cloud Gateway - End-to-End Integration Suite", () => {
   let baseUrl: string;
   let engine: EntitlementEngine;
 
+  const TEST_STRIPE_SECRET = "whsec_test_stripe_secret_32bytes_min";
+  const TEST_ADMIN_KEY = "admin_test_key_at_least_32_characters_long";
+
   beforeEach(async () => {
     engine = new EntitlementEngine({
       jwtSecret: "test-jwt-secret-at-least-32-chars-long-for-tests",
@@ -37,6 +41,8 @@ describe("Cloud Gateway - End-to-End Integration Suite", () => {
     server = await buildCloudGatewayServer({
       port: 0,
       entitlementEngine: engine,
+      stripeWebhookSecret: TEST_STRIPE_SECRET,
+      adminApiKey: TEST_ADMIN_KEY,
       logger: false,
     });
     baseUrl = await server.start(0);
@@ -54,10 +60,18 @@ describe("Cloud Gateway - End-to-End Integration Suite", () => {
       const userId = "test-user-e2e-1";
       const deviceId = "esp32s3-device-e2e-1";
 
-      // A. Register Device with FREE Tier via REST API
+      // A. Unauthenticated register-device is rejected; authenticated pairing succeeds
+      const unauthReg = await server.app.inject({
+        method: "POST",
+        url: "/api/v1/auth/register-device",
+        payload: { userId, deviceId, email: "e2e@petbot.ai" },
+      });
+      expect(unauthReg.statusCode).toBe(401);
+
       const registerRes = await server.app.inject({
         method: "POST",
         url: "/api/v1/auth/register-device",
+        headers: { "x-petbot-admin-key": TEST_ADMIN_KEY },
         payload: {
           userId,
           deviceId,
@@ -118,20 +132,38 @@ describe("Cloud Gateway - End-to-End Integration Suite", () => {
       const alertDownlink = decodeAudioDownlinkFrame(alertFrame!.payload);
       expect(alertDownlink.emotionId).toBe(EmotionId.ALERT);
 
-      // C. Upgrade user to PRO via Stripe webhook simulation
+      // C. Upgrade user to PRO via cryptographically signed Stripe webhook
+      const webhookPayload = JSON.stringify({
+        type: "checkout.session.completed",
+        data: {
+          object: {
+            customer: "cus_e2e_123",
+            client_reference_id: userId,
+            subscription: "sub_e2e_123",
+          },
+        },
+      });
+      const ts = Math.floor(Date.now() / 1000);
+      const v1 = createHmac("sha256", TEST_STRIPE_SECRET)
+        .update(`${ts}.${webhookPayload}`)
+        .digest("hex");
+
+      const unsignedRes = await server.app.inject({
+        method: "POST",
+        url: "/api/v1/billing/webhook",
+        headers: { "content-type": "application/json" },
+        payload: webhookPayload,
+      });
+      expect(unsignedRes.statusCode).toBe(401);
+
       const webhookRes = await server.app.inject({
         method: "POST",
         url: "/api/v1/billing/webhook",
-        payload: {
-          type: "checkout.session.completed",
-          data: {
-            object: {
-              customer: "cus_e2e_123",
-              client_reference_id: userId,
-              subscription: "sub_e2e_123",
-            },
-          },
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": `t=${ts},v1=${v1}`,
         },
+        payload: webhookPayload,
       });
 
       expect(webhookRes.statusCode).toBe(200);

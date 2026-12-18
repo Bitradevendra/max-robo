@@ -5,7 +5,7 @@
  * Single-command developer launcher (pnpm dev:ecosystem) that boots:
  *  1. @petbot/cloud-gateway (Port 8787)
  *  2. @petbot/virtual-robot-emulator (WebSocket Port 8443, Live 128x160 Inspector Port 8444)
- *  3. @petbot/desktop-harness (Auto-paired with Virtual Robot Twin, WebSocket Port 8445)
+ *  3. @petbot/desktop-harness (Auto-paired with Virtual Robot Twin, WebSocket & HTTP Port 8788)
  *  4. @petbot/companion (Vite UI on Port 5173)
  *
  * Manages child process lifecycles, ANSI color-coded log multiplexing, auto-pairing
@@ -222,7 +222,7 @@ ${CYAN}${BOLD}${line}${RESET}
   ${MAGENTA}${BOLD}📺 Robot 128x160 Inspector${RESET}    : ${BOLD}${WHITE}http://localhost:8444${RESET}
   ${MAGENTA}${BOLD}🤖 Robot Binary WebSocket${RESET}     : ${BOLD}${WHITE}ws://localhost:8443/ws${RESET}
   ${CYAN}${BOLD}☁️  Cloud Voice / Studio Edge${RESET} : ${BOLD}${WHITE}http://localhost:8787${RESET}  ${DIM}(Health: /health)${RESET}
-  ${GREEN}${BOLD}🛡️  Desktop OS Harness Daemon${RESET} : ${BOLD}${WHITE}ws://localhost:8445${RESET}    ${DIM}(Zero-Trust Paired)${RESET}
+  ${GREEN}${BOLD}🛡️  Desktop OS Harness Daemon${RESET} : ${BOLD}${WHITE}ws://localhost:8788${RESET}    ${DIM}(Zero-Trust Paired)${RESET}
 ${CYAN}${BOLD}${divider}${RESET}
   ${DIM}• ESP32-S3 Hardware Twin paired via Zero-Trust Ed25519 credentials${RESET}
   ${DIM}• Bi-directional 16kHz PCM audio & live viseme streaming active${RESET}
@@ -255,22 +255,23 @@ ${CYAN}${BOLD}${line}${RESET}
       checkUrl: "http://localhost:8787/health",
     };
 
-    // 2. Desktop OS Harness Daemon (Port 8445)
+    // 2. Desktop OS Harness Daemon (Port 8788)
     const harnessConfig: ServiceConfig = {
       name: "Desktop Harness",
       tag: "HARNESS",
       color: GREEN,
       command: "pnpm",
-      args: ["exec", "tsx", "services/desktop-harness/src/index.ts", "--port", "8445"],
+      args: ["exec", "tsx", "services/desktop-harness/src/index.ts", "--port", "8788"],
       cwd: this.rootDir,
       env: {
-        HARNESS_PORT: "8445",
-        PORT: "8445",
+        HARNESS_PORT: "8788",
+        PORT: "8788",
+        LOBO_HARNESS_HTTP_URL: "http://127.0.0.1:8788",
       },
-      checkPort: 8445,
+      checkPort: 8788,
     };
 
-    // 3. Virtual Robot Twin Emulator (WS 8443, HTTP 8444, auto-connecting to Desktop Harness on 8445)
+    // 3. Virtual Robot Twin Emulator (WS 8443, HTTP 8444, auto-connecting to Desktop Harness on 8788)
     const emulatorConfig: ServiceConfig = {
       name: "Virtual Robot",
       tag: "ROBOT",
@@ -285,7 +286,7 @@ ${CYAN}${BOLD}${line}${RESET}
         "--http-port",
         "8444",
         "--harness-url",
-        "ws://localhost:8445",
+        "ws://localhost:8788",
       ],
       cwd: this.rootDir,
       checkPort: 8444,
@@ -391,7 +392,7 @@ ${CYAN}${BOLD}${line}${RESET}
    * Performs an automated TCP / HTTP port check (used for CI/self-check).
    */
   public async verifyPorts(timeoutMs = 10000): Promise<boolean> {
-    const ports = [8787, 8443, 8444, 8445, 5173];
+    const ports = [8787, 8443, 8444, 8788, 5173];
     const startTime = Date.now();
 
     for (const port of ports) {

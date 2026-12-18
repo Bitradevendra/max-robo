@@ -294,6 +294,9 @@ public:
     [[nodiscard]] uint8_t  getAffectionLevel() const noexcept { return affectionLevel_; }
     [[nodiscard]] uint32_t getIdleDurationMs() const noexcept { return idleDurationMs_; }
     [[nodiscard]] uint8_t  getTargetBacklightPct() const noexcept;
+    void setUserBrightnessPct(uint8_t pct) noexcept;
+    [[nodiscard]] uint8_t getUserBrightnessPct() const noexcept { return userBrightnessPct_; }
+    void updateVisemeMouth(uint8_t open) noexcept;
 
     void setEnergyLevel(uint8_t energy) noexcept { energyLevel_ = std::min<uint8_t>(100, energy); }
     void setAffectionLevel(uint8_t affection) noexcept { affectionLevel_ = std::min<uint8_t>(100, affection); }
@@ -333,6 +336,7 @@ private:
     // Autonomous mood parameters
     uint8_t  energyLevel_{100};
     uint8_t  affectionLevel_{60};
+    uint8_t  userBrightnessPct_{100};
     uint32_t idleDurationMs_{0};
     uint32_t lastPersonalityUpdateMs_{0};
     uint32_t happyTimerMs_{0};

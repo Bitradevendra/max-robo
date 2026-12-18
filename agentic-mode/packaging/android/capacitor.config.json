@@ -1,0 +1,14 @@
+{
+  "appId": "com.lobo.mobile",
+  "appName": "LOBO",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true,
+    "allowNavigation": ["*"]
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}

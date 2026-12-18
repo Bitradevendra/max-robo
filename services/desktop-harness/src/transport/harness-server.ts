@@ -36,21 +36,32 @@ import {
   type ActiveChallenge,
 } from "../security/crypto-vault.js";
 
+export type HarnessHttpHandler = (
+  req: http.IncomingMessage,
+  res: http.ServerResponse
+) => Promise<boolean> | boolean;
+
 export interface HarnessServerOptions {
   port?: number;
   host?: string;
   cryptoVault?: CryptoVault;
   allowPairingMode?: boolean;
+  pairingToken?: string;
   logger?: pino.Logger;
   bonjourEnabled?: boolean;
   heartbeatIntervalMs?: number;
+  onHttpRequest?: HarnessHttpHandler | undefined;
 }
 
 export interface PeerSession {
   id: string;
   socket: WebSocket;
   remoteAddress: string;
+  pairingTokenProvided?: string | undefined;
   parser: FrameStreamParser;
+  authChallengeNonce: string;
+  challengeConsumed: boolean;
+  preAuthBytesReceived: number;
   authenticated: boolean;
   handshakeCompleted: boolean;
   device?: PairedDeviceRecord;
@@ -66,6 +77,11 @@ interface Pending2Fa {
   timer: NodeJS.Timeout;
 }
 
+interface PendingCompanionRpc {
+  resolve: (res: HarnessRpcRes) => void;
+  timer: NodeJS.Timeout;
+}
+
 /**
  * Low-latency binary WebSocket server with Bonjour mDNS advertisement,
  * Zero-Trust Ed25519/HMAC authentication, and hardware 2FA orchestration.
@@ -76,8 +92,11 @@ export class HarnessServer extends EventEmitter {
   public readonly cryptoVault: CryptoVault;
   private readonly logger: pino.Logger;
   private readonly allowPairingMode: boolean;
+  private readonly pairingToken?: string | undefined;
+  private pairingWindowExpiresAt = 0;
   private readonly bonjourEnabled: boolean;
   private readonly heartbeatIntervalMs: number;
+  private readonly onHttpRequest?: HarnessHttpHandler | undefined;
 
   private wss: WebSocketServer | null = null;
   private httpServer: http.Server | null = null;
@@ -87,6 +106,7 @@ export class HarnessServer extends EventEmitter {
   private readonly sessions = new Map<string, PeerSession>();
   private activeRobotSession: PeerSession | null = null;
   private readonly pending2Fa = new Map<string, Pending2Fa>();
+  private readonly pendingCompanionRpcs = new Map<string, PendingCompanionRpc>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private nextSessionId = 1;
 
@@ -96,8 +116,10 @@ export class HarnessServer extends EventEmitter {
     this.host = options?.host ?? "0.0.0.0";
     this.cryptoVault = options?.cryptoVault ?? new CryptoVault();
     this.allowPairingMode = options?.allowPairingMode ?? false;
+    this.pairingToken = options?.pairingToken?.trim() || process.env["HARNESS_PAIRING_TOKEN"]?.trim() || undefined;
     this.bonjourEnabled = options?.bonjourEnabled ?? true;
     this.heartbeatIntervalMs = options?.heartbeatIntervalMs ?? 3000;
+    this.onHttpRequest = options?.onHttpRequest;
 
     this.logger =
       options?.logger ??
@@ -119,6 +141,20 @@ export class HarnessServer extends EventEmitter {
     return this.wss !== null;
   }
 
+  public enablePairingWindow(durationMs: number = 60000): number {
+    const clamped = Math.max(5000, Math.min(300000, Math.round(durationMs)));
+    this.pairingWindowExpiresAt = Date.now() + clamped;
+    return this.pairingWindowExpiresAt;
+  }
+
+  public disablePairingWindow(): void {
+    this.pairingWindowExpiresAt = 0;
+  }
+
+  public isPairingAllowedNow(): boolean {
+    return this.allowPairingMode || Date.now() < this.pairingWindowExpiresAt;
+  }
+
   /**
    * Starts WebSocket server on port 8443, sets TCP_NODELAY, and broadcasts mDNS service.
    */
@@ -128,12 +164,34 @@ export class HarnessServer extends EventEmitter {
     }
 
     return new Promise<void>((resolve, reject) => {
-      this.httpServer = http.createServer((_req, res) => {
-        res.writeHead(200, { "Content-Type": "application/json" });
+      this.httpServer = http.createServer(async (req, res) => {
+        if (this.onHttpRequest) {
+          try {
+            const handled = await this.onHttpRequest(req, res);
+            if (handled) return;
+          } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : String(err);
+            if (!res.headersSent) {
+              res.writeHead(500, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: message }));
+            }
+            return;
+          }
+        }
+        const addr = this.httpServer?.address();
+        const boundPort = typeof addr === "object" && addr ? addr.port : this.port;
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Access-Control-Allow-Origin": "*",
+        });
         res.end(
           JSON.stringify({
             service: "petbot-desktop-harness",
             status: "running",
+            port: boundPort,
+            wsPort: boundPort,
+            localIp: this.getLocalIpAddress(),
+            hostname: os.hostname(),
             harnessId: this.cryptoVault.getIdentity().deviceId,
             ed25519PublicKeyHex: this.cryptoVault.getIdentity().ed25519PublicKeyHex,
             connectedPeers: this.sessions.size,
@@ -144,6 +202,7 @@ export class HarnessServer extends EventEmitter {
       this.wss = new WebSocketServer({
         server: this.httpServer,
         perMessageDeflate: false, // Zero compression overhead for low-latency packets
+        maxPayload: 1048576, // 1 MiB max WS frame size
       });
 
       this.wss.on("connection", (socket: WebSocket, req: http.IncomingMessage) => {
@@ -195,6 +254,13 @@ export class HarnessServer extends EventEmitter {
       clearTimeout(pending.timer);
       pending.resolve(false);
       this.pending2Fa.delete(chalId);
+    }
+
+    // Resolve pending Companion RPCs cleanly on stop
+    for (const [callId, pending] of this.pendingCompanionRpcs.entries()) {
+      clearTimeout(pending.timer);
+      pending.resolve({ callId, success: false, result: {}, error: "Server stopped" });
+      this.pendingCompanionRpcs.delete(callId);
     }
 
     // Stop mDNS broadcaster
@@ -285,6 +351,51 @@ export class HarnessServer extends EventEmitter {
   }
 
   /**
+   * Sends a HarnessRpcReq to an authenticated Companion session and awaits its HARNESS_RPC_RES.
+   */
+  public async requestCompanionRpc(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs: number = 10000
+  ): Promise<HarnessRpcRes> {
+    const companionSession = Array.from(this.sessions.values()).find(
+      (s) => s.authenticated && s.role === "COMPANION" && s.socket.readyState === WebSocket.OPEN
+    );
+    const callId = `crpc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    if (!companionSession) {
+      return {
+        callId,
+        success: false,
+        result: {},
+        error: "Mobile Companion is not connected.",
+      };
+    }
+
+    const reqPayload = encodeControlPayload(HarnessRpcReqSchema, {
+      callId,
+      method,
+      params,
+    });
+    const sent = this.sendFrameToSession(companionSession, FrameType.HARNESS_RPC_REQ, reqPayload);
+    if (!sent) {
+      return { callId, success: false, result: {}, error: "Failed to transmit RPC to Companion." };
+    }
+
+    return new Promise<HarnessRpcRes>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingCompanionRpcs.delete(callId);
+        resolve({
+          callId,
+          success: false,
+          result: {},
+          error: `Companion RPC "${method}" timed out after ${timeoutMs}ms`,
+        });
+      }, timeoutMs);
+      this.pendingCompanionRpcs.set(callId, { resolve, timer });
+    });
+  }
+
+  /**
    * Requests physical capacitive Hardware 2FA confirmation from the robot.
    * Transmits TOUCH_2FA_CHALLENGE frame and awaits verified TOUCH_2FA_RESPONSE.
    */
@@ -367,6 +478,19 @@ export class HarnessServer extends EventEmitter {
 
     const sessionId = `peer_${this.nextSessionId++}`;
     const remoteAddress = req.socket?.remoteAddress ?? "unknown";
+    let pairingTokenProvided: string | undefined;
+    try {
+      const hdrTok = req.headers?.["x-petbot-pairing-token"];
+      if (typeof hdrTok === "string" && hdrTok.trim()) {
+        pairingTokenProvided = hdrTok.trim();
+      } else if (req.url) {
+        const parsedUrl = new URL(req.url, "http://127.0.0.1");
+        const qTok = parsedUrl.searchParams.get("pairingToken")?.trim();
+        if (qTok) pairingTokenProvided = qTok;
+      }
+    } catch {
+      // ignore malformed upgrade URL
+    }
 
     const parser = new FrameStreamParser({
       maxPayloadBytes: 65536,
@@ -377,7 +501,11 @@ export class HarnessServer extends EventEmitter {
       id: sessionId,
       socket,
       remoteAddress,
+      pairingTokenProvided,
       parser,
+      authChallengeNonce: nodeCrypto.randomBytes(32).toString("hex"),
+      challengeConsumed: false,
+      preAuthBytesReceived: 0,
       authenticated: false,
       handshakeCompleted: false,
       connectedAt: Date.now(),
@@ -407,7 +535,22 @@ export class HarnessServer extends EventEmitter {
       } else {
         return;
       }
-      session.parser.push(chunk);
+
+      if (!session.authenticated) {
+        session.preAuthBytesReceived += chunk.byteLength;
+        if (session.preAuthBytesReceived > 65536) {
+          this.logger.warn({ sessionId }, "[HarnessServer] Closing pre-auth socket exceeding 64KiB buffer");
+          session.socket.close(1009, "Pre-auth payload limit exceeded");
+          return;
+        }
+      }
+
+      try {
+        session.parser.push(chunk);
+      } catch (err) {
+        this.logger.warn({ sessionId, err }, "[HarnessServer] Closing socket after malformed frame stream");
+        session.socket.close(4400, "Malformed frame stream");
+      }
     });
 
     socket.on("close", (code: number, reason: Buffer) => {
@@ -418,7 +561,7 @@ export class HarnessServer extends EventEmitter {
       this.logger.warn({ sessionId, err: err.message }, "[HarnessServer] Socket error");
     });
 
-    // Step 1 of Zero-Trust Handshake: Send Harness HELLO_HANDSHAKE immediately
+    // Step 1 of Zero-Trust Handshake: Send Harness HELLO_HANDSHAKE with cryptographic challenge nonce
     const harnessHandshake: HelloHandshake = {
       deviceId: this.cryptoVault.getIdentity().deviceId,
       firmwareVersion: "desktop-harness-1.0.0",
@@ -427,6 +570,7 @@ export class HarnessServer extends EventEmitter {
       sdCardFreeBytes: 0,
       ed25519PublicKeyHex: this.cryptoVault.getIdentity().ed25519PublicKeyHex,
       capabilities: ["harness_rpc", "touch_2fa_requester", "telemetry_host", "sd_vault_fetch"],
+      authChallengeNonce: session.authChallengeNonce,
     };
 
     const handshakePayload = encodeControlPayload(HelloHandshakeSchema, harnessHandshake);
@@ -437,8 +581,13 @@ export class HarnessServer extends EventEmitter {
     session.lastFrameAt = Date.now();
     const frameType = frame.header.frameType;
 
-    // Handle handshake frame
+    // Handle handshake frame (single handshake per session; no post-auth re-handshake)
     if (frameType === FrameType.HELLO_HANDSHAKE) {
+      if (session.authenticated || session.handshakeCompleted) {
+        this.logger.warn({ sessionId: session.id }, "[HarnessServer] Rejecting duplicate HELLO_HANDSHAKE");
+        session.socket.close(4401, "Duplicate handshake prohibited");
+        return;
+      }
       this.processPeerHandshake(session, frame);
       return;
     }
@@ -448,8 +597,9 @@ export class HarnessServer extends EventEmitter {
     if (!session.authenticated) {
       this.logger.warn(
         { sessionId: session.id, frameType },
-        "[HarnessServer] SECURITY VIOLATION: Dropping frame from unauthenticated peer socket"
+        "[HarnessServer] SECURITY VIOLATION: Closing unauthenticated peer socket"
       );
+      session.socket.close(4401, "Unauthorized: Handshake required");
       return;
     }
 
@@ -492,6 +642,17 @@ export class HarnessServer extends EventEmitter {
       }
 
       case FrameType.HARNESS_RPC_RES: {
+        try {
+          const rpcRes = decodeControlPayload(HarnessRpcResSchema, frame.payload);
+          const pending = this.pendingCompanionRpcs.get(rpcRes.callId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingCompanionRpcs.delete(rpcRes.callId);
+            pending.resolve(rpcRes);
+          }
+        } catch (err) {
+          this.logger.debug({ err }, "[HarnessServer] Uncorrelated or malformed HARNESS_RPC_RES");
+        }
         this.emit("harnessRpcRes", { session, frame });
         break;
       }
@@ -517,16 +678,104 @@ export class HarnessServer extends EventEmitter {
       "[HarnessServer] Received HELLO_HANDSHAKE from peer"
     );
 
-    // Look up device in paired devices registry
-    let record =
-      this.cryptoVault.getPairedDevice(peerHandshake.deviceId) ??
-      this.cryptoVault.findDeviceByPublicKey(peerHandshake.ed25519PublicKeyHex);
+    // Look up device by ID or public key in paired devices registry
+    const recordById = this.cryptoVault.getPairedDevice(peerHandshake.deviceId);
+    const recordByKey = this.cryptoVault.findDeviceByPublicKey(peerHandshake.ed25519PublicKeyHex);
 
-    if (!record && this.allowPairingMode) {
-      // Auto-pairing in pairing mode
+    if (
+      recordById &&
+      recordById.ed25519PublicKeyHex.toLowerCase() !== peerHandshake.ed25519PublicKeyHex.toLowerCase()
+    ) {
+      this.logger.warn(
+        { deviceId: peerHandshake.deviceId },
+        "[HarnessServer] Security Violation: Presented public key does not match pinned deviceId"
+      );
+      session.socket.close(4401, "Unauthorized: Public key mismatch");
+      return;
+    }
+
+    if (recordByKey && recordByKey.deviceId !== peerHandshake.deviceId) {
+      this.logger.warn(
+        { deviceId: peerHandshake.deviceId, expectedId: recordByKey.deviceId },
+        "[HarnessServer] Security Violation: Public key bound to another deviceId"
+      );
+      session.socket.close(4401, "Unauthorized: Device identity mismatch");
+      return;
+    }
+
+    let record = recordById ?? recordByKey;
+
+    if (!peerHandshake.authSignatureHex) {
+      this.logger.warn(
+        { deviceId: peerHandshake.deviceId },
+        "[HarnessServer] Authentication Failed: Missing cryptographic challenge signature"
+      );
+      session.socket.close(4401, "Unauthorized: Missing challenge signature");
+      return;
+    }
+
+    if (
+      peerHandshake.authChallengeNonce &&
+      peerHandshake.authChallengeNonce !== session.authChallengeNonce
+    ) {
+      this.logger.warn(
+        { deviceId: peerHandshake.deviceId },
+        "[HarnessServer] Authentication Failed: Stale or mismatched challenge nonce"
+      );
+      session.socket.close(4401, "Unauthorized: Challenge nonce mismatch");
+      return;
+    }
+
+    const challengeVerified = this.cryptoVault.verifyHandshakeChallengeResponse({
+      harnessDeviceId: this.cryptoVault.getIdentity().deviceId,
+      authChallengeNonce: session.authChallengeNonce,
+      peerDeviceId: peerHandshake.deviceId,
+      peerPublicKeyHex: record ? record.ed25519PublicKeyHex : peerHandshake.ed25519PublicKeyHex,
+      signatureHex: peerHandshake.authSignatureHex,
+      sharedHmacSecretHex: record?.sharedHmacSecretHex,
+    });
+
+    if (!challengeVerified) {
+      this.logger.warn(
+        { deviceId: peerHandshake.deviceId },
+        "[HarnessServer] Authentication Failed: Cryptographic challenge verification failed"
+      );
+      session.socket.close(4401, "Unauthorized: Challenge verification failed");
+      return;
+    }
+
+    if (!record && this.isPairingAllowedNow()) {
+      if (this.pairingToken) {
+        const providedBuf = Buffer.from(session.pairingTokenProvided ?? "", "utf-8");
+        const expectedBuf = Buffer.from(this.pairingToken, "utf-8");
+        if (
+          providedBuf.length !== expectedBuf.length ||
+          !nodeCrypto.timingSafeEqual(providedBuf, expectedBuf)
+        ) {
+          this.logger.warn(
+            { deviceId: peerHandshake.deviceId, remoteAddress: session.remoteAddress },
+            "[HarnessServer] Pairing Denied: Missing or invalid pairing token"
+          );
+          session.socket.close(4401, "Unauthorized: Pairing token required");
+          return;
+        }
+      }
+
+      // Auto-pairing requires cryptographic Ed25519 proof-of-possession over session nonce
+      if (peerHandshake.authSignatureHex.length !== 128) {
+        this.logger.warn(
+          { deviceId: peerHandshake.deviceId },
+          "[HarnessServer] Pairing Denied: Proof-of-possession requires 64-byte Ed25519 signature"
+        );
+        session.socket.close(4401, "Unauthorized: Pairing requires Ed25519 signature");
+        return;
+      }
+
       const isRobot =
         peerHandshake.capabilities.includes("screen_128x160") ||
-        peerHandshake.capabilities.includes("touch_2fa");
+        peerHandshake.capabilities.includes("touch_2fa") ||
+        peerHandshake.capabilities.includes("TFT_160X128") ||
+        peerHandshake.capabilities.includes("TFT_128X160");
       const sharedSecretHex = nodeCrypto.randomBytes(32).toString("hex");
 
       record = this.cryptoVault.registerPairedDevice({
@@ -539,7 +788,7 @@ export class HarnessServer extends EventEmitter {
 
       this.logger.info(
         { deviceId: record.deviceId, role: record.role },
-        "[HarnessServer] Auto-paired new device during pairing mode"
+        "[HarnessServer] Auto-paired new device after Ed25519 challenge-response verification"
       );
     }
 
@@ -599,7 +848,7 @@ export class HarnessServer extends EventEmitter {
     clearTimeout(pending.timer);
     this.pending2Fa.delete(response.challengeId);
 
-    if (!session.device) {
+    if (!session.authenticated || !session.device) {
       pending.resolve(false);
       return;
     }

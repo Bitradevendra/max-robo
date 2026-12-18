@@ -121,9 +121,9 @@ describe("Honest Connectivity & Zero Fake State", () => {
       2
     );
 
-    (manager as any).parser.push(frame1);
+    (manager as any).wsParser.push(frame1);
     expect(capturedWav).toBeNull();
-    (manager as any).parser.push(endFrame);
+    (manager as any).wsParser.push(endFrame);
 
     expect(capturedWav).not.toBeNull();
     expect(capturedWav!.byteLength).toBe(44 + 640);

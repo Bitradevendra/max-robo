@@ -7,6 +7,9 @@
 #include <vector>
 #include <memory>
 #include <functional>
+#ifndef ESP32
+#include <mutex>
+#endif
 
 #include "petbot_protocol.h"
 #include "hal/touch_hal.h"
@@ -121,13 +124,9 @@ public:
     /**
      * Get all registered automations.
      */
-    [[nodiscard]] const std::vector<HostedAutomationRecord>& getAutomations() const noexcept {
-        return m_automations;
-    }
+    [[nodiscard]] std::vector<HostedAutomationRecord> getAutomations() const;
 
-    [[nodiscard]] size_t getCount() const noexcept {
-        return m_automations.size();
-    }
+    [[nodiscard]] size_t getCount() const noexcept;
 
     /**
      * Check capacitive touch gesture against all registered ROBOT_TOUCH_GESTURE triggers.
@@ -171,7 +170,9 @@ private:
     bool m_initialized{false};
 
 #ifdef ESP32
-    SemaphoreHandle_t m_mutex{nullptr};
+    mutable SemaphoreHandle_t m_mutex{nullptr};
+#else
+    mutable std::recursive_mutex m_mutex;
 #endif
 };
 

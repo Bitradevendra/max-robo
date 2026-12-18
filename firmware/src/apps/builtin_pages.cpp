@@ -212,9 +212,9 @@ void PetHomePage::renderStatusSummaryOverlay(Canvas128x160& canvas, uint32_t now
     char affStr[24]{0};
     snprintf(affStr, sizeof(affStr), "Affection: %u%%", aff);
     canvas.drawText(CARD_X + 10, CARD_Y + 24, affStr, colors::Black, colors::White, 1, true);
-    // Gauge bar
+    // Gauge bar (Pure B&W)
     canvas.drawRect(CARD_X + 10, CARD_Y + 34, 100, 5, colors::LightGray);
-    canvas.fillRect(CARD_X + 11, CARD_Y + 35, static_cast<int16_t>((aff * 98) / 100), 3, Canvas128x160::colorRGB(255, 118, 168));
+    canvas.fillRect(CARD_X + 11, CARD_Y + 35, static_cast<int16_t>((aff * 98) / 100), 3, colors::Black);
 
     // 2. Energy Metric
     const uint8_t nrg = ExpressionEngine::instance().getEnergyLevel();
@@ -244,30 +244,24 @@ ClockWeatherPage::ClockWeatherPage() noexcept {
 }
 
 void ClockWeatherPage::onEnter() {
-    peekingBlinkClosed_ = false;
-    nextBlinkMs_ = millis() + 3000;
 }
 
 void ClockWeatherPage::onExit() {
-    peekingBlinkClosed_ = false;
 }
 
 void ClockWeatherPage::onTouchGesture(TouchGestureType gesture) {
-    if (gesture == TouchGesture::SingleTap || gesture == TouchGesture::SideTap) {
-        // Toggle Digital Cyberpunk Clock vs Analog Watch Face
+    if (gesture == TouchGesture::SingleTap ||
+        gesture == TouchGesture::SideTap ||
+        gesture == TouchGesture::LeftTap) {
+        // Toggle Minimalist Digital vs Swiss Analog Watch Face
         clockMode_ = (clockMode_ == 0) ? 1 : 0;
         AudioHal::instance().playProceduralSound(SoundId::Tick);
-    } else if (gesture == TouchGesture::LeftTap) {
-        // Left Ear Tap: Refresh clock face
-        AudioHal::instance().playProceduralSound(SoundId::Tick);
-    } else if (gesture == TouchGesture::RightTap) {
-        // Right Ear Tap: Cycle weather conditions
-        const uint8_t nextCond = (static_cast<uint8_t>(weather_.condition) + 1) % 4;
-        weather_.condition = static_cast<WeatherCondition>(nextCond);
-        saveWeatherState();
-        AudioHal::instance().playProceduralSound(SoundId::Chirp);
-    } else if (gesture == TouchGesture::LongPress || gesture == TouchGesture::SideLongPress) {
-        // Cycle weather condition for testing/preview
+    } else if (gesture == TouchGesture::RightTap ||
+               gesture == TouchGesture::DualTap ||
+               gesture == TouchGesture::LongPress ||
+               gesture == TouchGesture::RightLongPress ||
+               gesture == TouchGesture::SideLongPress) {
+        // Right Tap / Dual Tap: Cycle weather condition
         const uint8_t nextCond = (static_cast<uint8_t>(weather_.condition) + 1) % 4;
         weather_.condition = static_cast<WeatherCondition>(nextCond);
         saveWeatherState();
@@ -276,20 +270,8 @@ void ClockWeatherPage::onTouchGesture(TouchGestureType gesture) {
 }
 
 void ClockWeatherPage::update(uint32_t nowMs, float dt) {
+    (void)nowMs;
     (void)dt;
-
-    // Peeking pet blink timer
-    if (peekingBlinkClosed_) {
-        if (nowMs >= blinkEndMs_) {
-            peekingBlinkClosed_ = false;
-            nextBlinkMs_ = nowMs + 3000 + (nowMs % 2000);
-        }
-    } else {
-        if (nowMs >= nextBlinkMs_) {
-            peekingBlinkClosed_ = true;
-            blinkEndMs_ = nowMs + 140;
-        }
-    }
 }
 
 void ClockWeatherPage::render(Canvas128x160& canvas) {
@@ -300,9 +282,6 @@ void ClockWeatherPage::render(Canvas128x160& canvas) {
     } else {
         renderAnalogClock(canvas, millis());
     }
-
-    // Mini animated pet eyes peeking from the bottom edge
-    renderPeekingPetEyes(canvas, millis());
 }
 
 void ClockWeatherPage::renderDigitalClock(Canvas128x160& canvas, uint32_t nowMs) noexcept {
@@ -312,184 +291,186 @@ void ClockWeatherPage::renderDigitalClock(Canvas128x160& canvas, uint32_t nowMs)
     const uint32_t mm = (totalSec / 60) % 60;
     const uint32_t ss = totalSec % 60;
 
-    // Large Digital Clock Typography (160x128 landscape)
+    // 1. Editorial header strip (City right-aligned)
+    canvas.drawText(10, 8, "CLOCK", colors::Gray, colors::Black, 1, true);
+    const size_t cityLen = std::strlen(weather_.city);
+    const int16_t cityX = std::max<int16_t>(64, 150 - static_cast<int16_t>(cityLen * 6));
+    canvas.drawText(cityX, 8, weather_.city, colors::LightGray, colors::Black, 1, true);
+
+    // 2. Hero Typography HH:MM (scale 3 = 90x24px)
     char hmStr[8]{0};
     snprintf(hmStr, sizeof(hmStr), "%02u:%02u", static_cast<unsigned>(hh), static_cast<unsigned>(mm));
-    canvas.drawText(26, 14, hmStr, colors::Cyan, colors::Black, 2, true);
+    canvas.drawText(10, 20, hmStr, colors::White, colors::Black, 3, true);
 
-    // Seconds (:SS)
+    // 3. Crisp seconds badge on right of hero clock
     char secStr[6]{0};
     snprintf(secStr, sizeof(secStr), ":%02u", static_cast<unsigned>(ss));
-    canvas.drawText(104, 20, secStr, colors::White, colors::Black, 1, true);
+    canvas.drawRoundRect(110, 21, 36, 15, 2, Canvas128x160::colorRGB(64, 64, 64));
+    canvas.drawText(119, 25, secStr, colors::White, colors::Black, 1, true);
+    canvas.drawText(113, 39, "L:DIAL", colors::Gray, colors::Black, 1, true);
 
-    // Day & Date
-    canvas.drawText(26, 33, dateLabel_, colors::LightGray, colors::Black, 1, true);
+    // 4. Date strip & hairline divider
+    canvas.drawText(10, 50, dateLabel_, colors::LightGray, colors::Black, 1, true);
+    canvas.drawFastHLine(10, 62, 140, Canvas128x160::colorRGB(44, 44, 44));
 
-    // Separator line
-    canvas.drawFastHLine(12, 44, 136, colors::DarkCyan);
-
-    // Cached Weather Card
-    renderWeatherCard(canvas, 49);
+    // 5. Monochrome Bento Weather Card
+    renderWeatherCard(canvas, 68);
 }
 
 void ClockWeatherPage::renderAnalogClock(Canvas128x160& canvas, uint32_t nowMs) noexcept {
     constexpr int16_t CX = 52;
-    constexpr int16_t CY = 56;
-    constexpr int16_t R  = 34;
+    constexpr int16_t CY = 64;
+    constexpr int16_t R  = 42;
 
-    // Dial background & rim
-    canvas.drawCircle(CX, CY, R, colors::DarkCyan);
-    canvas.drawCircle(CX, CY, R - 1, colors::DarkGray);
+    // Swiss monochrome watch dial & bezel
+    canvas.fillCircle(CX, CY, R, Canvas128x160::colorRGB(14, 14, 14));
+    canvas.drawCircle(CX, CY, R, colors::White);
+    canvas.drawCircle(CX, CY, R - 1, Canvas128x160::colorRGB(56, 56, 56));
 
-    // 12 hour tick marks
+    // 12 precision hour tick marks
     for (int h = 0; h < 12; ++h) {
         const float angle = static_cast<float>(h) * (3.14159265f / 6.0f);
         const int16_t x1 = CX + static_cast<int16_t>(cosf(angle) * static_cast<float>(R - 2));
         const int16_t y1 = CY + static_cast<int16_t>(sinf(angle) * static_cast<float>(R - 2));
-        const int16_t tickLen = (h % 3 == 0) ? 5 : 2;
+        const bool cardinal = (h % 3 == 0);
+        const int16_t tickLen = cardinal ? 6 : 2;
         const int16_t x2 = CX + static_cast<int16_t>(cosf(angle) * static_cast<float>(R - 2 - tickLen));
         const int16_t y2 = CY + static_cast<int16_t>(sinf(angle) * static_cast<float>(R - 2 - tickLen));
-        canvas.drawLine(x1, y1, x2, y2, (h % 3 == 0) ? colors::Cyan : colors::DarkGray);
+        canvas.drawLine(x1, y1, x2, y2, cardinal ? colors::White : colors::Gray);
     }
 
     const int64_t rawSec = static_cast<int64_t>(nowMs / 1000) + static_cast<int64_t>(epochOffsetSec_) + static_cast<int64_t>(tzOffsetSec_);
     const uint32_t totalSec = static_cast<uint32_t>((rawSec % 86400 + 86400) % 86400);
-    const float secFrac = static_cast<float>(nowMs % 60000) / 1000.0f;
-    const float minVal  = static_cast<float>((totalSec / 60) % 60) + secFrac / 60.0f;
+    const uint32_t hh24 = (totalSec / 3600) % 24;
+    const uint32_t mm = (totalSec / 60) % 60;
+    const float secFrac = static_cast<float>((totalSec % 60)) + (static_cast<float>(nowMs % 1000) / 1000.0f);
+    const float minVal  = static_cast<float>(mm) + secFrac / 60.0f;
     const float hourVal = static_cast<float>((totalSec / 3600) % 12) + minVal / 60.0f;
 
-    // Hour hand (length 16px)
+    // Hour hand (length 20px, pure white)
     const float hAngle = (hourVal * (3.14159265f / 6.0f)) - 1.5707963f;
-    const int16_t hx = CX + static_cast<int16_t>(cosf(hAngle) * 16.0f);
-    const int16_t hy = CY + static_cast<int16_t>(sinf(hAngle) * 16.0f);
+    const int16_t hx = CX + static_cast<int16_t>(cosf(hAngle) * 20.0f);
+    const int16_t hy = CY + static_cast<int16_t>(sinf(hAngle) * 20.0f);
     canvas.drawLine(CX, CY, hx, hy, colors::White);
+    canvas.drawLine(CX + 1, CY, hx + 1, hy, colors::White);
 
-    // Minute hand (length 24px)
+    // Minute hand (length 31px, crisp white)
     const float mAngle = (minVal * (3.14159265f / 30.0f)) - 1.5707963f;
-    const int16_t mx = CX + static_cast<int16_t>(cosf(mAngle) * 24.0f);
-    const int16_t my = CY + static_cast<int16_t>(sinf(mAngle) * 24.0f);
-    canvas.drawLine(CX, CY, mx, my, colors::Cyan);
+    const int16_t mx = CX + static_cast<int16_t>(cosf(mAngle) * 31.0f);
+    const int16_t my = CY + static_cast<int16_t>(sinf(mAngle) * 31.0f);
+    canvas.drawLine(CX, CY, mx, my, colors::White);
 
-    // Sweeping second hand (length 29px)
+    // Sweeping second hand (length 35px, silver-gray)
     const float sAngle = (secFrac * (3.14159265f / 30.0f)) - 1.5707963f;
-    const int16_t sx = CX + static_cast<int16_t>(cosf(sAngle) * 29.0f);
-    const int16_t sy = CY + static_cast<int16_t>(sinf(sAngle) * 29.0f);
-    canvas.drawLine(CX, CY, sx, sy, colors::Orange);
+    const int16_t sx = CX + static_cast<int16_t>(cosf(sAngle) * 35.0f);
+    const int16_t sy = CY + static_cast<int16_t>(sinf(sAngle) * 35.0f);
+    canvas.drawLine(CX, CY, sx, sy, colors::LightGray);
 
-    // Center hub
-    canvas.fillCircle(CX, CY, 2, colors::White);
+    // Minimalist white hub with black pin
+    canvas.fillCircle(CX, CY, 3, colors::White);
+    canvas.drawPixel(CX, CY, colors::Black);
 
-    // Weather brief on right half in landscape
+    // Right Column: Compact digital time + weather readout
+    char hmMini[8]{0};
+    snprintf(hmMini, sizeof(hmMini), "%02u:%02u", static_cast<unsigned>(hh24), static_cast<unsigned>(mm));
+    canvas.drawText(104, 22, hmMini, colors::LightGray, colors::Black, 1, true);
+    canvas.drawFastHLine(104, 34, 46, Canvas128x160::colorRGB(44, 44, 44));
+
     char wthrBrief[24]{0};
     snprintf(wthrBrief, sizeof(wthrBrief), "%dC", weather_.temperatureC);
-    canvas.drawText(98, 42, wthrBrief, colors::White, colors::Black, 2, true);
-    canvas.drawText(98, 66, weather_.city, colors::LightGray, colors::Black, 1, true);
+    canvas.drawText(104, 44, wthrBrief, colors::White, colors::Black, 2, true);
+    canvas.drawText(104, 68, weather_.city, colors::LightGray, colors::Black, 1, true);
+
+    const char* condShort = "SUNNY";
+    switch (weather_.condition) {
+        case WeatherCondition::Cloudy: condShort = "CLOUD"; break;
+        case WeatherCondition::Rain:   condShort = "RAINY"; break;
+        case WeatherCondition::Night:  condShort = "CLEAR"; break;
+        default: break;
+    }
+    canvas.drawText(104, 82, condShort, colors::Gray, colors::Black, 1, true);
+    canvas.drawText(104, 110, "L:DIG", colors::Gray, colors::Black, 1, true);
 }
 
 void ClockWeatherPage::renderWeatherCard(Canvas128x160& canvas, int16_t y) noexcept {
     constexpr int16_t CARD_X = 10;
     constexpr int16_t CARD_W = 140;
-    constexpr int16_t CARD_H = 54;
+    constexpr int16_t CARD_H = 50;
 
-    // Rounded weather card frame
-    canvas.fillRoundRect(CARD_X, y, CARD_W, CARD_H, 6, Canvas128x160::blendAlpha(colors::DarkGray, colors::Black, 140));
-    canvas.drawRoundRect(CARD_X, y, CARD_W, CARD_H, 6, colors::DarkCyan);
+    // Minimalist monochrome card frame
+    canvas.fillRoundRect(CARD_X, y, CARD_W, CARD_H, 5, Canvas128x160::colorRGB(18, 18, 18));
+    canvas.drawRoundRect(CARD_X, y, CARD_W, CARD_H, 5, Canvas128x160::colorRGB(56, 56, 56));
 
-    // Weather icon on left
-    renderWeatherIcon(canvas, CARD_X + 26, y + 27, weather_.condition);
+    // Geometric weather icon on left
+    renderWeatherIcon(canvas, CARD_X + 22, y + 25, weather_.condition);
+    canvas.drawFastVLine(CARD_X + 46, y + 8, CARD_H - 16, Canvas128x160::colorRGB(44, 44, 44));
 
-    // Temperature text
+    // Temperature readout
     char tempStr[12]{0};
     snprintf(tempStr, sizeof(tempStr), "%dC", weather_.temperatureC);
-    canvas.drawText(CARD_X + 56, y + 10, tempStr, colors::White, colors::Black, 2, true);
+    canvas.drawText(CARD_X + 56, y + 8, tempStr, colors::White, colors::Black, 2, true);
 
-    // Condition description label
-    const char* condName = "Sunny";
+    // Condition label & humidity
+    const char* condName = "SUNNY";
     switch (weather_.condition) {
-        case WeatherCondition::Cloudy: condName = "Cloudy"; break;
-        case WeatherCondition::Rain:   condName = "Rainy";  break;
-        case WeatherCondition::Night:  condName = "Clear";  break;
+        case WeatherCondition::Cloudy: condName = "CLOUDY"; break;
+        case WeatherCondition::Rain:   condName = "RAINY";  break;
+        case WeatherCondition::Night:  condName = "CLEAR";  break;
         default: break;
     }
-    canvas.drawText(CARD_X + 56, y + 29, condName, colors::Cyan, colors::Black, 1, true);
+    canvas.drawText(CARD_X + 56, y + 28, condName, colors::LightGray, colors::Black, 1, true);
 
-    // Humidity percentage
     char humStr[16]{0};
-    snprintf(humStr, sizeof(humStr), "Hum: %u%%", weather_.humidityPct);
-    canvas.drawText(CARD_X + 56, y + 41, humStr, colors::LightGray, colors::Black, 1, true);
+    snprintf(humStr, sizeof(humStr), "HUM %u%%", weather_.humidityPct);
+    canvas.drawText(CARD_X + 56, y + 38, humStr, colors::Gray, colors::Black, 1, true);
 }
 
 void ClockWeatherPage::renderWeatherIcon(Canvas128x160& canvas, int16_t cx, int16_t cy, WeatherCondition cond) noexcept {
     switch (cond) {
         case WeatherCondition::Sunny: {
-            // Sun disc with radiating rays
-            canvas.fillCircle(cx, cy, 7, colors::Yellow);
+            // Crisp monochrome sun disc + geometric rays
+            canvas.fillCircle(cx, cy, 6, colors::White);
             for (int r = 0; r < 8; ++r) {
                 const float a = static_cast<float>(r) * (3.14159265f / 4.0f);
                 const int16_t x1 = cx + static_cast<int16_t>(cosf(a) * 9.0f);
                 const int16_t y1 = cy + static_cast<int16_t>(sinf(a) * 9.0f);
                 const int16_t x2 = cx + static_cast<int16_t>(cosf(a) * 12.0f);
                 const int16_t y2 = cy + static_cast<int16_t>(sinf(a) * 12.0f);
-                canvas.drawLine(x1, y1, x2, y2, colors::Yellow);
+                canvas.drawLine(x1, y1, x2, y2, colors::LightGray);
             }
             break;
         }
 
         case WeatherCondition::Cloudy: {
-            // Multi-circle fluffy cloud
-            canvas.fillCircle(cx - 6, cy + 2, 5, colors::White);
-            canvas.fillCircle(cx, cy - 2, 7, colors::LightGray);
-            canvas.fillCircle(cx + 6, cy + 2, 5, colors::White);
-            canvas.fillRect(cx - 6, cy + 2, 12, 5, colors::White);
+            // Sharp monochrome cloud
+            canvas.fillCircle(cx - 5, cy + 2, 4, colors::LightGray);
+            canvas.fillCircle(cx, cy - 2, 6, colors::White);
+            canvas.fillCircle(cx + 6, cy + 2, 4, colors::LightGray);
+            canvas.fillRect(cx - 5, cy + 1, 11, 5, colors::White);
             break;
         }
 
         case WeatherCondition::Rain: {
-            // Cloud top + falling rain droplets
-            canvas.fillCircle(cx - 5, cy - 2, 4, colors::LightGray);
-            canvas.fillCircle(cx, cy - 5, 6, colors::White);
-            canvas.fillCircle(cx + 5, cy - 2, 4, colors::LightGray);
-            canvas.fillRect(cx - 5, cy - 2, 10, 4, colors::LightGray);
+            // Cloud + crisp white/gray rain strokes
+            canvas.fillCircle(cx - 5, cy - 3, 4, colors::LightGray);
+            canvas.fillCircle(cx, cy - 6, 5, colors::White);
+            canvas.fillCircle(cx + 5, cy - 3, 4, colors::LightGray);
+            canvas.fillRect(cx - 5, cy - 3, 10, 4, colors::White);
 
-            // Droplets
-            canvas.drawLine(cx - 6, cy + 5, cx - 8, cy + 9, colors::Cyan);
-            canvas.drawLine(cx, cy + 6, cx - 2, cy + 10, colors::Cyan);
-            canvas.drawLine(cx + 6, cy + 5, cx + 4, cy + 9, colors::Cyan);
+            canvas.drawLine(cx - 5, cy + 4, cx - 7, cy + 9, colors::LightGray);
+            canvas.drawLine(cx, cy + 5, cx - 2, cy + 10, colors::White);
+            canvas.drawLine(cx + 5, cy + 4, cx + 3, cy + 9, colors::LightGray);
             break;
         }
 
         case WeatherCondition::Night: {
-            // Crescent moon & stars
-            canvas.fillCircle(cx, cy, 8, colors::Yellow);
-            canvas.fillCircle(cx + 4, cy - 2, 7, colors::Black); // Crop to crescent
-            // Tiny star
-            canvas.drawPixel(cx + 8, cy + 4, colors::White);
+            // Crescent moon & stars in pure white/gray
+            canvas.fillCircle(cx, cy, 8, colors::White);
+            canvas.fillCircle(cx + 4, cy - 2, 7, Canvas128x160::colorRGB(18, 18, 18));
+            canvas.drawPixel(cx + 8, cy + 5, colors::LightGray);
+            canvas.drawPixel(cx - 9, cy - 6, colors::Gray);
             break;
         }
-    }
-}
-
-void ClockWeatherPage::renderPeekingPetEyes(Canvas128x160& canvas, uint32_t nowMs) noexcept {
-    (void)nowMs;
-    // Two cute rounded pet eyes peeking up from bottom edge (160x128 landscape)
-    constexpr int16_t eyeLeftX  = 58;
-    constexpr int16_t eyeRightX = 102;
-    constexpr int16_t eyeY      = 118;
-    constexpr int16_t eyeW      = 18;
-    constexpr int16_t eyeH      = 12;
-
-    if (peekingBlinkClosed_) {
-        // Blinking closed eye line
-        canvas.drawFastHLine(eyeLeftX - eyeW / 2, eyeY, eyeW, colors::Cyan);
-        canvas.drawFastHLine(eyeRightX - eyeW / 2, eyeY, eyeW, colors::Cyan);
-    } else {
-        // Glowing cyan rounded eyes
-        canvas.fillRoundRect(eyeLeftX - eyeW / 2, eyeY - eyeH / 2, eyeW, eyeH, 5, colors::Cyan);
-        canvas.fillRoundRect(eyeRightX - eyeW / 2, eyeY - eyeH / 2, eyeW, eyeH, 5, colors::Cyan);
-
-        // Specular glint dots
-        canvas.drawPixel(eyeLeftX - 2, eyeY - 2, colors::White);
-        canvas.drawPixel(eyeRightX - 2, eyeY - 2, colors::White);
     }
 }
 
@@ -609,8 +590,8 @@ void PomodoroPage::onTouchGesture(TouchGestureType gesture) {
         // Left Head Tap: Pause countdown
         isRunning_ = false;
         AudioHal::instance().playProceduralSound(SoundId::Tick);
-    } else if (gesture == TouchGesture::SideTap) {
-        // Side Flank Tap: Cycle Pomodoro Phase (Focus -> Short Break -> Long Break)
+    } else if (gesture == TouchGesture::SideTap || gesture == TouchGesture::DualTap) {
+        // Side Flank or 2-Sensor Dual Tap: Cycle Pomodoro Phase (Focus -> Short Break -> Long Break)
         advancePhase();
         AudioHal::instance().playProceduralSound(SoundId::Chirp);
     } else if (gesture == TouchGesture::LongPress ||
@@ -704,118 +685,123 @@ void PomodoroPage::saveStats() noexcept {
 void PomodoroPage::render(Canvas128x160& canvas) {
     canvas.clear(colors::Black);
 
-    constexpr int16_t CX = 80;
-    constexpr int16_t CY = 56;
-    constexpr int16_t R  = 34;
+    constexpr int16_t CX = 44;
+    constexpr int16_t CY = 58;
+    constexpr int16_t R  = 32;
 
-    const float progress = 1.0f - (static_cast<float>(remainingSeconds_) / static_cast<float>(totalPhaseSeconds_));
+    const float progress = (totalPhaseSeconds_ > 0)
+        ? (1.0f - (static_cast<float>(remainingSeconds_) / static_cast<float>(totalPhaseSeconds_)))
+        : 0.0f;
 
-    // 1. Circular Arc Progress Gauge
+    // 1. Minimalist Circular Progress Chronograph (Left)
     renderArcProgressGauge(canvas, CX, CY, R, progress);
 
-    // 2. Current Phase Title (dynamic minutes)
-    char phaseBuf[20]{0};
-    const uint16_t phaseMins = std::max<uint16_t>(1, totalPhaseSeconds_ / 60);
-    uint16_t phaseColor = colors::Orange;
-    if (phase_ == PomodoroPhase::ShortBreak) {
-        snprintf(phaseBuf, sizeof(phaseBuf), "BREAK %02u:00", static_cast<unsigned>(phaseMins));
-        phaseColor = colors::Green;
-    } else if (phase_ == PomodoroPhase::LongBreak) {
-        snprintf(phaseBuf, sizeof(phaseBuf), "REST %02u:00", static_cast<unsigned>(phaseMins));
-        phaseColor = colors::Cyan;
+    // Inner ring geometric Play / Pause symbol + percentage (ZERO pet eyes)
+    if (isRunning_) {
+        // Minimalist right-pointing triangle play icon
+        for (int16_t dx = 0; dx <= 8; ++dx) {
+            const int16_t halfH = std::max<int16_t>(0, (8 - dx) / 2);
+            canvas.drawFastVLine(CX - 3 + dx, CY - 9 - halfH, halfH * 2 + 1, colors::White);
+        }
     } else {
-        snprintf(phaseBuf, sizeof(phaseBuf), "FOCUS %02u:00", static_cast<unsigned>(phaseMins));
+        // Crisp pause twin bars
+        canvas.fillRect(CX - 5, CY - 14, 3, 10, colors::LightGray);
+        canvas.fillRect(CX + 2, CY - 14, 3, 10, colors::LightGray);
     }
-    canvas.drawText(CX - static_cast<int16_t>(strlen(phaseBuf) * 3), 10, phaseBuf, phaseColor, colors::Black, 1, true);
+    char pctStr[8]{0};
+    snprintf(pctStr, sizeof(pctStr), "%u%%", static_cast<unsigned>(std::clamp(progress * 100.0f, 0.0f, 100.0f)));
+    canvas.drawText(CX - static_cast<int16_t>(strlen(pctStr) * 3), CY + 4, pctStr, colors::Gray, colors::Black, 1, true);
 
-    // 3. Large MM:SS Countdown
+    // 2. Swiss Split Right Column (Phase Pill, Hero Digits, Status, Session Pips)
+    char phaseBuf[16]{0};
+    const uint16_t phaseMins = std::max<uint16_t>(1, totalPhaseSeconds_ / 60);
+    if (phase_ == PomodoroPhase::ShortBreak) {
+        snprintf(phaseBuf, sizeof(phaseBuf), "BREAK %02uM", static_cast<unsigned>(phaseMins));
+    } else if (phase_ == PomodoroPhase::LongBreak) {
+        snprintf(phaseBuf, sizeof(phaseBuf), "REST %02uM", static_cast<unsigned>(phaseMins));
+    } else {
+        snprintf(phaseBuf, sizeof(phaseBuf), "FOCUS %02uM", static_cast<unsigned>(phaseMins));
+    }
+    canvas.fillRoundRect(86, 16, 66, 14, 2, colors::White);
+    canvas.drawText(86 + std::max<int16_t>(3, (66 - static_cast<int16_t>(strlen(phaseBuf) * 6)) / 2),
+                    19, phaseBuf, colors::Black, colors::White, 1, true);
+
+    // Large MM:SS Countdown (scale 2 -> 60x16px, cleanly inside x=86..146)
     char timeStr[12]{0};
     formatTimeDigits(remainingSeconds_, timeStr, sizeof(timeStr));
-    canvas.drawText(CX - 28, CY - 10, timeStr, colors::White, colors::Black, 2, true);
+    canvas.drawText(86, 38, timeStr, colors::White, colors::Black, 2, true);
 
-    // 4. Running / Paused Status Indicator
-    const char* statusStr = isRunning_ ? "ACTIVE" : "PAUSED";
-    const uint16_t statusColor = isRunning_ ? colors::Green : colors::DarkGray;
-    canvas.drawText(CX - static_cast<int16_t>(strlen(statusStr) * 3), CY + 9, statusStr, statusColor, colors::Black, 1, true);
+    // Running / Paused Label
+    const char* statusStr = isRunning_ ? "RUNNING" : "PAUSED";
+    canvas.drawText(86, 59, statusStr, isRunning_ ? colors::White : colors::Gray, colors::Black, 1, true);
 
-    // 5. Miniature Pet Avatar inside ring
-    renderMiniPetAvatar(canvas, CX, CY + 21, (phase_ == PomodoroPhase::Focus));
-
-    // 6. Completed Session Dots (4 indicator dots)
-    constexpr int16_t DOT_Y = 99;
-    constexpr int16_t DOT_SPACING = 12;
-    constexpr int16_t DOTS_START_X = CX - static_cast<int16_t>(1.5f * DOT_SPACING);
-
+    // 4 Completed Session Bars
     for (int i = 0; i < 4; ++i) {
-        const int16_t dx = DOTS_START_X + i * DOT_SPACING;
+        const int16_t bx = 86 + (i * 15);
         if (i < completedSessionsInSet_) {
-            canvas.fillCircle(dx, DOT_Y, 3, colors::Cyan); // Completed session
+            canvas.fillRect(bx, 74, 11, 4, colors::White);
         } else {
-            canvas.drawCircle(dx, DOT_Y, 3, colors::DarkGray); // Pending session
+            canvas.drawRect(bx, 74, 11, 4, Canvas128x160::colorRGB(64, 64, 64));
         }
     }
 
-    // 7. Today's total focus minutes label
+    // Today's total focus minutes
     char totalStr[24]{0};
-    snprintf(totalStr, sizeof(totalStr), "Today: %u min", static_cast<unsigned>(stats_.totalFocusMinutesToday));
-    canvas.drawText(CX - static_cast<int16_t>(strlen(totalStr) * 3), 112, totalStr, colors::LightGray, colors::Black, 1, true);
+    snprintf(totalStr, sizeof(totalStr), "TODAY %um", static_cast<unsigned>(stats_.totalFocusMinutesToday));
+    canvas.drawText(86, 86, totalStr, colors::LightGray, colors::Black, 1, true);
 
-    // 8. Celebration Overlay if phase finished
+    // Bottom interaction footer
+    canvas.drawFastHLine(8, 105, 144, Canvas128x160::colorRGB(40, 40, 40));
+    canvas.drawText(14, 112, "L:PAUSE  R:GO  HOLD:RST", colors::Gray, colors::Black, 1, true);
+
+    // 3. Monochrome Celebration Overlay if phase finished
     if (showCelebration_) {
         renderCelebrationOverlay(canvas, millis());
     }
 }
 
 void PomodoroPage::renderArcProgressGauge(Canvas128x160& canvas, int16_t cx, int16_t cy, int16_t r, float progress) noexcept {
-    // Background gauge track
-    canvas.drawCircle(cx, cy, r, colors::DarkGray);
+    // Subtle dark monochrome track ring
+    canvas.drawCircle(cx, cy, r, Canvas128x160::colorRGB(48, 48, 48));
+    canvas.drawCircle(cx, cy, r - 1, Canvas128x160::colorRGB(36, 36, 36));
 
-    // Progress arc
-    const int maxDegrees = static_cast<int>(progress * 360.0f);
-    const uint16_t arcColor = (phase_ == PomodoroPhase::Focus) ? colors::Orange : colors::Green;
-
-    for (int deg = 0; deg <= maxDegrees; deg += 4) {
+    // Crisp pure white progress arc (3px thickness)
+    const int maxDegrees = static_cast<int>(std::clamp(progress, 0.0f, 1.0f) * 360.0f);
+    for (int deg = 0; deg <= maxDegrees; deg += 3) {
         const float rad = (static_cast<float>(deg) - 90.0f) * (3.14159265f / 180.0f);
-        const int16_t px = cx + static_cast<int16_t>(cosf(rad) * static_cast<float>(r));
-        const int16_t py = cy + static_cast<int16_t>(sinf(rad) * static_cast<float>(r));
-        canvas.drawPixel(px, py, arcColor);
-        // 2px thick arc
-        const int16_t px2 = cx + static_cast<int16_t>(cosf(rad) * static_cast<float>(r - 1));
-        const int16_t py2 = cy + static_cast<int16_t>(sinf(rad) * static_cast<float>(r - 1));
-        canvas.drawPixel(px2, py2, arcColor);
-    }
-}
-
-void PomodoroPage::renderMiniPetAvatar(Canvas128x160& canvas, int16_t cx, int16_t cy, bool isFocus) noexcept {
-    if (isFocus) {
-        // Focused sharp narrow eyes
-        canvas.fillRoundRect(cx - 10, cy - 3, 7, 4, 1, colors::Cyan);
-        canvas.fillRoundRect(cx + 3,  cy - 3, 7, 4, 1, colors::Cyan);
-    } else {
-        // Happy crescent smile eyes (^ ^)
-        canvas.drawLine(cx - 9, cy, cx - 6, cy - 3, colors::Yellow);
-        canvas.drawLine(cx - 6, cy - 3, cx - 3, cy, colors::Yellow);
-        canvas.drawLine(cx + 3, cy, cx + 6, cy - 3, colors::Yellow);
-        canvas.drawLine(cx + 6, cy - 3, cx + 9, cy, colors::Yellow);
+        const float c = cosf(rad);
+        const float s = sinf(rad);
+        for (int16_t dr = 0; dr <= 2; ++dr) {
+            const int16_t px = cx + static_cast<int16_t>(c * static_cast<float>(r - dr));
+            const int16_t py = cy + static_cast<int16_t>(s * static_cast<float>(r - dr));
+            canvas.drawPixel(px, py, colors::White);
+        }
     }
 }
 
 void PomodoroPage::renderCelebrationOverlay(Canvas128x160& canvas, uint32_t nowMs) noexcept {
     (void)nowMs;
-    constexpr int16_t CARD_X = 14;
-    constexpr int16_t CARD_Y = 46;
-    constexpr int16_t CARD_W = 100;
-    constexpr int16_t CARD_H = 68;
+    constexpr int16_t CARD_X = 20;
+    constexpr int16_t CARD_Y = 26;
+    constexpr int16_t CARD_W = 120;
+    constexpr int16_t CARD_H = 74;
 
-    canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 6, Canvas128x160::blendAlpha(colors::DarkCyan, colors::Black, 220));
-    canvas.drawRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 6, colors::Yellow);
+    canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 5, colors::Black);
+    canvas.drawRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 5, colors::White);
 
-    canvas.drawText(CARD_X + 16, CARD_Y + 12, "PHASE DONE!", colors::Yellow, colors::Black, 1, true);
+    canvas.fillRect(CARD_X + 10, CARD_Y + 8, CARD_W - 20, 14, colors::White);
+    canvas.drawText(CARD_X + 27, CARD_Y + 11, "PHASE DONE!", colors::Black, colors::White, 1, true);
 
-    // Happy smiling pet eyes
-    renderMiniPetAvatar(canvas, CARD_X + 50, CARD_Y + 32, false);
+    // Geometric checkmark medallion (pure B&W)
+    const int16_t cx = CARD_X + CARD_W / 2;
+    const int16_t cy = CARD_Y + 41;
+    canvas.fillCircle(cx, cy, 11, colors::White);
+    canvas.drawLine(cx - 5, cy, cx - 1, cy + 4, colors::Black);
+    canvas.drawLine(cx - 1, cy + 4, cx + 6, cy - 4, colors::Black);
+    canvas.drawLine(cx - 5, cy + 1, cx - 1, cy + 5, colors::Black);
+    canvas.drawLine(cx - 1, cy + 5, cx + 6, cy - 3, colors::Black);
 
-    canvas.drawText(CARD_X + 12, CARD_Y + 48, "[Tap: Continue]", colors::White, colors::Black, 1, true);
+    canvas.drawText(CARD_X + 15, CARD_Y + 59, "[Tap: Continue]", colors::LightGray, colors::Black, 1, true);
 }
 
 // ============================================================================
@@ -827,7 +813,7 @@ QuickNotesPage::QuickNotesPage() noexcept {
 }
 
 void QuickNotesPage::onEnter() {
-    loadNotes(); // Hot-reload if companion updated notes
+    // Loaded in constructor and synced on updates; avoid blocking SPI flash reads during slide transitions
 }
 
 void QuickNotesPage::onExit() {
@@ -846,14 +832,9 @@ void QuickNotesPage::onTouchGesture(TouchGestureType gesture) {
             activeNoteIndex_ = (activeNoteIndex_ == 0) ? (notes_.count - 1) : (activeNoteIndex_ - 1);
         }
         AudioHal::instance().playProceduralSound(SoundId::Tick);
-    } else if (gesture == TouchGesture::SideTap) {
-        // Side Flank Tap: Toggle Pinned / Starred status
-        if (notes_.count > 0 && activeNoteIndex_ < notes_.count) {
-            notes_.items[activeNoteIndex_].pinned = !notes_.items[activeNoteIndex_].pinned;
-            saveNotes();
-            AudioHal::instance().playProceduralSound(SoundId::Chirp);
-        }
-    } else if (gesture == TouchGesture::LongPress ||
+    } else if (gesture == TouchGesture::SideTap ||
+               gesture == TouchGesture::DualTap ||
+               gesture == TouchGesture::LongPress ||
                gesture == TouchGesture::LeftLongPress ||
                gesture == TouchGesture::RightLongPress ||
                gesture == TouchGesture::SideLongPress) {
@@ -879,36 +860,40 @@ void QuickNotesPage::render(Canvas128x160& canvas) {
     constexpr int16_t CARD_W = 144;
     constexpr int16_t CARD_H = 110;
 
-    // Outer Note Card
-    canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 6, Canvas128x160::blendAlpha(colors::DarkGray, colors::Black, 160));
-    canvas.drawRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 6, colors::DarkCyan);
-
     if (notes_.count == 0) {
-        canvas.drawText(CARD_X + 34, CARD_Y + 46, "No Notes Yet", colors::LightGray, colors::Black, 1, true);
+        canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 5, Canvas128x160::colorRGB(16, 16, 16));
+        canvas.drawRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 5, Canvas128x160::colorRGB(56, 56, 56));
+        canvas.drawText(CARD_X + 36, CARD_Y + 48, "No Notes Yet", colors::LightGray, colors::Black, 1, true);
         return;
     }
 
     const auto& note = notes_.items[activeNoteIndex_];
 
-    // Card Header: Note counter [1/3] and Pin status
+    // Minimalist monochrome card (crisp white rim when pinned)
+    canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 5, Canvas128x160::colorRGB(16, 16, 16));
+    canvas.drawRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 5,
+                         note.pinned ? colors::White : Canvas128x160::colorRGB(64, 64, 64));
+
+    // Card Header: Counter pill [1/3] and Inverted PINNED badge
     char counterStr[12]{0};
-    snprintf(counterStr, sizeof(counterStr), "[%u/%u]", activeNoteIndex_ + 1, notes_.count);
-    canvas.drawText(CARD_X + 8, CARD_Y + 7, counterStr, colors::LightGray, colors::Black, 1, true);
+    snprintf(counterStr, sizeof(counterStr), "%u/%u", activeNoteIndex_ + 1, notes_.count);
+    canvas.drawText(CARD_X + 8, CARD_Y + 7, counterStr, colors::Gray, colors::Black, 1, true);
 
     if (note.pinned) {
-        canvas.drawText(CARD_X + 86, CARD_Y + 7, "* PINNED", colors::Yellow, colors::Black, 1, true);
+        canvas.fillRoundRect(CARD_X + 92, CARD_Y + 5, 44, 11, 2, colors::White);
+        canvas.drawText(CARD_X + 96, CARD_Y + 7, "PINNED", colors::Black, colors::White, 1, true);
     }
 
-    // Note Title
-    canvas.drawText(CARD_X + 8, CARD_Y + 19, note.title, colors::Cyan, colors::Black, 1, true);
-    canvas.drawFastHLine(CARD_X + 8, CARD_Y + 30, CARD_W - 16, colors::DarkCyan);
+    // Crisp Note Title
+    canvas.drawText(CARD_X + 8, CARD_Y + 20, note.title, colors::White, colors::Black, 1, true);
+    canvas.drawFastHLine(CARD_X + 8, CARD_Y + 31, CARD_W - 16, Canvas128x160::colorRGB(48, 48, 48));
 
     // Word-wrapped body text
-    renderWordWrappedBody(canvas, note.body, CARD_X + 8, CARD_Y + 35, CARD_W - 16);
+    renderWordWrappedBody(canvas, note.body, CARD_X + 8, CARD_Y + 36, CARD_W - 16);
 
     // Bottom Navigation Hint
-    canvas.drawFastHLine(CARD_X + 8, CARD_Y + 92, CARD_W - 16, colors::DarkGray);
-    canvas.drawText(CARD_X + 14, CARD_Y + 97, "Tap: Next | Hold: Pin", colors::Gray, colors::Black, 1, true);
+    canvas.drawFastHLine(CARD_X + 8, CARD_Y + 92, CARD_W - 16, Canvas128x160::colorRGB(40, 40, 40));
+    canvas.drawText(CARD_X + 16, CARD_Y + 97, "L/R:Nav | Hold R:Pin", colors::Gray, colors::Black, 1, true);
 }
 
 void QuickNotesPage::renderWordWrappedBody(
@@ -1015,6 +1000,24 @@ void QuickNotesPage::saveNotes() noexcept {
     );
 }
 
+void QuickNotesPage::syncNotes(const NoteItem* items, uint8_t count) noexcept {
+    notes_.count = (count > 8) ? 8 : count;
+    for (uint8_t i = 0; i < notes_.count; ++i) {
+        notes_.items[i] = items[i];
+        notes_.items[i].title[sizeof(notes_.items[0].title) - 1] = '\0';
+        notes_.items[i].body[sizeof(notes_.items[0].body) - 1] = '\0';
+    }
+    for (uint8_t i = notes_.count; i < 8; ++i) {
+        notes_.items[i] = NoteItem{};
+    }
+    if (notes_.count == 0) {
+        activeNoteIndex_ = 0;
+    } else if (activeNoteIndex_ >= notes_.count) {
+        activeNoteIndex_ = notes_.count - 1;
+    }
+    saveNotes();
+}
+
 void QuickNotesPage::addOrUpdateNote(const char* title, const char* body, bool pinned) noexcept {
     if (title == nullptr || title[0] == '\0') return;
 
@@ -1100,7 +1103,6 @@ HabitTrackerPage::HabitTrackerPage() noexcept {
 }
 
 void HabitTrackerPage::onEnter() {
-    loadHabits();
     showCelebration_ = false;
 }
 
@@ -1122,6 +1124,7 @@ void HabitTrackerPage::onTouchGesture(TouchGestureType gesture) {
         }
         AudioHal::instance().playProceduralSound(SoundId::Tick);
     } else if (gesture == TouchGesture::SideTap ||
+               gesture == TouchGesture::DualTap ||
                gesture == TouchGesture::LongPress ||
                gesture == TouchGesture::LeftLongPress ||
                gesture == TouchGesture::RightLongPress ||
@@ -1157,8 +1160,8 @@ void HabitTrackerPage::update(uint32_t nowMs, float dt) {
 void HabitTrackerPage::render(Canvas128x160& canvas) {
     canvas.clear(colors::Black);
 
-    // 1. Header: "DAILY HABITS" & Progress ratio (160x128 landscape)
-    canvas.drawText(8, 10, "DAILY HABITS", colors::Cyan, colors::Black, 1, true);
+    // 1. Minimalist Monochrome Header (160x128 landscape)
+    canvas.drawText(8, 10, "DAILY HABITS", colors::White, colors::Black, 1, true);
 
     uint8_t doneCount = 0;
     for (uint8_t i = 0; i < habits_.count; ++i) {
@@ -1166,11 +1169,14 @@ void HabitTrackerPage::render(Canvas128x160& canvas) {
     }
 
     char ratioStr[12]{0};
-    snprintf(ratioStr, sizeof(ratioStr), "%u/%u Done", doneCount, habits_.count);
-    canvas.drawText(104, 10, ratioStr, colors::Green, colors::Black, 1, true);
-    canvas.drawFastHLine(8, 20, 144, colors::DarkCyan);
+    snprintf(ratioStr, sizeof(ratioStr), "%u/%u", doneCount, habits_.count);
+    canvas.fillRoundRect(124, 8, 28, 11, 2, (doneCount == habits_.count && habits_.count > 0) ? colors::White : Canvas128x160::colorRGB(36, 36, 36));
+    canvas.drawText(129, 10, ratioStr,
+                    (doneCount == habits_.count && habits_.count > 0) ? colors::Black : colors::White,
+                    colors::Black, 1, true);
+    canvas.drawFastHLine(8, 22, 144, Canvas128x160::colorRGB(44, 44, 44));
 
-    // 2. Habit rows (scrollable 3-row viewport supporting up to 8 habits on 128px height)
+    // 2. Habit rows (scrollable 3-row viewport)
     constexpr int16_t ROW_START_Y = 26;
     constexpr int16_t ROW_H = 25;
 
@@ -1185,41 +1191,42 @@ void HabitTrackerPage::render(Canvas128x160& canvas) {
         const bool isSelected = (i == selectedIndex_);
         const auto& item = habits_.items[i];
 
-        // Selection highlight rectangle
+        // Active selection monochrome frame
         if (isSelected) {
-            canvas.fillRoundRect(6, ry, 148, ROW_H - 2, 4, Canvas128x160::blendAlpha(colors::Navy, colors::Black, 160));
-            canvas.drawRoundRect(6, ry, 148, ROW_H - 2, 4, colors::Cyan);
+            canvas.fillRoundRect(6, ry, 148, ROW_H - 2, 3, Canvas128x160::colorRGB(22, 22, 22));
+            canvas.drawRoundRect(6, ry, 148, ROW_H - 2, 3, colors::White);
         }
 
-        // Checkbox: [X] or [ ]
+        // Pure B&W Checkbox: solid white square + crisp black check when done
         constexpr int16_t BOX_X = 12;
         const int16_t boxY = ry + 4;
-        canvas.drawRoundRect(BOX_X, boxY, 14, 14, 2, item.completedToday ? colors::Green : colors::DarkGray);
-
         if (item.completedToday) {
-            canvas.fillRect(BOX_X + 2, boxY + 2, 10, 10, colors::Green);
-            // White checkmark lines
-            canvas.drawLine(BOX_X + 3, boxY + 7, BOX_X + 6, boxY + 10, colors::White);
-            canvas.drawLine(BOX_X + 6, boxY + 10, BOX_X + 11, boxY + 4, colors::White);
+            canvas.fillRoundRect(BOX_X, boxY, 13, 13, 2, colors::White);
+            canvas.drawLine(BOX_X + 3, boxY + 6, BOX_X + 5, boxY + 9, colors::Black);
+            canvas.drawLine(BOX_X + 5, boxY + 9, BOX_X + 10, boxY + 3, colors::Black);
+            canvas.drawLine(BOX_X + 3, boxY + 7, BOX_X + 5, boxY + 10, colors::Black);
+            canvas.drawLine(BOX_X + 5, boxY + 10, BOX_X + 10, boxY + 4, colors::Black);
+        } else {
+            canvas.drawRoundRect(BOX_X, boxY, 13, 13, 2, isSelected ? colors::White : colors::Gray);
         }
 
-        // Habit Title text (fits cleanly on 160px width)
+        // Habit Title text
         char dispTitle[16]{0};
         strncpy(dispTitle, item.title, sizeof(dispTitle) - 1);
-        const uint16_t textCol = item.completedToday ? colors::LightGray : colors::White;
+        const uint16_t textCol = item.completedToday ? colors::Gray : colors::White;
         canvas.drawText(BOX_X + 18, boxY + 3, dispTitle, textCol, colors::Black, 1, true);
 
         // Streak Count Badge
         char streakStr[12]{0};
         snprintf(streakStr, sizeof(streakStr), "%ud", item.streakDays);
-        canvas.drawText(132, boxY + 3, streakStr, colors::Orange, colors::Black, 1, true);
+        canvas.drawText(132, boxY + 3, streakStr, isSelected ? colors::White : colors::LightGray, colors::Black, 1, true);
     }
 
     // 3. Navigation hint at bottom
-    canvas.drawFastHLine(8, 104, 144, colors::DarkGray);
-    canvas.drawText(18, 111, "Tap: Next | Hold: Done", colors::Gray, colors::Black, 1, true);
+    canvas.drawFastHLine(8, 105, 144, Canvas128x160::colorRGB(40, 40, 40));
+    canvas.drawText(14, 111, "L/R:Sel | Hold R:Done", colors::Gray, colors::Black, 1, true);
 
-    // 4. 1.2-second Mini Happy Celebration Overlay
+    // 4. Clean 1.2-second Monochrome Completion Overlay
     if (showCelebration_) {
         renderCelebrationOverlay(canvas, millis());
     }
@@ -1227,32 +1234,27 @@ void HabitTrackerPage::render(Canvas128x160& canvas) {
 
 void HabitTrackerPage::renderCelebrationOverlay(Canvas128x160& canvas, uint32_t nowMs) noexcept {
     (void)nowMs;
-    constexpr int16_t CARD_X = 28;
+    constexpr int16_t CARD_X = 24;
     constexpr int16_t CARD_Y = 26;
-    constexpr int16_t CARD_W = 104;
+    constexpr int16_t CARD_W = 112;
     constexpr int16_t CARD_H = 74;
 
-    // Celebration modal popup
-    canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 8, Canvas128x160::blendAlpha(colors::Navy, colors::Black, 230));
-    canvas.drawRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 8, colors::Yellow);
+    canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 5, colors::Black);
+    canvas.drawRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 5, colors::White);
 
-    // Confetti sparkles around modal border
-    canvas.drawPixel(CARD_X + 4, CARD_Y + 8, colors::Cyan);
-    canvas.drawPixel(CARD_X + CARD_W - 6, CARD_Y + 12, colors::Yellow);
-    canvas.drawPixel(CARD_X + 8, CARD_Y + CARD_H - 10, colors::Green);
-    canvas.drawPixel(CARD_X + CARD_W - 10, CARD_Y + CARD_H - 8, colors::Orange);
+    canvas.fillRect(CARD_X + 10, CARD_Y + 8, CARD_W - 20, 14, colors::White);
+    canvas.drawText(CARD_X + 26, CARD_Y + 11, "STREAK +1!", colors::Black, colors::White, 1, true);
 
-    // Text & Streak Spike
-    canvas.drawText(CARD_X + 22, CARD_Y + 12, "AWESOME!", colors::Yellow, colors::Black, 1, true);
-    canvas.drawText(CARD_X + 18, CARD_Y + 26, "STREAK +1!", colors::Cyan, colors::Black, 1, true);
+    canvas.drawText(CARD_X + 32, CARD_Y + 28, "AWESOME!", colors::White, colors::Black, 1, true);
 
-    // Mini Happy Smiling Eyes (^ ^)
-    constexpr int16_t cx = CARD_X + 50;
-    constexpr int16_t cy = CARD_Y + 50;
-    canvas.drawLine(cx - 10, cy, cx - 6, cy - 4, colors::Yellow);
-    canvas.drawLine(cx - 6, cy - 4, cx - 2, cy, colors::Yellow);
-    canvas.drawLine(cx + 2, cy, cx + 6, cy - 4, colors::Yellow);
-    canvas.drawLine(cx + 6, cy - 4, cx + 10, cy, colors::Yellow);
+    // Geometric checkmark emblem (NO smiling eyes / confetti)
+    const int16_t cx = CARD_X + CARD_W / 2;
+    const int16_t cy = CARD_Y + 52;
+    canvas.fillCircle(cx, cy, 11, colors::White);
+    canvas.drawLine(cx - 5, cy, cx - 1, cy + 4, colors::Black);
+    canvas.drawLine(cx - 1, cy + 4, cx + 6, cy - 4, colors::Black);
+    canvas.drawLine(cx - 5, cy + 1, cx - 1, cy + 5, colors::Black);
+    canvas.drawLine(cx - 1, cy + 5, cx + 6, cy - 3, colors::Black);
 }
 
 bool HabitTrackerPage::addHabit(const char* title) noexcept {
@@ -1290,6 +1292,23 @@ bool HabitTrackerPage::addHabit(const char* title) noexcept {
     saveHabits();
     AudioHal::instance().playProceduralSound(SoundId::Chirp);
     return true;
+}
+
+void HabitTrackerPage::syncHabits(const HabitItem* items, uint8_t count) noexcept {
+    habits_.count = (count > 8) ? 8 : count;
+    for (uint8_t i = 0; i < habits_.count; ++i) {
+        habits_.items[i] = items[i];
+        habits_.items[i].title[sizeof(habits_.items[0].title) - 1] = '\0';
+    }
+    for (uint8_t i = habits_.count; i < 8; ++i) {
+        habits_.items[i] = HabitItem{};
+    }
+    if (habits_.count == 0) {
+        selectedIndex_ = 0;
+    } else if (selectedIndex_ >= habits_.count) {
+        selectedIndex_ = habits_.count - 1;
+    }
+    saveHabits();
 }
 
 bool HabitTrackerPage::setHabitCompletedByName(const char* query, bool completed) noexcept {
@@ -1360,19 +1379,19 @@ void HabitTrackerPage::seedDefaultHabits() noexcept {
     habits_.magic = 0x48414254;
     habits_.count = 4;
 
-    strncpy(habits_.items[0].title, "Drink 2L Water", sizeof(habits_.items[0].title) - 1);
+    strncpy(habits_.items[0].title, "Drink 2.5L Water", sizeof(habits_.items[0].title) - 1);
     habits_.items[0].streakDays = 5;
     habits_.items[0].completedToday = false;
 
-    strncpy(habits_.items[1].title, "Deep Work 2h", sizeof(habits_.items[1].title) - 1);
+    strncpy(habits_.items[1].title, "15min Screen Break", sizeof(habits_.items[1].title) - 1);
     habits_.items[1].streakDays = 3;
     habits_.items[1].completedToday = false;
 
-    strncpy(habits_.items[2].title, "Workout 30m", sizeof(habits_.items[2].title) - 1);
+    strncpy(habits_.items[2].title, "Posture Check", sizeof(habits_.items[2].title) - 1);
     habits_.items[2].streakDays = 7;
     habits_.items[2].completedToday = false;
 
-    strncpy(habits_.items[3].title, "Read 15 Pages", sizeof(habits_.items[3].title) - 1);
+    strncpy(habits_.items[3].title, "Deep Work Sprint (45m)", sizeof(habits_.items[3].title) - 1);
     habits_.items[3].streakDays = 2;
     habits_.items[3].completedToday = false;
 }

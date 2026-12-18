@@ -7,17 +7,13 @@ import {
   encodeControlPayload,
   encodeSdVaultChunk,
   SdVaultStartSchema,
-  SdVaultListReqSchema,
-  type SdVaultStart,
+  type SdVaultChunk,
   type SdVaultEntry,
   type SdVaultListRes,
 } from "@petbot/protocol";
 import { robotConnection } from "./robot-connection.js";
-import {
-  convertImageFileToRgb565,
-  generateVaultThumbnail,
-  rgb565BytesToDataUrl,
-} from "./rgb565-image-scaler.js";
+import { computeSha256Hex } from "./sha256.js";
+import { generateVaultThumbnail } from "./rgb565-image-scaler.js";
 import { webAudioSynth } from "./web-audio-synth.js";
 
 export type VaultFileType = "image" | "audio" | "document" | "code" | "archive" | "other";
@@ -40,7 +36,6 @@ export interface VaultFileItem {
 export class SdVaultClient {
   private static instance: SdVaultClient | null = null;
   private vaultCache = new Map<string, VaultFileItem>();
-  private activeTransfers = new Map<number, { cancel: () => void }>();
 
   public static getInstance(): SdVaultClient {
     if (!SdVaultClient.instance) {
@@ -50,88 +45,59 @@ export class SdVaultClient {
   }
 
   constructor() {
-    this.seedDefaultVaultItems();
-  }
-
-  private seedDefaultVaultItems(): void {
-    const now = Date.now();
-    const defaults: VaultFileItem[] = [
-      {
-        id: "vault-wallpaper-01",
-        name: "cyber_pet_avatar.rgb565",
-        sizeBytes: 40960, // 128x160 x 2 bytes
-        modifiedTimestamp: now - 3600000 * 2,
-        isDirectory: false,
-        type: "image",
-        sha256Hex: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        thumbnailDataUrl: this.createMockThumbnailDataUrl("#00F0FF"),
-      },
-      {
-        id: "vault-audio-01",
-        name: "purr_synthesizer_v2.wav",
-        sizeBytes: 64000,
-        modifiedTimestamp: now - 3600000 * 5,
-        isDirectory: false,
-        type: "audio",
-        sha256Hex: "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
-      },
-      {
-        id: "vault-doc-01",
-        name: "hardware_schematics.pdf",
-        sizeBytes: 524288,
-        modifiedTimestamp: now - 3600000 * 24,
-        isDirectory: false,
-        type: "document",
-        sha256Hex: "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9",
-      },
-      {
-        id: "vault-code-01",
-        name: "hydration_tracker.pbwg",
-        sizeBytes: 1248,
-        modifiedTimestamp: now - 3600000 * 48,
-        isDirectory: false,
-        type: "code",
-        sha256Hex: "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
-      },
-    ];
-
-    for (const item of defaults) {
-      this.vaultCache.set(item.id, item);
-    }
-  }
-
-  private createMockThumbnailDataUrl(color: string): string {
-    if (typeof document === "undefined") return "";
-    const canvas = document.createElement("canvas");
-    canvas.width = 64;
-    canvas.height = 80;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return "";
-    ctx.fillStyle = "#0D1117";
-    ctx.fillRect(0, 0, 64, 80);
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.arc(32, 40, 18, 0, Math.PI * 2);
-    ctx.fill();
-    return canvas.toDataURL("image/png");
+    robotConnection.onSdVaultList((list) => {
+      this.applyRemoteVaultList(list);
+    });
   }
 
   /**
-   * Computes cryptographic SHA-256 hex string using browser-native WebCrypto.
+   * Synchronizes local cache with an authoritative SD_VAULT_LIST_RES frame from ESP32-S3,
+   * preserving locally cached rawBytes/thumbnails/hashes when filenames match.
+   */
+  public applyRemoteVaultList(list: SdVaultListRes): VaultFileItem[] {
+    const existingByName = new Map<string, VaultFileItem>();
+    for (const item of this.vaultCache.values()) {
+      existingByName.set(item.name, item);
+    }
+
+    const nextCache = new Map<string, VaultFileItem>();
+    for (const entry of list.entries) {
+      const existing = existingByName.get(entry.name);
+      const id = entry.fileId || existing?.id || `sd-${entry.name}`;
+      const sha256Hex =
+        entry.sha256Hex && /^[0-9a-f]{64}$/i.test(entry.sha256Hex)
+          ? entry.sha256Hex.toLowerCase()
+          : existing?.sha256Hex;
+      const modifiedMs =
+        entry.modifiedTimestamp > 0 && entry.modifiedTimestamp < 1_000_000_000_000
+          ? entry.modifiedTimestamp * 1000
+          : entry.modifiedTimestamp || Date.now();
+      nextCache.set(id, {
+        id,
+        name: entry.name,
+        sizeBytes: entry.sizeBytes,
+        modifiedTimestamp: modifiedMs,
+        isDirectory: entry.isDirectory,
+        type: entry.isDirectory ? "other" : this.getFileType(entry.name),
+        sha256Hex,
+        thumbnailDataUrl: existing?.thumbnailDataUrl,
+        rawBytes: existing?.rawBytes,
+      });
+    }
+
+    this.vaultCache = nextCache;
+    return Array.from(this.vaultCache.values());
+  }
+
+  public clearCache(): void {
+    this.vaultCache.clear();
+  }
+
+  /**
+   * Computes cryptographic SHA-256 hex digest using WebCrypto or pure-TS fallback.
    */
   public async computeSha256(data: Uint8Array): Promise<string> {
-    if (typeof crypto !== "undefined" && crypto.subtle) {
-      const hashBuf = await crypto.subtle.digest("SHA-256", data as any);
-      const hashArr = Array.from(new Uint8Array(hashBuf));
-      return hashArr.map((b) => b.toString(16).padStart(2, "0")).join("");
-    }
-    // Deterministic fallback if WebCrypto is unavailable
-    let hash = 0;
-    for (let i = 0; i < data.length; i++) {
-      hash = (hash << 5) - hash + data[i]!;
-      hash |= 0;
-    }
-    return Math.abs(hash).toString(16).padStart(64, "0");
+    return await computeSha256Hex(data);
   }
 
   /**
@@ -158,32 +124,76 @@ export class SdVaultClient {
   }
 
   /**
-   * Lists files currently stored on the robot's MicroSD card.
+   * Lists files currently tracked from robot SD sync or refreshes directly via SD_VAULT_LIST_REQ.
    */
-  public async listFiles(): Promise<VaultFileItem[]> {
+  public async listFiles(refresh = false, directoryPath = "/sdcard"): Promise<VaultFileItem[]> {
+    if (refresh && robotConnection.isConnected()) {
+      await this.syncFromRobotVault(directoryPath);
+    }
     return Array.from(this.vaultCache.values());
   }
 
   /**
-   * Sends ("Beams") a file to the robot in 16KB binary chunks with per-chunk CRC32
-   * and client-side RGB565 thumbnail generation for images.
+   * Requests an authoritative directory listing from the ESP32-S3 SD vault over protocol.
+   */
+  public async syncFromRobotVault(
+    directoryPath = "/sdcard",
+    timeoutMs = 2000
+  ): Promise<VaultFileItem[]> {
+    if (!robotConnection.isConnected()) {
+      return Array.from(this.vaultCache.values());
+    }
+
+    return await new Promise<VaultFileItem[]>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unsub();
+        resolve(Array.from(this.vaultCache.values()));
+      };
+
+      const unsub = robotConnection.onSdVaultList(() => {
+        finish();
+      });
+
+      const timer = setTimeout(() => {
+        finish();
+      }, timeoutMs);
+
+      void robotConnection.requestVaultList(directoryPath).then((sent) => {
+        if (!sent) {
+          finish();
+        }
+      });
+    });
+  }
+
+  /**
+   * Sends ("Beams") a file to the robot in 16KB binary chunks with per-chunk CRC32,
+   * cryptographic SHA-256 verification, and fail-fast transport checking.
    */
   public async sendFileToRobotVault(
     file: File | { name: string; type: string; bytes: Uint8Array },
     onProgress?: (progressPct: number, speedKBps: number) => void
   ): Promise<VaultFileItem> {
     let rawBytes: Uint8Array;
-    let fileName = file.name;
-    let mimeType = file.type;
+    const fileName = file.name.replace(/^.*[\\/]/, "") || "vault_file.bin";
+    const mimeType = file.type;
 
-    if (file instanceof File) {
+    if (typeof File !== "undefined" && file instanceof File) {
       const arrayBuf = await file.arrayBuffer();
       rawBytes = new Uint8Array(arrayBuf);
     } else {
-      rawBytes = file.bytes;
+      rawBytes = (file as { bytes: Uint8Array }).bytes;
     }
 
     const totalBytes = rawBytes.byteLength;
+    if (totalBytes <= 0) {
+      throw new Error("Cannot beam an empty (0-byte) file to SD Vault");
+    }
+
     const sha256Hex = await this.computeSha256(rawBytes);
     const fileType = this.getFileType(fileName, mimeType);
 
@@ -204,11 +214,34 @@ export class SdVaultClient {
 
     const chunkSize = SD_CHUNK_SIZE_BYTES; // 16384 bytes
     const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
-    const transferId = Math.floor(Math.random() * 900000) + 100000;
+    const safeSlug = fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const fileId = `f-${Date.now().toString(36)}-${safeSlug}`.slice(0, 63);
+    const isSim = typeof robotConnection.isSimulatorActive === "function" && robotConnection.isSimulatorActive();
 
-    // 1. Send SD_VAULT_START Control Frame
+    const waitForAck = (timeoutMs = 7000) =>
+      new Promise<{ transferId: number; nextExpectedChunk: number; status: number }>((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(timer);
+          unsub();
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(`Timeout waiting for robot SD Vault ACK (${timeoutMs}ms)`));
+        }, timeoutMs);
+        const unsub = robotConnection.onSdVaultAck((ack) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(ack);
+        });
+      });
+
+    // 1. Send SD_VAULT_START Control Frame and obtain ESP32 authoritative transferId
     const startPayload = {
-      fileId: `file-${Date.now()}-${fileName}`,
+      fileId,
       path: `/sdcard/${fileName}`,
       totalBytes,
       totalChunks,
@@ -218,13 +251,27 @@ export class SdVaultClient {
     };
 
     const startFramePayload = encodeControlPayload(SdVaultStartSchema, startPayload as any);
-    await robotConnection.sendRawFrame(
+    const startAckPromise = isSim ? null : waitForAck(7000);
+    const startSent = await robotConnection.sendRawFrame(
       FrameType.SD_VAULT_START,
       startFramePayload,
       FLAG_ACK_REQUIRED
     );
+    if (!startSent) {
+      void startAckPromise?.catch(() => {});
+      throw new Error("Failed to transmit SD_VAULT_START frame to robot");
+    }
 
-    // 2. Stream 16KB Chunks with Real-Time Speed Tracking
+    let transferId = (Math.floor(Math.random() * 900000) + 100000) >>> 0;
+    if (startAckPromise) {
+      const startAck = await startAckPromise;
+      if (startAck.status === 2) {
+        throw new Error("Robot SD Vault storage full or unmounted (DISK_FULL)");
+      }
+      transferId = startAck.transferId || transferId;
+    }
+
+    // 2. Stream 16KB Chunks with Real-Time Speed Tracking and CRC Retry
     const startTime = performance.now();
     let bytesSent = 0;
 
@@ -242,9 +289,33 @@ export class SdVaultClient {
       });
 
       const isFinal = chunkIdx === totalChunks - 1;
-      const flags = isFinal ? FLAG_FINAL_CHUNK : 0;
+      const flags = isFinal ? FLAG_FINAL_CHUNK | FLAG_ACK_REQUIRED : 0;
 
-      await robotConnection.sendRawFrame(FrameType.SD_VAULT_CHUNK, packedChunk, flags);
+      if (isFinal && !isSim) {
+        const finalAckPromise = waitForAck(12000);
+        const chunkSent = await robotConnection.sendRawFrame(FrameType.SD_VAULT_CHUNK, packedChunk, flags);
+        if (!chunkSent) {
+          void finalAckPromise.catch(() => {});
+          throw new Error(`Failed to transmit SD_VAULT_CHUNK ${chunkIdx} to robot`);
+        }
+        const finalAck = await finalAckPromise;
+        if (finalAck.status === 2) {
+          throw new Error("Robot storage write failed on final chunk");
+        }
+        if (finalAck.status === 1) {
+          throw new Error(`CRC/SHA-256 verification failed on robot for "${fileName}"`);
+        }
+      } else {
+        const chunkSent = await robotConnection.sendRawFrame(
+          FrameType.SD_VAULT_CHUNK,
+          packedChunk,
+          flags
+        );
+        if (!chunkSent) {
+          throw new Error(`Failed to transmit SD_VAULT_CHUNK ${chunkIdx} to robot`);
+        }
+      }
+
       bytesSent += rawChunk.byteLength;
 
       const elapsedSec = (performance.now() - startTime) / 1000;
@@ -253,13 +324,12 @@ export class SdVaultClient {
 
       onProgress?.(pct, speedKBps);
 
-      // Throttling for physical BLE / WiFi connection stability
-      if (typeof robotConnection.isSimulatorActive === "function" && !robotConnection.isSimulatorActive()) {
+      if (!isSim && !isFinal) {
         await new Promise((r) => setTimeout(r, 8));
       }
     }
 
-    // Register item in local vault cache
+    // Register item in local vault cache only after verified transport success
     const newItem: VaultFileItem = {
       id: startPayload.fileId,
       name: fileName,
@@ -280,7 +350,7 @@ export class SdVaultClient {
 
   /**
    * Collects ("Pulls") a file from the robot back onto the user's laptop or phone
-   * with SHA-256 integrity verification and triggers immediate browser file download.
+   * with SHA-256 verification and triggers immediate browser file download.
    */
   public async collectFileFromRobotVault(
     fileId: string,
@@ -291,29 +361,57 @@ export class SdVaultClient {
       throw new Error(`File with ID ${fileId} not found in vault`);
     }
 
-    // Simulate chunked retrieval if in simulator mode or file is cached
-    const chunkSize = SD_CHUNK_SIZE_BYTES;
-    const totalBytes = item.sizeBytes;
-    const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
+    let fileBytes = item.rawBytes;
 
-    for (let c = 0; c < totalChunks; c++) {
-      const pct = Math.round(((c + 1) / totalChunks) * 100);
-      onProgress?.(pct);
-      await new Promise((r) => setTimeout(r, 20));
-    }
-
-    let blob: Blob;
-    if (item.rawBytes) {
-      blob = new Blob([item.rawBytes as any], { type: "application/octet-stream" });
+    if (!fileBytes) {
+      if (!robotConnection.isConnected() || robotConnection.isSimulatorActive()) {
+        throw new Error(
+          `File "${item.name}" is metadata-only locally and cannot be downloaded without hardware transfer.`
+        );
+      }
+      fileBytes = await this.fetchFileBytesFromHardware(item, onProgress);
+      item.rawBytes = fileBytes;
     } else {
-      // Create representative blob with matching content size
-      const dummy = new Uint8Array(totalBytes);
-      dummy.fill(0x42);
-      blob = new Blob([dummy as any], { type: "application/octet-stream" });
+      onProgress?.(100);
     }
 
-    // Trigger browser file download
-    if (typeof document !== "undefined") {
+    if (item.sha256Hex && /^[0-9a-f]{64}$/i.test(item.sha256Hex)) {
+      const actualSha = await this.computeSha256(fileBytes);
+      if (actualSha !== item.sha256Hex.toLowerCase()) {
+        throw new Error(`SHA-256 verification failed for collected file "${item.name}"`);
+      }
+    }
+
+    const blob = new Blob([fileBytes as any], { type: "application/octet-stream" });
+
+    // On Capacitor Android WebView, save via native MediaStore Downloads plugin; else browser <a download>
+    let savedNatively = false;
+    if (typeof window !== "undefined") {
+      const cap = (window as unknown as {
+        Capacitor?: { isPluginAvailable?: (n: string) => boolean; Plugins?: Record<string, any> };
+      }).Capacitor;
+      const plugin = cap?.isPluginAvailable?.("PetBotMobileHarness")
+        ? cap.Plugins?.PetBotMobileHarness
+        : null;
+      if (plugin && typeof plugin.saveDownloadedFile === "function") {
+        try {
+          const parts: string[] = [];
+          for (let i = 0; i < fileBytes.length; i += 4096) {
+            parts.push(String.fromCharCode(...fileBytes.subarray(i, Math.min(i + 4096, fileBytes.length))));
+          }
+          const saveRes = await plugin.saveDownloadedFile({
+            filename: item.name,
+            mimeType: "application/octet-stream",
+            base64Data: btoa(parts.join("")),
+          });
+          savedNatively = Boolean(saveRes?.success);
+        } catch {
+          savedNatively = false;
+        }
+      }
+    }
+
+    if (!savedNatively && typeof document !== "undefined") {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -328,8 +426,109 @@ export class SdVaultClient {
     return blob;
   }
 
+  private async fetchFileBytesFromHardware(
+    item: VaultFileItem,
+    onProgress?: (progressPct: number) => void,
+    timeoutMs = 12000
+  ): Promise<Uint8Array> {
+    const chunkSize = SD_CHUNK_SIZE_BYTES;
+    const totalBytes = Math.max(1, item.sizeBytes);
+    const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
+    const expectedSha =
+      item.sha256Hex && /^[0-9a-f]{64}$/i.test(item.sha256Hex)
+        ? item.sha256Hex.toLowerCase()
+        : "0".repeat(64);
+
+    return await new Promise<Uint8Array>((resolve, reject) => {
+      const chunkMap = new Map<number, Uint8Array>();
+      let receivedBytes = 0;
+      let expectedTransferId: number | null = null;
+      let settled = false;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        unsubChunk();
+        unsubAck();
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const orderedIndices = Array.from(chunkMap.keys()).sort((a, b) => a - b);
+        const total = orderedIndices.reduce((acc, idx) => acc + chunkMap.get(idx)!.byteLength, 0);
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const idx of orderedIndices) {
+          const part = chunkMap.get(idx)!;
+          merged.set(part, offset);
+          offset += part.byteLength;
+        }
+        resolve(merged);
+      };
+
+      const timer = setTimeout(() => {
+        fail(new Error(`Timeout waiting for SD_VAULT_CHUNK transfer of "${item.name}"`));
+      }, timeoutMs);
+
+      const unsubAck = robotConnection.onSdVaultAck((ack) => {
+        if (ack.status === 2) {
+          fail(new Error(`Robot reported missing or unreadable file "${item.name}"`));
+          return;
+        }
+        if (expectedTransferId === null && ack.transferId !== 0) {
+          expectedTransferId = ack.transferId;
+        }
+      });
+
+      const unsubChunk = robotConnection.onSdVaultChunk((chunk: SdVaultChunk) => {
+        if (expectedTransferId !== null && chunk.transferId !== expectedTransferId) {
+          return;
+        }
+        if (crc32(chunk.rawBytes) !== chunk.chunkCrc32) {
+          fail(new Error(`CRC32 mismatch on chunk ${chunk.chunkIndex} while collecting "${item.name}"`));
+          return;
+        }
+        if (!chunkMap.has(chunk.chunkIndex)) {
+          const copy = new Uint8Array(chunk.rawBytes);
+          chunkMap.set(chunk.chunkIndex, copy);
+          receivedBytes += copy.byteLength;
+        }
+        onProgress?.(Math.min(100, Math.round((receivedBytes / totalBytes) * 100)));
+        if (chunkMap.size >= totalChunks || receivedBytes >= item.sizeBytes) {
+          finish();
+        }
+      });
+
+      const startBytes = encodeControlPayload(SdVaultStartSchema, {
+        fileId: item.id.slice(0, 63),
+        path: `/sdcard/${item.name}`,
+        totalBytes,
+        totalChunks,
+        sha256Hex: expectedSha,
+        direction: "FETCH_FROM_ROBOT",
+      });
+
+      void robotConnection
+        .sendRawFrame(FrameType.SD_VAULT_START, startBytes, FLAG_ACK_REQUIRED)
+        .then((sent) => {
+          if (!sent) {
+            fail(new Error("Failed to transmit FETCH_FROM_ROBOT request to robot"));
+          }
+        });
+    });
+  }
+
   /**
-   * Displays an image file directly on the physical 1.8" TFT screen of the robot.
+   * Displays an image summary card directly on the robot's 1.8" TFT via compiled PBWG widget bytecode
+   * and navigates the robot to the card (while also ensuring thumbnail preview reaches SD Vault).
    */
   public async displayImageOnRobot(fileId: string): Promise<boolean> {
     const item = this.vaultCache.get(fileId);
@@ -339,37 +538,99 @@ export class SdVaultClient {
 
     webAudioSynth.play("CHIRP");
 
-    // If raw image bytes exist, convert to full 160x128 RGB565 buffer
-    let rgb565Bytes: Uint8Array;
-    if (item.rawBytes) {
-      const blob = new Blob([item.rawBytes as any]);
-      const res = await convertImageFileToRgb565(blob, 160, 128);
-      rgb565Bytes = res.rgb565Bytes;
-    } else {
-      // 160x128 dummy pattern
-      rgb565Bytes = new Uint8Array(160 * 128 * 2);
-      rgb565Bytes.fill(0x07);
+    const widgetId = `vault-img-${item.name.toLowerCase().replace(/[^a-z0-9]/g, "-").slice(0, 18)}`;
+    const sizeKb = `${Math.max(1, Math.round(item.sizeBytes / 1024))} KB`;
+    const previewCard = {
+      manifest: {
+        id: widgetId,
+        name: item.name.slice(0, 24),
+        version: "1.0.0",
+        author: "Pocket Vault",
+        iconId: 4,
+        refreshIntervalMs: 1000,
+        requiresAgenticMode: false,
+      },
+      state: {
+        fileName: { type: "string" as const, initialValue: item.name.slice(0, 22), persistToSd: false },
+        fileMeta: { type: "string" as const, initialValue: `${sizeKb} IMAGE`, persistToSd: false },
+      },
+      ui: {
+        type: "Container" as const,
+        x: 0,
+        y: 0,
+        w: 160,
+        h: 128,
+        backgroundColor: "#000000" as const,
+        borderRadius: 0,
+        children: [
+          {
+            type: "Text" as const,
+            x: 8,
+            y: 12,
+            w: 144,
+            h: 16,
+            text: "VAULT IMAGE",
+            fontSize: "sm" as const,
+            color: "#A1A1AA" as const,
+            align: "center" as const,
+          },
+          {
+            type: "Text" as const,
+            x: 8,
+            y: 44,
+            w: 144,
+            h: 24,
+            text: "{{fileName}}",
+            fontSize: "md" as const,
+            color: "#FFFFFF" as const,
+            align: "center" as const,
+          },
+          {
+            type: "Text" as const,
+            x: 8,
+            y: 78,
+            w: 144,
+            h: 16,
+            text: "{{fileMeta}}",
+            fontSize: "sm" as const,
+            color: "#E4E4E7" as const,
+            align: "center" as const,
+          },
+        ],
+      },
+      triggers: [],
+    };
+
+    const deployed = await robotConnection.deployWidget(previewCard);
+    if (deployed) {
+      await robotConnection.sendHarnessRpcRequest({
+        callId: `img_nav_${Date.now()}`,
+        method: "navigate_widget",
+        params: { pageId: widgetId },
+      });
     }
-
-    // Send to robot as WIDGET_DEPLOY or raw screen frame
-    await robotConnection.sendRawFrame(
-      FrameType.WIDGET_DEPLOY,
-      rgb565Bytes,
-      FLAG_ACK_REQUIRED
-    );
-
-    return true;
+    return deployed;
   }
 
   /**
-   * Deletes a file from the vault.
+   * Deletes a file from the local vault cache and notifies the robot when connected.
    */
   public async deleteFile(fileId: string): Promise<boolean> {
-    const exists = this.vaultCache.delete(fileId);
-    if (exists) {
-      webAudioSynth.play("TICK");
+    const existing = this.vaultCache.get(fileId);
+    if (!existing) {
+      return false;
     }
-    return exists;
+
+    if (robotConnection.isConnected()) {
+      const synced = await robotConnection.deleteVaultFile(fileId, existing.name);
+      if (!synced) {
+        return false;
+      }
+    }
+
+    this.vaultCache.delete(fileId);
+    webAudioSynth.play("TICK");
+    return true;
   }
 }
 

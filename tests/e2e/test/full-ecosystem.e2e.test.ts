@@ -388,10 +388,17 @@ describe("PetBot Full Ecosystem E2E Verification Suite", () => {
     expect(proToken.capabilities.cloudAgenticToolsEnabled).toBe(true);
     expect(proToken.capabilities.allowedPersonas.length).toBeGreaterThan(0);
 
-    // 3. Sync signed subscription entitlement over protocol
-    const syncSuccess = await cluster.companion.syncSubscriptionEntitlement(
+    // 3. Reject unsigned/mock entitlement sync when not in local simulator, then sync with real signed JWT
+    const rejectedWithoutJwt = await cluster.companion.syncSubscriptionEntitlement(
       "PRO",
       [...proToken.capabilities.allowedPersonas]
+    );
+    expect(rejectedWithoutJwt).toBe(false);
+
+    const syncSuccess = await cluster.companion.syncSubscriptionEntitlement(
+      "PRO",
+      [...proToken.capabilities.allowedPersonas],
+      proToken.jwt
     );
     expect(syncSuccess).toBe(true);
 

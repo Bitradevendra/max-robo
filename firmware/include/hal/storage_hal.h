@@ -19,6 +19,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifndef ESP32
+#include <map>
+#include <mutex>
+#endif
 
 #include "petbot_protocol.h"
 #include "hal/board_pins.h"
@@ -29,6 +33,8 @@
 #include <LittleFS.h>
 #include <SD.h>
 #include <SPI.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #endif
 
 namespace petbot::hal {
@@ -51,10 +57,10 @@ struct FileEntry {
 };
 
 struct StorageStats {
-    size_t totalBytes{0};
-    size_t usedBytes{0};
-    size_t freeBytes{0};
-    bool   isMounted{false};
+    uint64_t totalBytes{0};
+    uint64_t usedBytes{0};
+    uint64_t freeBytes{0};
+    bool     isMounted{false};
 };
 
 // ============================================================================
@@ -89,6 +95,7 @@ public:
      * into an absolute mounted filesystem path according to active storage hierarchy.
      */
     [[nodiscard]] std::string resolvePath(std::string_view virtualPath) const;
+    [[nodiscard]] static std::string toFsRelativePath(std::string_view resolvedPath);
 
     /**
      * Ensure standard directory structure exists on active storage:
@@ -214,9 +221,27 @@ private:
     static constexpr size_t ASYNC_WRITE_QUEUE_CAPACITY = 8;
     AsyncWriteItem asyncQueue_[ASYNC_WRITE_QUEUE_CAPACITY]{};
 
+    void ensureMutexes() const noexcept;
+
 #ifdef ESP32
     fs::FS& getFsForPath(const std::string& path) const noexcept;
     SPIClass sdSpi_{FSPI};
+    mutable SemaphoreHandle_t fsMutex_{nullptr};
+    mutable SemaphoreHandle_t queueMutex_{nullptr};
+#else
+    mutable std::recursive_mutex fsMutex_;
+    mutable std::mutex queueMutex_;
+    std::map<std::string, std::vector<uint8_t>> hostFiles_;
+    std::vector<std::string> hostDirs_;
+    bool hostSdForced_{false};
+public:
+    void setHostSdMountedForTest(bool mounted) noexcept { hostSdForced_ = mounted; isSdMounted_ = mounted; }
+    void clearHostStorageForTest() noexcept {
+        std::lock_guard<std::recursive_mutex> lk(fsMutex_);
+        hostFiles_.clear();
+        hostDirs_.clear();
+    }
+private:
 #endif
 
     bool isSdMounted_{false};

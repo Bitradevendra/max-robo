@@ -1,18 +1,23 @@
 #include "agentic/ota_updater.h"
 
 #include <cstdio>
+#include <cctype>
 #include <cstring>
 #include <algorithm>
 #include <cmath>
+#include <random>
 
 #include <ArduinoJson.h>
 #include "agentic/agentic_transport.h"
+#include "agentic/crypto_primitives.h"
 #include "ui/ui_manager.h"
 #include "hal/audio_hal.h"
 
 #ifdef ESP32
+#include <Preferences.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
+#include <esp_random.h>
 #include <esp_system.h>
 #include <mbedtls/sha256.h>
 #endif
@@ -56,44 +61,28 @@ void OtaProgressPage::update(uint32_t nowMs, float dt) {
 }
 
 void OtaProgressPage::render(Canvas128x160& canvas) {
-    // 1. Deep Space Slate Background (RGB565 0x0862)
-    canvas.clear(0x0862);
+    // Pure Monochrome System Update Screen (Zero orange/robot eyes)
+    canvas.clear(colors::Black);
 
-    // 2. Focused Pet Eyes (160x128 landscape)
-    const float pulse = std::sin(m_eyePulse) * 1.5f;
-    const int16_t eyeRx = static_cast<int16_t>(14.0f + pulse);
-    const int16_t eyeRy = 15;
-    const uint16_t eyeColor = 0xfd20;
+    // 1. Inverted Top Header Pill (y = 8..22)
+    canvas.fillRoundRect(34, 8, 92, 14, 2, colors::White);
+    canvas.drawText(41, 11, "SYSTEM UPDATE", colors::Black, colors::White, 1, true);
 
-    canvas.fillRoundRect(48 - eyeRx, 38 - eyeRy, eyeRx * 2, eyeRy * 2, eyeRx, eyeColor);
-    canvas.fillRoundRect(112 - eyeRx, 38 - eyeRy, eyeRx * 2, eyeRy * 2, eyeRx, eyeColor);
+    // 2. Headline & Version String
+    canvas.drawText(22, 38, "Installing Firmware", colors::White, colors::Black, 1, true);
 
-    // Focused small inner pupils (Black)
-    canvas.fillRoundRect(48 - 5, 38 - 7, 10, 14, 5, colors::Black);
-    canvas.fillRoundRect(112 - 5, 38 - 7, 10, 14, 5, colors::Black);
-
-    // 3. Top Title Pill (y = 6..18)
-    canvas.fillRoundRect(48, 6, 64, 14, 4, 0x03ef);
-    canvas.drawText(54, 9, "OTA FLASH", 0xffff, 0x03ef, 1, false);
-
-    // 4. Headline
-    canvas.drawText(20, 62, "Updating Pet Brain...", 0xffff, 0x0862, 1, false);
-
-    // 5. Version String
     char verBuf[36];
     std::snprintf(verBuf, sizeof(verBuf), "Target: %s", m_version);
-    canvas.drawText(30, 76, verBuf, 0x9cd3, 0x0862, 1, false);
+    canvas.drawText(26, 52, verBuf, colors::LightGray, colors::Black, 1, true);
 
-    // 6. Progress Bar
-    const int16_t barX = 20;
-    const int16_t barY = 90;
-    const int16_t barW = 120;
+    // 3. Crisp Monochrome Progress Bar
+    const int16_t barX = 18;
+    const int16_t barY = 74;
+    const int16_t barW = 124;
     const int16_t barH = 10;
-    const uint16_t trackColor = 0x2104;
-    const uint16_t fillColor = 0x07e0;
 
-    canvas.drawRoundRect(barX - 1, barY - 1, barW + 2, barH + 2, 4, 0x4208);
-    canvas.fillRoundRect(barX, barY, barW, barH, 3, trackColor);
+    canvas.drawRoundRect(barX - 1, barY - 1, barW + 2, barH + 2, 3, colors::Gray);
+    canvas.fillRoundRect(barX, barY, barW, barH, 2, Canvas128x160::colorRGB(28, 28, 28));
 
     const int16_t fillW = std::clamp<int16_t>(
         static_cast<int16_t>((m_smoothProgress / 100.0f) * barW),
@@ -101,15 +90,14 @@ void OtaProgressPage::render(Canvas128x160& canvas) {
         barW
     );
     if (fillW > 0) {
-        canvas.fillRoundRect(barX, barY, fillW, barH, 3, fillColor);
+        canvas.fillRoundRect(barX, barY, fillW, barH, 2, colors::White);
     }
 
-    // 7. Percentage Text & Status
+    // 4. Percentage Text & Warning Footer
     char pctBuf[24];
     std::snprintf(pctBuf, sizeof(pctBuf), "%3u%% Completed", static_cast<unsigned>(m_smoothProgress));
-    canvas.drawText(38, 105, pctBuf, 0xffff, 0x0862, 1, false);
-
-    canvas.drawText(16, 117, "Do not power off robot", 0xfb20, 0x0862, 1, false);
+    canvas.drawText(38, 94, pctBuf, colors::White, colors::Black, 1, true);
+    canvas.drawText(16, 112, "Do not power off device", colors::Gray, colors::Black, 1, true);
 }
 
 // ============================================================================
@@ -175,6 +163,10 @@ bool OtaUpdater::confirmRunningAppValid() {
 }
 
 bool OtaUpdater::init() {
+    if (m_initialized) {
+        return true;
+    }
+
     // 1. Create and register the dedicated OTA Progress Screen in UIManager
     m_progressPage = std::make_shared<OtaProgressPage>();
     ui::UIManager::instance().registerPage(m_progressPage);
@@ -194,8 +186,131 @@ bool OtaUpdater::init() {
         }
     );
 
+    m_initialized = true;
     Serial.println("[OtaUpdater] Registered FrameType::OtaUpdateStart and OtaUpdateChunk handlers.");
     return true;
+}
+
+bool OtaUpdater::setTrustedPublicKeyHex(const char* pubKeyHex) noexcept {
+    if (pubKeyHex == nullptr || pubKeyHex[0] == '\0') {
+        m_hasRuntimeTrustedPubKey = false;
+        crypto::secureZero(m_trustedPubKey, sizeof(m_trustedPubKey));
+        return true;
+    }
+
+    uint8_t parsed[32]{0};
+    if (!crypto::parseHex(pubKeyHex, parsed, sizeof(parsed)) ||
+        crypto::isAllZero(parsed, sizeof(parsed))) {
+        return false;
+    }
+
+    std::memcpy(m_trustedPubKey, parsed, sizeof(m_trustedPubKey));
+    m_hasRuntimeTrustedPubKey = true;
+    return true;
+}
+
+bool OtaUpdater::loadTrustedPublicKey(uint8_t outPk[32]) const noexcept {
+    if (outPk == nullptr) {
+        return false;
+    }
+
+    if (m_hasRuntimeTrustedPubKey && !crypto::isAllZero(m_trustedPubKey, 32)) {
+        std::memcpy(outPk, m_trustedPubKey, 32);
+        return true;
+    }
+
+#ifdef ESP32
+    {
+        Preferences otaPrefs;
+        if (otaPrefs.begin("petbot_ota", true)) {
+            const String hexStr = otaPrefs.getString("pub_hex", "");
+            otaPrefs.end();
+            uint8_t pk[32]{0};
+            if (crypto::parseHex(hexStr.c_str(), pk, sizeof(pk)) && !crypto::isAllZero(pk, sizeof(pk))) {
+                std::memcpy(outPk, pk, 32);
+                return true;
+            }
+        }
+    }
+
+    {
+        Preferences provPrefs;
+        if (provPrefs.begin("petbot_prov", true)) {
+            const String otaHex = provPrefs.getString("ota_pub_hex", "");
+            provPrefs.end();
+
+            uint8_t pk[32]{0};
+            if (crypto::parseHex(otaHex.c_str(), pk, sizeof(pk)) && !crypto::isAllZero(pk, sizeof(pk))) {
+                std::memcpy(outPk, pk, 32);
+                return true;
+            }
+        }
+    }
+#endif
+
+#ifdef PETBOT_OTA_SIGNING_PUBKEY_HEX
+    {
+        uint8_t pk[32]{0};
+        if (crypto::parseHex(PETBOT_OTA_SIGNING_PUBKEY_HEX, pk, sizeof(pk)) && !crypto::isAllZero(pk, sizeof(pk))) {
+            std::memcpy(outPk, pk, 32);
+            return true;
+        }
+    }
+#endif
+
+    return false;
+}
+
+bool OtaUpdater::verifyManifestSignature(
+    const char* version,
+    uint32_t totalBytes,
+    const char* sha256Hex,
+    const char* signatureHex
+) const noexcept {
+    if (version == nullptr || version[0] == '\0' || std::strlen(version) >= sizeof(m_version) || totalBytes == 0) {
+        return false;
+    }
+    if (!crypto::isValidHexLength(sha256Hex, 64) || !crypto::isValidHexLength(signatureHex, 128)) {
+        return false;
+    }
+
+    uint8_t sig[64]{0};
+    if (!crypto::parseHex(signatureHex, sig, sizeof(sig)) || crypto::isAllZero(sig, sizeof(sig))) {
+        return false;
+    }
+
+    uint8_t pubKey[32]{0};
+    if (!loadTrustedPublicKey(pubKey) || crypto::isAllZero(pubKey, sizeof(pubKey))) {
+        Serial.println("[OtaUpdater] SECURITY REJECT: No trusted Ed25519 OTA signing key configured.");
+        return false;
+    }
+
+    // Payload signed by tools/virtual-robot-emulator/src/ota-packager.ts:
+    // UTF-8 "{version}:{totalBytes}:{sha256Hex}" (with lowercase sha256Hex)
+    char shaLower[65]{0};
+    for (size_t i = 0; i < 64; ++i) {
+        shaLower[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sha256Hex[i])));
+    }
+
+    char signingPayload[128]{0};
+    const int msgLen = std::snprintf(
+        signingPayload,
+        sizeof(signingPayload),
+        "%s:%u:%s",
+        version,
+        static_cast<unsigned>(totalBytes),
+        shaLower
+    );
+    if (msgLen <= 0 || static_cast<size_t>(msgLen) >= sizeof(signingPayload)) {
+        return false;
+    }
+
+    return crypto::ed25519Verify(
+        sig,
+        reinterpret_cast<const uint8_t*>(signingPayload),
+        static_cast<size_t>(msgLen),
+        pubKey
+    );
 }
 
 void OtaUpdater::sendAck(
@@ -221,23 +336,40 @@ void OtaUpdater::sendAck(
 }
 
 void OtaUpdater::abortUpdate(OtaAckStatus status, const char* reason, uint16_t seqId) {
-    Serial.printf("[OtaUpdater] Aborting update (%s): %s\n",
-                  status == OtaAckStatus::SignatureInvalid ? "SIGNATURE_INVALID" :
-                  status == OtaAckStatus::CrcRetry ? "CRC_RETRY" : "FLASH_ERROR",
-                  reason);
-
-    sendAck(m_transferId, m_nextExpectedChunk, m_progressPct, status, seqId);
+    uint32_t transferId = 0;
+    uint32_t nextChunk = 0;
+    uint8_t progressPct = 0;
 
 #ifdef ESP32
+    if (m_mutex) xSemaphoreTake(m_mutex, portMAX_DELAY);
     if (m_otaHandle != 0) {
         esp_ota_abort(m_otaHandle);
         m_otaHandle = 0;
     }
     m_updatePartition = nullptr;
-    mbedtls_sha256_free(&m_shaCtx);
+    if (m_shaInitialized) {
+        mbedtls_sha256_free(&m_shaCtx);
+        m_shaInitialized = false;
+    }
+    transferId = m_transferId;
+    nextChunk = m_nextExpectedChunk;
+    progressPct = m_progressPct;
+    m_active = false;
+    if (m_mutex) xSemaphoreGive(m_mutex);
+#else
+    m_shaInitialized = false;
+    transferId = m_transferId;
+    nextChunk = m_nextExpectedChunk;
+    progressPct = m_progressPct;
+    m_active = false;
 #endif
 
-    m_active = false;
+    Serial.printf("[OtaUpdater] Aborting update (%s): %s\n",
+                  status == OtaAckStatus::SignatureInvalid ? "SIGNATURE_INVALID" :
+                  status == OtaAckStatus::CrcRetry ? "CRC_RETRY" : "FLASH_ERROR",
+                  reason);
+
+    sendAck(transferId, nextChunk, progressPct, status, seqId);
     ui::UIManager::instance().navigateToPage("clock", false);
 }
 
@@ -258,20 +390,59 @@ void OtaUpdater::handleOtaStart(const PetBotFrameHeader& header, const uint8_t* 
     const char* sha256Hex = doc["sha256Hex"] | "";
     const char* signatureHex = doc["ed25519SignatureHex"] | "";
 
-    if (std::strlen(version) == 0 || totalBytes == 0 || totalChunks == 0 ||
-        std::strlen(sha256Hex) != 64 || std::strlen(signatureHex) != 128) {
+    if (std::strlen(version) == 0 || std::strlen(version) >= sizeof(m_version) ||
+        totalBytes == 0 || totalChunks == 0 ||
+        !crypto::isValidHexLength(sha256Hex, 64) ||
+        !crypto::isValidHexLength(signatureHex, 128)) {
         abortUpdate(OtaAckStatus::SignatureInvalid, "Malformed manifest fields in OTA Start", header.seqId);
         return;
     }
 
+    if (!verifyManifestSignature(version, totalBytes, sha256Hex, signatureHex)) {
+        abortUpdate(OtaAckStatus::SignatureInvalid, "Ed25519 signature verification failed", header.seqId);
+        return;
+    }
+
+#ifdef ESP32
+    if (m_mutex) xSemaphoreTake(m_mutex, portMAX_DELAY);
+#endif
+
+    // Cancel any stale prior OTA transfer cleanly before opening a new partition handle
+    if (m_active) {
+#ifdef ESP32
+        if (m_otaHandle != 0) {
+            esp_ota_abort(m_otaHandle);
+            m_otaHandle = 0;
+        }
+        m_updatePartition = nullptr;
+        if (m_shaInitialized) {
+            mbedtls_sha256_free(&m_shaCtx);
+            m_shaInitialized = false;
+        }
+#else
+        m_shaInitialized = false;
+#endif
+        m_active = false;
+    }
+
     // Store metadata
-    m_transferId = static_cast<uint32_t>(esp_random() ? esp_random() : millis());
+#ifdef ESP32
+    uint32_t rndId = esp_random();
+    if (rndId == 0) rndId = millis() ? millis() : 1U;
+    m_transferId = rndId;
+#else
+    static uint32_t s_hostTransferSeq = 100;
+    m_transferId = ++s_hostTransferSeq;
+#endif
+
     std::strncpy(m_version, version, sizeof(m_version) - 1);
     m_version[sizeof(m_version) - 1] = '\0';
     m_totalBytes = totalBytes;
     m_totalChunks = totalChunks;
-    std::strncpy(m_sha256Hex, sha256Hex, sizeof(m_sha256Hex) - 1);
-    m_sha256Hex[sizeof(m_sha256Hex) - 1] = '\0';
+    for (size_t i = 0; i < 64; ++i) {
+        m_sha256Hex[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sha256Hex[i])));
+    }
+    m_sha256Hex[64] = '\0';
     std::strncpy(m_ed25519SignatureHex, signatureHex, sizeof(m_ed25519SignatureHex) - 1);
     m_ed25519SignatureHex[sizeof(m_ed25519SignatureHex) - 1] = '\0';
 
@@ -283,17 +454,20 @@ void OtaUpdater::handleOtaStart(const PetBotFrameHeader& header, const uint8_t* 
     // 1. Select the inactive OTA partition (app0 <-> app1)
     m_updatePartition = esp_ota_get_next_update_partition(nullptr);
     if (m_updatePartition == nullptr) {
+        if (m_mutex) xSemaphoreGive(m_mutex);
         abortUpdate(OtaAckStatus::FlashError, "No inactive OTA partition found", header.seqId);
         return;
     }
 
     Serial.printf("[OtaUpdater] Starting OTA for version %s (%u bytes, %u chunks) -> Target partition: %s\n",
-                  m_version, m_totalBytes, m_totalChunks, m_updatePartition->label);
+                  m_version, static_cast<unsigned>(m_totalBytes), static_cast<unsigned>(m_totalChunks),
+                  m_updatePartition->label);
 
     // 2. Initialize hardware OTA writer
     const esp_err_t otaBeginErr = esp_ota_begin(m_updatePartition, m_totalBytes, &m_otaHandle);
     if (otaBeginErr != ESP_OK) {
         Serial.printf("[OtaUpdater] esp_ota_begin failed: 0x%x\n", otaBeginErr);
+        if (m_mutex) xSemaphoreGive(m_mutex);
         abortUpdate(OtaAckStatus::FlashError, "esp_ota_begin failed", header.seqId);
         return;
     }
@@ -301,25 +475,47 @@ void OtaUpdater::handleOtaStart(const PetBotFrameHeader& header, const uint8_t* 
     // 3. Initialize streaming mbedTLS SHA-256 context
     mbedtls_sha256_init(&m_shaCtx);
     mbedtls_sha256_starts(&m_shaCtx, 0); // 0 = SHA-256
+    m_shaInitialized = true;
 #else
+    m_hostShaCtx.reset();
+    m_shaInitialized = true;
     Serial.printf("[OtaUpdater] Host mode: Starting simulated OTA for version %s (%u bytes, %u chunks)\n",
-                  m_version, m_totalBytes, m_totalChunks);
+                  m_version, static_cast<unsigned>(m_totalBytes), static_cast<unsigned>(m_totalChunks));
 #endif
 
     m_active = true;
+    const uint32_t transferId = m_transferId;
+    char versionCopy[32]{0};
+    std::strncpy(versionCopy, m_version, sizeof(versionCopy) - 1);
 
-    // 4. Switch UI to dedicated 60FPS OTA Progress Screen
+#ifdef ESP32
+    if (m_mutex) xSemaphoreGive(m_mutex);
+#endif
+
+    // 4. Switch UI to dedicated 60FPS OTA Progress Screen (outside m_mutex)
     if (m_progressPage) {
-        m_progressPage->setProgress(0, m_version);
+        m_progressPage->setProgress(0, versionCopy);
     }
     ui::UIManager::instance().navigateToPage("ota_progress", false);
 
-    // 5. Send OK Acknowledgement
-    sendAck(m_transferId, 0, 0, OtaAckStatus::Ok, header.seqId);
+    // 5. Send OK Acknowledgement (outside m_mutex)
+    sendAck(transferId, 0, 0, OtaAckStatus::Ok, header.seqId);
 }
 
 void OtaUpdater::handleOtaChunk(const PetBotFrameHeader& header, const uint8_t* payload, size_t len) {
-    if (!m_active || payload == nullptr || len < sizeof(OtaChunkHeader)) {
+    if (payload == nullptr || len < sizeof(OtaChunkHeader)) {
+        return;
+    }
+
+#ifdef ESP32
+    if (m_mutex) xSemaphoreTake(m_mutex, portMAX_DELAY);
+    auto unlock = [this]() { if (m_mutex) xSemaphoreGive(m_mutex); };
+#else
+    auto unlock = []() {};
+#endif
+
+    if (!m_active) {
+        unlock();
         return;
     }
 
@@ -327,20 +523,44 @@ void OtaUpdater::handleOtaChunk(const PetBotFrameHeader& header, const uint8_t* 
     const uint8_t* rawBytes = payload + sizeof(OtaChunkHeader);
     const size_t rawBytesLen = len - sizeof(OtaChunkHeader);
 
-    // 1. Verify transferId and chunkIndex
+    // 1. Verify transferId, sequential chunkIndex, and byte bounds
     if (chunkHdr->transferId != m_transferId) {
-        Serial.printf("[OtaUpdater] Transfer ID mismatch: %u (expected %u)\n", chunkHdr->transferId, m_transferId);
+        const uint32_t expectedId = m_transferId;
+        unlock();
+        Serial.printf("[OtaUpdater] Transfer ID mismatch: %u (expected %u)\n",
+                      static_cast<unsigned>(chunkHdr->transferId), static_cast<unsigned>(expectedId));
+        return;
+    }
+
+    if (chunkHdr->chunkIndex != m_nextExpectedChunk) {
+        const uint32_t tid = m_transferId;
+        const uint32_t nextChunk = m_nextExpectedChunk;
+        const uint8_t pct = m_progressPct;
+        unlock();
+        Serial.printf("[OtaUpdater] Out-of-order chunk %u (expected %u). Requesting retry.\n",
+                      static_cast<unsigned>(chunkHdr->chunkIndex), static_cast<unsigned>(nextChunk));
+        sendAck(tid, nextChunk, pct, OtaAckStatus::CrcRetry, header.seqId);
+        return;
+    }
+
+    if (rawBytesLen == 0 || rawBytesLen > (m_totalBytes - m_writtenBytes)) {
+        unlock();
+        abortUpdate(OtaAckStatus::FlashError, "OTA chunk length violates totalBytes bound", header.seqId);
         return;
     }
 
     // 2. Verify IEEE 802.3 CRC32 of raw chunk payload
     const uint32_t computedCrc = petbot_crc32(rawBytes, rawBytesLen);
     if (computedCrc != chunkHdr->chunkCrc32) {
+        const uint32_t tid = m_transferId;
+        const uint32_t nextChunk = m_nextExpectedChunk;
+        const uint8_t pct = m_progressPct;
+        unlock();
         Serial.printf("[OtaUpdater] CRC32 mismatch on chunk %u (got 0x%08lx, expected 0x%08lx). Requesting retry.\n",
-                      chunkHdr->chunkIndex,
+                      static_cast<unsigned>(chunkHdr->chunkIndex),
                       static_cast<unsigned long>(computedCrc),
                       static_cast<unsigned long>(chunkHdr->chunkCrc32));
-        sendAck(m_transferId, m_nextExpectedChunk, m_progressPct, OtaAckStatus::CrcRetry, header.seqId);
+        sendAck(tid, nextChunk, pct, OtaAckStatus::CrcRetry, header.seqId);
         return;
     }
 
@@ -348,52 +568,71 @@ void OtaUpdater::handleOtaChunk(const PetBotFrameHeader& header, const uint8_t* 
     // 3. Stream chunk into hardware flash partition
     const esp_err_t writeErr = esp_ota_write(m_otaHandle, rawBytes, rawBytesLen);
     if (writeErr != ESP_OK) {
-        Serial.printf("[OtaUpdater] esp_ota_write error on chunk %u: 0x%x\n", chunkHdr->chunkIndex, writeErr);
+        unlock();
+        Serial.printf("[OtaUpdater] esp_ota_write error on chunk %u: 0x%x\n",
+                      static_cast<unsigned>(chunkHdr->chunkIndex), writeErr);
         abortUpdate(OtaAckStatus::FlashError, "esp_ota_write failed", header.seqId);
         return;
     }
 
     // 4. Update streaming SHA-256 calculation
     mbedtls_sha256_update(&m_shaCtx, rawBytes, rawBytesLen);
+#else
+    if (m_shaInitialized) {
+        m_hostShaCtx.update(rawBytes, rawBytesLen);
+    }
 #endif
 
-    m_writtenBytes += rawBytesLen;
+    m_writtenBytes += static_cast<uint32_t>(rawBytesLen);
     m_nextExpectedChunk = chunkHdr->chunkIndex + 1;
-    m_progressPct = std::min<uint8_t>(100, static_cast<uint8_t>((m_writtenBytes * 100ULL) / m_totalBytes));
+    m_progressPct = std::min<uint8_t>(100, static_cast<uint8_t>((static_cast<uint64_t>(m_writtenBytes) * 100ULL) / m_totalBytes));
 
-    // Update screen progress
-    if (m_progressPage) {
-        m_progressPage->setProgress(m_progressPct, m_version);
-    }
-
-    // 5. Check if final chunk received
+    // Check if final chunk received
     const bool isFinalChunk = (header.flags & static_cast<uint8_t>(FrameFlags::FinalChunk)) != 0 ||
                               m_nextExpectedChunk >= m_totalChunks ||
                               m_writtenBytes >= m_totalBytes;
 
+    const uint32_t tid = m_transferId;
+    const uint32_t nextChunk = m_nextExpectedChunk;
+    const uint8_t pct = m_progressPct;
+    char versionCopy[32]{0};
+    std::strncpy(versionCopy, m_version, sizeof(versionCopy) - 1);
+
     if (isFinalChunk) {
-#ifdef ESP32
-        // Finish SHA-256 verification
+        if (m_writtenBytes != m_totalBytes) {
+            unlock();
+            abortUpdate(OtaAckStatus::FlashError, "OTA incomplete byte count on final chunk", header.seqId);
+            return;
+        }
+
         uint8_t finalSha[32]{0};
+#ifdef ESP32
         mbedtls_sha256_finish(&m_shaCtx, finalSha);
         mbedtls_sha256_free(&m_shaCtx);
+        m_shaInitialized = false;
+#else
+        m_hostShaCtx.finish(finalSha);
+        m_shaInitialized = false;
+#endif
 
         char computedHex[65]{0};
-        for (int i = 0; i < 32; ++i) {
-            std::snprintf(computedHex + (i * 2), 3, "%02x", finalSha[i]);
-        }
+        crypto::toLowerHex(finalSha, sizeof(finalSha), computedHex);
 
         if (std::strcmp(computedHex, m_sha256Hex) != 0) {
             Serial.printf("[OtaUpdater] SHA-256 MISMATCH!\n  Computed: %s\n  Expected: %s\n",
                           computedHex, m_sha256Hex);
+            unlock();
             abortUpdate(OtaAckStatus::FlashError, "Binary SHA-256 mismatch", header.seqId);
             return;
         }
 
+#ifdef ESP32
         // Finalize OTA partition write
         const esp_err_t otaEndErr = esp_ota_end(m_otaHandle);
+        m_otaHandle = 0;
         if (otaEndErr != ESP_OK) {
             Serial.printf("[OtaUpdater] esp_ota_end error: 0x%x\n", otaEndErr);
+            unlock();
             abortUpdate(OtaAckStatus::FlashError, "esp_ota_end failed", header.seqId);
             return;
         }
@@ -402,6 +641,7 @@ void OtaUpdater::handleOtaChunk(const PetBotFrameHeader& header, const uint8_t* 
         const esp_err_t setBootErr = esp_ota_set_boot_partition(m_updatePartition);
         if (setBootErr != ESP_OK) {
             Serial.printf("[OtaUpdater] esp_ota_set_boot_partition error: 0x%x\n", setBootErr);
+            unlock();
             abortUpdate(OtaAckStatus::FlashError, "Failed to set boot partition", header.seqId);
             return;
         }
@@ -409,16 +649,21 @@ void OtaUpdater::handleOtaChunk(const PetBotFrameHeader& header, const uint8_t* 
         Serial.printf("[OtaUpdater] SUCCESS! Firmware v%s flashed and boot partition set to %s.\n",
                       m_version, m_updatePartition->label);
 #else
-        Serial.printf("[OtaUpdater] Host mode: Successfully simulated OTA completion for v%s\n", m_version);
+        Serial.printf("[OtaUpdater] Host mode: Successfully verified and simulated OTA completion for v%s\n", m_version);
 #endif
 
+        m_active = false;
+        unlock();
+
+        if (m_progressPage) {
+            m_progressPage->setProgress(100, versionCopy);
+        }
+
         // 6. Reply with REBOOTING_INTO_NEW_FIRMWARE
-        sendAck(m_transferId, m_nextExpectedChunk, 100, OtaAckStatus::RebootingIntoNewFirmware, header.seqId);
+        sendAck(tid, nextChunk, 100, OtaAckStatus::RebootingIntoNewFirmware, header.seqId);
 
         // 7. Play celebration sound
         hal::AudioHal::instance().playProceduralSound(hal::SoundId::HappyTrill);
-
-        m_active = false;
 
 #ifdef ESP32
         // Schedule reboot in 800ms
@@ -426,8 +671,12 @@ void OtaUpdater::handleOtaChunk(const PetBotFrameHeader& header, const uint8_t* 
         esp_restart();
 #endif
     } else {
+        unlock();
+        if (m_progressPage) {
+            m_progressPage->setProgress(pct, versionCopy);
+        }
         // Send OK Ack for next chunk
-        sendAck(m_transferId, m_nextExpectedChunk, m_progressPct, OtaAckStatus::Ok, header.seqId);
+        sendAck(tid, nextChunk, pct, OtaAckStatus::Ok, header.seqId);
     }
 }
 

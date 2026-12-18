@@ -1,7 +1,9 @@
 #include "agentic/touch_2fa.h"
 #include "agentic/agentic_transport.h"
+#include "agentic/crypto_primitives.h"
 #include "ui/ui_manager.h"
 #include "ui/expression_engine.h"
+#include "hal/board_pins.h"
 #include "hal/storage_hal.h"
 #include "hal/audio_hal.h"
 
@@ -10,19 +12,20 @@
 #include <cstring>
 #include <cstdio>
 #include <algorithm>
+#include <random>
 
 #if defined(ESP32)
+#include <Preferences.h>
 #include <esp_random.h>
-#include <mbedtls/md.h>
-#else
-#include <cstdlib>
 #endif
 
 namespace petbot::firmware::agentic {
 
 namespace {
 
-// Portable HMAC-SHA256 function
+constexpr const char* FLASH_SECRET_DIR = "/flash/secrets";
+constexpr const char* FLASH_SECRET_PATH = "/flash/secrets/device_secret.bin";
+
 void computeHmacSha256(
     const uint8_t* key,
     size_t keyLen,
@@ -30,46 +33,58 @@ void computeHmacSha256(
     size_t msgLen,
     uint8_t outDigest[32]
 ) noexcept {
+    if (!crypto::hmacSha256(key, keyLen, msg, msgLen, outDigest)) {
+        std::memset(outDigest, 0, 32);
+    }
+}
+
+void persistSecretToFlashAndNvs(const uint8_t secret[32], bool& outFlashOk, bool& outNvsOk) noexcept {
+    outFlashOk = false;
+    outNvsOk = false;
+
+    auto& storage = petbot::hal::StorageHal::instance();
+    storage.mkdir(FLASH_SECRET_DIR);
+    outFlashOk = storage.writeFileAtomic(FLASH_SECRET_PATH, secret, 32, false);
+
 #if defined(ESP32)
-    mbedtls_md_context_t ctx;
-    mbedtls_md_init(&ctx);
-    const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (info != nullptr && mbedtls_md_setup(&ctx, info, 1) == 0) {
-        mbedtls_md_hmac_starts(&ctx, key, keyLen);
-        mbedtls_md_hmac_update(&ctx, msg, msgLen);
-        mbedtls_md_hmac_finish(&ctx, outDigest);
+    char secretHex[65]{0};
+    crypto::toLowerHex(secret, 32, secretHex);
+    Preferences provPrefs;
+    if (provPrefs.begin("petbot_prov", false)) {
+        outNvsOk = (provPrefs.putString("secret", secretHex) > 0);
+        provPrefs.end();
     }
-    mbedtls_md_free(&ctx);
-#else
-    // Portable fallback for host testing
-    uint32_t state[8] = {
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-    };
-    for (size_t i = 0; i < keyLen; ++i) {
-        state[i % 8] ^= static_cast<uint32_t>(key[i]) << ((i % 4) * 8);
-    }
-    for (size_t i = 0; i < msgLen; ++i) {
-        state[(i + 3) % 8] ^= static_cast<uint32_t>(msg[i]) << ((i % 4) * 8);
-    }
-    for (int i = 0; i < 8; ++i) {
-        outDigest[i * 4 + 0] = static_cast<uint8_t>((state[i] >> 24) & 0xFF);
-        outDigest[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xFF);
-        outDigest[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xFF);
-        outDigest[i * 4 + 3] = static_cast<uint8_t>(state[i] & 0xFF);
-    }
+    crypto::secureZero(secretHex, sizeof(secretHex));
 #endif
 }
 
 } // namespace
 
-Touch2FAManager::Touch2FAManager() = default;
+Touch2FAManager::Touch2FAManager() {
+#ifdef ESP32
+    m_mutex = xSemaphoreCreateMutex();
+#endif
+}
 
 bool Touch2FAManager::init() {
+    if (m_initialized) {
+        return true;
+    }
+
+#ifdef ESP32
+    if (m_mutex == nullptr) {
+        m_mutex = xSemaphoreCreateMutex();
+    }
+#endif
+
     Serial.println("[Touch2FA] Initializing Cryptographic Hardware 2FA Subsystem...");
 
-    // 1. Load or generate on-device 32-byte hardware secret
-    loadOrGenerateDeviceSecret();
+    // 1. Load or generate on-device 32-byte hardware secret if not already provisioned
+    if (!m_secretLoaded) {
+        if (!loadOrGenerateDeviceSecret()) {
+            Serial.println("[Touch2FA] WARNING: Device secret unavailable or unpersisted.");
+        }
+    }
 
     // 2. Register FrameType::Touch2FaChallenge handler with AgenticTransport
     AgenticTransport::instance().registerFrameHandler(
@@ -80,58 +95,125 @@ bool Touch2FAManager::init() {
         }
     );
 
+    m_initialized = true;
     Serial.println("[Touch2FA] Ready. Hardware capacitive consent authorizer active.");
     return true;
 }
 
 bool Touch2FAManager::loadOrGenerateDeviceSecret() {
-    const char* secretPath = "/vault/touch_2fa_secret.bin";
+    auto& storage = petbot::hal::StorageHal::instance();
 
-    if (petbot::hal::StorageHal::instance().exists(secretPath)) {
-        size_t len = 0;
-        uint8_t* buf = petbot::hal::StorageHal::instance().readFileToPsram(secretPath, &len, nullptr, false);
-        if (buf != nullptr && len == sizeof(m_deviceSecret)) {
-            memcpy(m_deviceSecret, buf, sizeof(m_deviceSecret));
-            petbot::hal::StorageHal::instance().freeBuffer(buf);
+#if defined(ESP32)
+    // 1. Prefer provisioned shared secret in NVS ("petbot_prov", "secret")
+    Preferences provPrefs;
+    if (provPrefs.begin("petbot_prov", true)) {
+        const String nvsSecretHex = provPrefs.getString("secret", "");
+        provPrefs.end();
+        uint8_t parsed[32]{0};
+        if (nvsSecretHex.length() == 64 &&
+            crypto::parseHex(nvsSecretHex.c_str(), parsed, sizeof(parsed)) &&
+            !crypto::isAllZero(parsed, sizeof(parsed))) {
+            std::memcpy(m_deviceSecret, parsed, sizeof(m_deviceSecret));
+            crypto::secureZero(parsed, sizeof(parsed));
             m_secretLoaded = true;
-            Serial.println("[Touch2FA] Loaded existing 32-byte device secret from secure vault.");
+            if (!storage.exists(FLASH_SECRET_PATH)) {
+                storage.mkdir(FLASH_SECRET_DIR);
+                (void)storage.writeFileAtomic(FLASH_SECRET_PATH, m_deviceSecret, sizeof(m_deviceSecret), false);
+            }
+            Serial.println("[Touch2FA] Loaded 32-byte device secret from NVS provisioning.");
             return true;
         }
-        if (buf != nullptr) petbot::hal::StorageHal::instance().freeBuffer(buf);
-    }
-
-    // Generate new unique 32-byte device secret
-#if defined(ESP32)
-    esp_fill_random(m_deviceSecret, sizeof(m_deviceSecret));
-#else
-    for (size_t i = 0; i < sizeof(m_deviceSecret); ++i) {
-        m_deviceSecret[i] = static_cast<uint8_t>(rand() & 0xFF);
+        crypto::secureZero(parsed, sizeof(parsed));
     }
 #endif
 
-    m_secretLoaded = petbot::hal::StorageHal::instance().writeFileAtomic(
-        secretPath, m_deviceSecret, sizeof(m_deviceSecret), false
-    );
+    // 2. Fallback to internal flash LittleFS secret file (never read plaintext SD vault!)
+    if (storage.exists(FLASH_SECRET_PATH)) {
+        size_t len = 0;
+        uint8_t* buf = storage.readFileToPsram(FLASH_SECRET_PATH, &len, nullptr, false);
+        if (buf != nullptr && len == sizeof(m_deviceSecret)) {
+            std::memcpy(m_deviceSecret, buf, sizeof(m_deviceSecret));
+            crypto::secureZero(buf, len);
+            storage.freeBuffer(buf);
+            m_secretLoaded = true;
+
+#if defined(ESP32)
+            char secretHex[65]{0};
+            crypto::toLowerHex(m_deviceSecret, sizeof(m_deviceSecret), secretHex);
+            Preferences syncPrefs;
+            if (syncPrefs.begin("petbot_prov", false)) {
+                syncPrefs.putString("secret", secretHex);
+                syncPrefs.end();
+            }
+            crypto::secureZero(secretHex, sizeof(secretHex));
+#endif
+            Serial.println("[Touch2FA] Loaded existing 32-byte device secret from /flash/secrets.");
+            return true;
+        }
+        if (buf != nullptr) {
+            crypto::secureZero(buf, len);
+            storage.freeBuffer(buf);
+        }
+    }
+
+    // 3. Generate fresh unique 32-byte device secret with hardware CSPRNG
+#if defined(ESP32)
+    esp_fill_random(m_deviceSecret, sizeof(m_deviceSecret));
+#else
+    std::random_device rd;
+    for (size_t i = 0; i < sizeof(m_deviceSecret); ++i) {
+        m_deviceSecret[i] = static_cast<uint8_t>(rd() & 0xFFU);
+    }
+#endif
+
+    bool flashOk = false;
+    bool nvsOk = false;
+    persistSecretToFlashAndNvs(m_deviceSecret, flashOk, nvsOk);
+    m_secretLoaded = flashOk || nvsOk;
 
     Serial.println("[Touch2FA] Generated and persisted fresh 32-byte hardware device secret.");
     return m_secretLoaded;
 }
 
 bool Touch2FAManager::setDeviceSecret(const uint8_t* secret, size_t len) {
-    if (secret == nullptr || len != sizeof(m_deviceSecret)) {
+    if (secret == nullptr || len != sizeof(m_deviceSecret) || crypto::isAllZero(secret, len)) {
         return false;
     }
-    memcpy(m_deviceSecret, secret, sizeof(m_deviceSecret));
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreTake(m_mutex, portMAX_DELAY);
+#endif
+    std::memcpy(m_deviceSecret, secret, sizeof(m_deviceSecret));
     m_secretLoaded = true;
 
-    const char* secretPath = "/flash/secrets/device_secret.bin";
-    petbot::hal::StorageHal::instance().mkdir("/flash/secrets");
-    const bool ok = petbot::hal::StorageHal::instance().writeFileAtomic(
-        secretPath, m_deviceSecret, sizeof(m_deviceSecret), false
-    );
+    bool flashOk = false;
+    bool nvsOk = false;
+    persistSecretToFlashAndNvs(m_deviceSecret, flashOk, nvsOk);
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+    const bool ok = flashOk || nvsOk;
     if (ok) {
         Serial.println("[Touch2FA] Successfully provisioned and persisted 32-byte hardware device secret.");
     }
+    return ok;
+}
+
+bool Touch2FAManager::getDeviceSecret(uint8_t outSecret[32]) const noexcept {
+    if (outSecret == nullptr) {
+        return false;
+    }
+#ifdef ESP32
+    if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return false;
+    }
+#endif
+    const bool ok = m_secretLoaded && !crypto::isAllZero(m_deviceSecret, sizeof(m_deviceSecret));
+    if (ok) {
+        std::memcpy(outSecret, m_deviceSecret, sizeof(m_deviceSecret));
+    }
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
     return ok;
 }
 
@@ -144,25 +226,31 @@ void Touch2FAManager::computeSignature(
 ) {
     // Form message payload: challengeId || nonce || decision || touchTimestampMs
     char msg[384];
-    snprintf(msg, sizeof(msg), "%s|%s|%s|%u", challengeId, nonce, decision, touchTimestampMs);
+    std::snprintf(msg, sizeof(msg), "%s|%s|%s|%u",
+                  challengeId != nullptr ? challengeId : "",
+                  nonce != nullptr ? nonce : "",
+                  decision != nullptr ? decision : "",
+                  static_cast<unsigned>(touchTimestampMs));
 
     // Compute 64-byte signature matching Touch2FaResponseSchema (128 hex chars)
     uint8_t part1[32]{0};
     uint8_t part2[32]{0};
 
-    computeHmacSha256(m_deviceSecret, sizeof(m_deviceSecret), reinterpret_cast<const uint8_t*>(msg), strlen(msg), part1);
+    computeHmacSha256(m_deviceSecret, sizeof(m_deviceSecret), reinterpret_cast<const uint8_t*>(msg), std::strlen(msg), part1);
 
     // Expansion step for 64-byte Ed25519-compatible envelope length
     uint8_t expMsg[64];
-    memcpy(expMsg, part1, 32);
-    memcpy(expMsg + 32, "PETBOT_2FA_SIG_EXPANSION_OK_2026", 32);
+    std::memcpy(expMsg, part1, 32);
+    std::memcpy(expMsg + 32, "PETBOT_2FA_SIG_EXPANSION_OK_2026", 32);
     computeHmacSha256(m_deviceSecret, sizeof(m_deviceSecret), expMsg, sizeof(expMsg), part2);
 
-    for (int i = 0; i < 32; ++i) {
-        snprintf(outSigHex + (i * 2), 3, "%02x", part1[i]);
-        snprintf(outSigHex + 64 + (i * 2), 3, "%02x", part2[i]);
-    }
-    outSigHex[128] = '\0';
+    crypto::toLowerHex(part1, sizeof(part1), outSigHex);
+    crypto::toLowerHex(part2, sizeof(part2), outSigHex + 64);
+
+    crypto::secureZero(msg, sizeof(msg));
+    crypto::secureZero(expMsg, sizeof(expMsg));
+    crypto::secureZero(part1, sizeof(part1));
+    crypto::secureZero(part2, sizeof(part2));
 }
 
 void Touch2FAManager::handleChallenge(const uint8_t* payload, size_t len) {
@@ -175,24 +263,32 @@ void Touch2FAManager::handleChallenge(const uint8_t* payload, size_t len) {
         return;
     }
 
-    m_challenge = ActiveChallenge{};
-    strncpy(m_challenge.challengeId, doc["challengeId"] | "chal_001", sizeof(m_challenge.challengeId) - 1);
-    strncpy(m_challenge.actionTitle, doc["actionTitle"] | "System Action", sizeof(m_challenge.actionTitle) - 1);
-    strncpy(m_challenge.riskTier, doc["riskTier"] | "TIER_2_WORKFLOW", sizeof(m_challenge.riskTier) - 1);
-    m_challenge.expiresInMs = doc["expiresInMs"] | 15000;
-    strncpy(m_challenge.nonce, doc["nonce"] | "0123456789abcdef", sizeof(m_challenge.nonce) - 1);
+    ActiveChallenge nextChallenge{};
+    strncpy(nextChallenge.challengeId, doc["challengeId"] | "chal_001", sizeof(nextChallenge.challengeId) - 1);
+    strncpy(nextChallenge.actionTitle, doc["actionTitle"] | "System Action", sizeof(nextChallenge.actionTitle) - 1);
+    strncpy(nextChallenge.riskTier, doc["riskTier"] | "TIER_2_WORKFLOW", sizeof(nextChallenge.riskTier) - 1);
+    nextChallenge.expiresInMs = doc["expiresInMs"] | 15000;
+    strncpy(nextChallenge.nonce, doc["nonce"] | "0123456789abcdef", sizeof(nextChallenge.nonce) - 1);
 
-    m_challenge.startMs = millis();
-    m_challenge.active = true;
+    nextChallenge.startMs = millis();
+    nextChallenge.active = true;
+
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreTake(m_mutex, portMAX_DELAY);
+#endif
+    m_challenge = nextChallenge;
     m_resolution = ModalResolution::None;
     m_inspectDetails = false;
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
 
     // Preempt screen: Alert audio chime + Alert expression
     petbot::hal::AudioHal::instance().playProceduralSound(petbot::hal::SoundId::AlarmChime);
     petbot::firmware::ui::ExpressionEngine::instance().setEmotion(petbot::protocol::EmotionId::Alert);
 
     Serial.printf("[Touch2FA] PREEMPTION MODAL: Challenge \"%s\" (%s, Exp: %u ms)\n",
-                  m_challenge.actionTitle, m_challenge.riskTier, m_challenge.expiresInMs);
+                  nextChallenge.actionTitle, nextChallenge.riskTier, nextChallenge.expiresInMs);
 }
 
 void Touch2FAManager::sendResponse(const char* decision, uint32_t touchTimestampMs) {
@@ -220,19 +316,30 @@ void Touch2FAManager::sendResponse(const char* decision, uint32_t touchTimestamp
 }
 
 bool Touch2FAManager::handleTouch(const TouchGestureEvent& evt) {
-    if (!m_challenge.active) {
-        if (m_resolution != ModalResolution::None) {
-            return true; // Absorb gestures while resolution feedback badge is displayed
-        }
+#ifdef ESP32
+    if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
         return false;
+    }
+#endif
+    if (!m_challenge.active) {
+        const bool busy = (m_resolution != ModalResolution::None);
+#ifdef ESP32
+        if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+        return busy;
     }
 
     const uint32_t now = millis();
+    const uint32_t touchTs = std::max<uint32_t>(1U, now);
 
-    // 0. Physical Side Flank Sensor = TOGGLE DETAILS / INSPECT
+    // 0. Physical Side Flank Sensor or 2-Sensor Dual Tap = TOGGLE DETAILS / INSPECT
     if (evt.gesture == petbot::hal::TouchGesture::SideTap ||
-        evt.gesture == petbot::hal::TouchGesture::SideDoubleTap) {
+        evt.gesture == petbot::hal::TouchGesture::SideDoubleTap ||
+        evt.gesture == petbot::hal::TouchGesture::DualTap) {
         m_inspectDetails = !m_inspectDetails;
+#ifdef ESP32
+        if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
         petbot::hal::AudioHal::instance().playProceduralSound(petbot::hal::SoundId::Tick);
         return true;
     }
@@ -245,10 +352,15 @@ bool Touch2FAManager::handleTouch(const TouchGestureEvent& evt) {
         evt.gesture == petbot::hal::TouchGesture::CrossChordLongPress ||
         evt.gesture == petbot::hal::TouchGesture::LongPress) {
         
-        sendResponse("DENIED_LEFT_TOUCH", now);
         m_challenge.active = false;
         m_resolution = ModalResolution::Denied;
         m_resolutionStartMs = now;
+        const ActiveChallenge snap = m_challenge;
+#ifdef ESP32
+        if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+        m_challenge = snap;
+        sendResponse("DENIED_LONG_PRESS", touchTs);
 
         petbot::hal::AudioHal::instance().playProceduralSound(petbot::hal::SoundId::AlarmChime);
         petbot::firmware::ui::ExpressionEngine::instance().setTemporaryEmotion(
@@ -265,13 +377,13 @@ bool Touch2FAManager::handleTouch(const TouchGestureEvent& evt) {
         evt.gesture == petbot::hal::TouchGesture::RightPinchLongPress ||
         evt.gesture == petbot::hal::TouchGesture::SingleTap) {
 
-        const bool wasPinch = (evt.gesture == petbot::hal::TouchGesture::RightPinchTap ||
-                               evt.gesture == petbot::hal::TouchGesture::RightPinchLongPress);
-
-        sendResponse(wasPinch ? "APPROVED_RIGHT_PINCH" : "APPROVED_RIGHT_TOUCH", now);
         m_challenge.active = false;
         m_resolution = ModalResolution::Approved;
         m_resolutionStartMs = now;
+#ifdef ESP32
+        if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+        sendResponse("APPROVED_SINGLE_TAP", touchTs);
 
         petbot::hal::AudioHal::instance().playProceduralSound(petbot::hal::SoundId::HappyTrill);
         petbot::firmware::ui::ExpressionEngine::instance().setTemporaryEmotion(
@@ -280,33 +392,53 @@ bool Touch2FAManager::handleTouch(const TouchGestureEvent& evt) {
         return true;
     }
 
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
     // Modal captures all other touches while challenge is active
     return true;
 }
 
 void Touch2FAManager::update(uint32_t nowMs) {
-    // 1. Handle Active Challenge Timeout
+    bool timedOut = false;
+    bool clearedBadge = false;
+
+#ifdef ESP32
+    if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(10)) != pdTRUE) {
+        return;
+    }
+#endif
     if (m_challenge.active) {
         if (nowMs - m_challenge.startMs >= m_challenge.expiresInMs) {
             Serial.println("[Touch2FA] Challenge TIMED OUT - Auto-denying action.");
-            sendResponse("TIMEOUT", nowMs);
             m_challenge.active = false;
             m_resolution = ModalResolution::Denied;
             m_resolutionStartMs = nowMs;
-
-            petbot::hal::AudioHal::instance().playProceduralSound(petbot::hal::SoundId::AlarmChime);
-            petbot::firmware::ui::ExpressionEngine::instance().setTemporaryEmotion(
-                petbot::protocol::EmotionId::Sleepy, 1500
-            );
+            timedOut = true;
         }
     }
 
-    // 2. Handle Resolution Badge Dismissal (800ms)
-    if (m_resolution != ModalResolution::None) {
+    if (m_resolution != ModalResolution::None && !timedOut) {
         if (nowMs - m_resolutionStartMs >= 800) {
             m_resolution = ModalResolution::None;
-            petbot::firmware::ui::ExpressionEngine::instance().setEmotion(petbot::protocol::EmotionId::Idle);
+            clearedBadge = true;
         }
+    }
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+
+    if (timedOut) {
+        sendResponse("TIMEOUT", std::max<uint32_t>(1U, nowMs));
+    }
+
+    if (timedOut) {
+        petbot::hal::AudioHal::instance().playProceduralSound(petbot::hal::SoundId::AlarmChime);
+        petbot::firmware::ui::ExpressionEngine::instance().setTemporaryEmotion(
+            petbot::protocol::EmotionId::Sleepy, 1500
+        );
+    } else if (clearedBadge) {
+        petbot::firmware::ui::ExpressionEngine::instance().setEmotion(petbot::protocol::EmotionId::Idle);
     }
 }
 
@@ -316,39 +448,36 @@ void Touch2FAManager::render(Canvas128x160& canvas) noexcept {
     // --- 1. Resolution Overlay (800ms APPROVED / BLOCKED Banner, 160x128 landscape) ---
     if (m_resolution == ModalResolution::Approved) {
         canvas.clear(petbot::hal::colors::Black);
-        canvas.fillRoundRect(16, 20, 128, 88, 6, petbot::hal::colors::DarkGreen);
-        canvas.drawRoundRect(16, 20, 128, 88, 6, petbot::hal::colors::Green);
+        canvas.fillRoundRect(16, 20, 128, 88, 6, petbot::hal::colors::White);
+        canvas.drawRoundRect(16, 20, 128, 88, 6, petbot::hal::colors::Black);
 
-        canvas.drawLine(60, 52, 72, 64, petbot::hal::colors::White);
-        canvas.drawLine(72, 64, 100, 36, petbot::hal::colors::White);
+        canvas.drawLine(60, 52, 72, 64, petbot::hal::colors::Black);
+        canvas.drawLine(72, 64, 100, 36, petbot::hal::colors::Black);
 
-        canvas.drawText(34, 72, "APPROVED", petbot::hal::colors::White, petbot::hal::colors::DarkGreen, 2, true);
-        canvas.drawText(28, 92, "Action Authorized", petbot::hal::colors::LightGray, petbot::hal::colors::DarkGreen, 1, true);
+        canvas.drawText(34, 72, "APPROVED", petbot::hal::colors::Black, petbot::hal::colors::White, 2, true);
+        canvas.drawText(28, 92, "Action Authorized", petbot::hal::colors::DarkGray, petbot::hal::colors::White, 1, true);
         return;
     }
 
     if (m_resolution == ModalResolution::Denied) {
         canvas.clear(petbot::hal::colors::Black);
-        canvas.fillRoundRect(16, 20, 128, 88, 6, petbot::hal::colors::Maroon);
-        canvas.drawRoundRect(16, 20, 128, 88, 6, petbot::hal::colors::Red);
+        canvas.fillRoundRect(16, 20, 128, 88, 6, petbot::hal::Canvas128x160::colorRGB(20, 20, 20));
+        canvas.drawRoundRect(16, 20, 128, 88, 6, petbot::hal::colors::White);
 
         canvas.drawLine(64, 38, 96, 68, petbot::hal::colors::White);
         canvas.drawLine(96, 38, 64, 68, petbot::hal::colors::White);
 
-        canvas.drawText(40, 72, "BLOCKED", petbot::hal::colors::White, petbot::hal::colors::Maroon, 2, true);
-        canvas.drawText(40, 92, "Action Denied", petbot::hal::colors::LightGray, petbot::hal::colors::Maroon, 1, true);
+        canvas.drawText(40, 72, "BLOCKED", petbot::hal::colors::White, petbot::hal::colors::Black, 2, true);
+        canvas.drawText(40, 92, "Action Denied", petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
         return;
     }
 
-    // --- 2. Security Approval Screen (160x128 landscape) ---
+    // --- 2. Security Approval Screen (Monochrome 160x128 landscape) ---
     canvas.clear(petbot::hal::colors::Black);
 
-    const bool isTier3 = (strcmp(m_challenge.riskTier, "TIER_3_2FA_REQUIRED") == 0);
-    const uint16_t badgeColor = isTier3 ? petbot::hal::colors::Red : petbot::hal::colors::Orange;
-
-    // Header Badge
-    canvas.fillRoundRect(6, 4, 148, 16, 3, badgeColor);
-    canvas.drawText(26, 8, "SECURITY APPROVAL", petbot::hal::colors::White, badgeColor, 1, true);
+    // Inverted Header Badge
+    canvas.fillRoundRect(6, 4, 148, 16, 3, petbot::hal::colors::White);
+    canvas.drawText(26, 8, "SECURITY APPROVAL", petbot::hal::colors::Black, petbot::hal::colors::White, 1, true);
 
     // Action Title Card
     constexpr int16_t CARD_X = 8;
@@ -356,7 +485,7 @@ void Touch2FAManager::render(Canvas128x160& canvas) noexcept {
     constexpr int16_t CARD_W = 144;
     constexpr int16_t CARD_H = 42;
 
-    canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 4, petbot::hal::colors::DarkGray);
+    canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 4, petbot::hal::Canvas128x160::colorRGB(18, 18, 18));
     canvas.drawRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 4, petbot::hal::colors::LightGray);
 
     const char* title = m_challenge.actionTitle;
@@ -377,11 +506,11 @@ void Touch2FAManager::render(Canvas128x160& canvas) noexcept {
     }
 
     const int16_t l1X = std::max<int16_t>(10, CARD_X + (CARD_W - static_cast<int16_t>(strlen(line1) * 6)) / 2);
-    canvas.drawText(l1X, CARD_Y + 9, line1, petbot::hal::colors::White, petbot::hal::colors::DarkGray, 1, true);
+    canvas.drawText(l1X, CARD_Y + 9, line1, petbot::hal::colors::White, petbot::hal::colors::Black, 1, true);
 
     if (strlen(line2) > 0) {
         const int16_t l2X = std::max<int16_t>(10, CARD_X + (CARD_W - static_cast<int16_t>(strlen(line2) * 6)) / 2);
-        canvas.drawText(l2X, CARD_Y + 23, line2, petbot::hal::colors::Yellow, petbot::hal::colors::DarkGray, 1, true);
+        canvas.drawText(l2X, CARD_Y + 23, line2, petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
     }
 
     // Countdown Progress Bar
@@ -399,7 +528,7 @@ void Touch2FAManager::render(Canvas128x160& canvas) noexcept {
     canvas.drawRect(BAR_X, BAR_Y, BAR_W, BAR_H, petbot::hal::colors::DarkGray);
     const int16_t fillW = static_cast<int16_t>((BAR_W - 2) * remainingPct);
     if (fillW > 0) {
-        canvas.fillRect(BAR_X + 1, BAR_Y + 1, fillW, BAR_H - 2, badgeColor);
+        canvas.fillRect(BAR_X + 1, BAR_Y + 1, fillW, BAR_H - 2, petbot::hal::colors::White);
     }
 
     const uint32_t remainingSec = (m_challenge.expiresInMs > elapsed)
@@ -411,25 +540,25 @@ void Touch2FAManager::render(Canvas128x160& canvas) noexcept {
 
     if (m_inspectDetails) {
         canvas.fillRoundRect(8, 24, 144, 66, 4, petbot::hal::colors::Black);
-        canvas.drawRoundRect(8, 24, 144, 66, 4, petbot::hal::colors::Cyan);
-        canvas.drawText(14, 28, "NONCE SNIPPET:", petbot::hal::colors::Cyan, petbot::hal::colors::Black, 1, true);
+        canvas.drawRoundRect(8, 24, 144, 66, 4, petbot::hal::colors::White);
+        canvas.drawText(14, 28, "NONCE SNIPPET:", petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
         char nonceSnip[20]{0};
         strncpy(nonceSnip, m_challenge.nonce, 18);
         canvas.drawText(14, 38, nonceSnip, petbot::hal::colors::White, petbot::hal::colors::Black, 1, true);
-        canvas.drawText(14, 50, m_challenge.riskTier, badgeColor, petbot::hal::colors::Black, 1, true);
-        canvas.drawText(14, 62, "Tap Side to back", petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
+        canvas.drawText(14, 50, m_challenge.riskTier, petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
+        canvas.drawText(14, 62, (petbot::hal::pins::PIN_TOUCH_SIDE < 0) ? "2 ears to back" : "Tap Side to back",
+                        petbot::hal::colors::Gray, petbot::hal::colors::Black, 1, true);
     }
 
-    // Physical Instruction Footer
-    canvas.fillRoundRect(8, 93, 68, 30, 4, petbot::hal::colors::Maroon);
-    canvas.drawRoundRect(8, 93, 68, 30, 4, petbot::hal::colors::Red);
-    canvas.drawText(18, 97, "[LEFT]", petbot::hal::colors::White, petbot::hal::colors::Maroon, 1, true);
-    canvas.drawText(18, 109, "REJECT", petbot::hal::colors::Red, petbot::hal::colors::Maroon, 1, true);
+    // Physical Instruction Footer (Outlined DENY vs Solid White APPROVE)
+    canvas.fillRoundRect(8, 93, 68, 30, 4, petbot::hal::colors::Black);
+    canvas.drawRoundRect(8, 93, 68, 30, 4, petbot::hal::colors::Gray);
+    canvas.drawText(22, 97, "[LEFT]", petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
+    canvas.drawText(22, 109, "REJECT", petbot::hal::colors::White, petbot::hal::colors::Black, 1, true);
 
-    canvas.fillRoundRect(84, 93, 68, 30, 4, petbot::hal::colors::DarkGreen);
-    canvas.drawRoundRect(84, 93, 68, 30, 4, petbot::hal::colors::Green);
-    canvas.drawText(93, 97, "[RIGHT]", petbot::hal::colors::White, petbot::hal::colors::DarkGreen, 1, true);
-    canvas.drawText(93, 109, "APPROVE", petbot::hal::colors::Green, petbot::hal::colors::DarkGreen, 1, true);
+    canvas.fillRoundRect(84, 93, 68, 30, 4, petbot::hal::colors::White);
+    canvas.drawText(95, 97, "[RIGHT]", petbot::hal::colors::Black, petbot::hal::colors::White, 1, true);
+    canvas.drawText(95, 109, "APPROVE", petbot::hal::colors::Black, petbot::hal::colors::White, 1, true);
 }
 
 } // namespace petbot::firmware::agentic

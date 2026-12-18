@@ -1,0 +1,30 @@
+[
+  {
+    "id": "habit-1",
+    "name": "Morning Briefing",
+    "completed": true,
+    "streak": 5,
+    "icon": "calendar"
+  },
+  {
+    "id": "habit-2",
+    "name": "Drink 2.5L Water",
+    "completed": true,
+    "streak": 12,
+    "icon": "droplet"
+  },
+  {
+    "id": "habit-3",
+    "name": "Posture & Screen Break",
+    "completed": false,
+    "streak": 3,
+    "icon": "activity"
+  },
+  {
+    "id": "habit-4",
+    "name": "Deep Code Review",
+    "completed": false,
+    "streak": 7,
+    "icon": "code"
+  }
+]

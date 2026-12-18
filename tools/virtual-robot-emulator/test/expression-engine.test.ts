@@ -277,7 +277,8 @@ describe("60FPS Procedural Pet Expression Engine & Personality FSM", () => {
     const cppContent = fs.readFileSync(expressionEngineCppPath, "utf-8");
 
     expect(cppContent).toContain("getTargetBacklightPct");
-    expect(cppContent).toContain("return 30");
-    expect(cppContent).toContain("return 100");
+    expect(cppContent).toContain("userBrightnessPct_");
+    expect(cppContent).toContain("(base * 30U) / 100U");
+    expect(cppContent).toContain("return base;");
   });
 });

@@ -30,6 +30,10 @@
 #include <freertos/task.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
+#else
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
 #endif
 
 namespace petbot::hal {
@@ -37,15 +41,15 @@ namespace petbot::hal {
 // ============================================================================
 // Gesture Timing Parameters
 // ============================================================================
-inline constexpr uint32_t TOUCH_DEBOUNCE_MS         = 20;   // 200Hz debounce filter (20ms)
-inline constexpr uint32_t TOUCH_TAP_MIN_MS          = 25;   // Minimum tap duration
-inline constexpr uint32_t TOUCH_TAP_MAX_MS          = 350;  // Maximum tap duration
-inline constexpr uint32_t TOUCH_DOUBLE_TAP_GAP_MS   = 240;  // Quiet window / maximum double-tap gap
-inline constexpr uint32_t TOUCH_LONG_PRESS_MS       = 650;  // Continuous hold threshold
-inline constexpr uint32_t TOUCH_PETTING_WINDOW_MS   = 1400; // Rolling window for petting detection
-inline constexpr uint8_t  TOUCH_PETTING_MIN_TAPS    = 4;    // Taps required within petting window
-inline constexpr uint32_t TOUCH_SWIPE_MAX_GAP_MS    = 320;  // Max delta between Left & Right for directional swipe
-inline constexpr uint32_t TOUCH_DUAL_CHORD_WINDOW_MS = 140; // Max delta to qualify as simultaneous dual tap
+inline constexpr uint32_t TOUCH_DEBOUNCE_MS          = 30;   // Debounce filter (30ms)
+inline constexpr uint32_t TOUCH_TAP_MIN_MS           = 30;   // Minimum tap duration
+inline constexpr uint32_t TOUCH_TAP_MAX_MS           = 480;  // Maximum tap duration (no dead zone before LongPress)
+inline constexpr uint32_t TOUCH_DOUBLE_TAP_GAP_MS    = 210;  // Quiet window / maximum double-tap gap
+inline constexpr uint32_t TOUCH_LONG_PRESS_MS        = 520;  // Continuous hold threshold
+inline constexpr uint32_t TOUCH_PETTING_WINDOW_MS    = 1100; // Rolling window for petting detection
+inline constexpr uint8_t  TOUCH_PETTING_MIN_TAPS     = 4;    // Taps required within petting window
+inline constexpr uint32_t TOUCH_SWIPE_MAX_GAP_MS     = 240;  // Max delta between Left & Right for directional swipe
+inline constexpr uint32_t TOUCH_DUAL_CHORD_WINDOW_MS = 110;  // Max delta to qualify as simultaneous dual tap
 
 // ============================================================================
 // Gesture Classifications (Single, Directional, and Dual-Touch Chords)
@@ -339,6 +343,20 @@ private:
         bool isLeft = false,
         bool isRight = false,
         bool isSide = false
+    ) noexcept;
+
+    void recordAndClassifyTap(
+        uint32_t* tapHistory,
+        size_t& tapHistoryCount,
+        uint32_t& releaseTimeMs,
+        SensorFsmState& fsmState,
+        uint32_t nowMs,
+        uint16_t tapDurationMs,
+        TouchGesture doubleGesture,
+        TouchGesture pettingGesture,
+        bool isLeft,
+        bool isRight,
+        bool isSide
     ) noexcept;
 
     bool isInitialized_{false};

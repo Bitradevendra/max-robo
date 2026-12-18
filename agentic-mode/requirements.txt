@@ -1,0 +1,101 @@
+# Core Brain + Voice + Agentic Mode Dependencies (Python 3.12, Linux & Windows 11)
+hermes-agent==0.19.0
+faster-whisper==1.2.1
+kokoro-onnx==0.6.1
+silero-vad==6.3
+sounddevice==0.5.6
+numpy==2.5.5
+websockets==15.0.1
+msgpack==1.2.4
+python-dotenv==1.2.2
+pytest==9.2.0
+
+# Runtime backends & CUDA 12 libraries for faster-whisper (ctranslate2)
+ctranslate2==4.9.1
+onnxruntime==1.32.0
+torch==2.15.0
+nvidia-cublas-cu12==12.9.3.13; sys_platform == "linux" or sys_platform == "win32"
+nvidia-cudnn-cu12==9.28.1.4; sys_platform == "linux" or sys_platform == "win32"
+nvidia-cuda-nvrtc-cu12==12.9.86; sys_platform == "linux" or sys_platform == "win32"
+
+# Supporting pinned packages from .venv
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+attrs==26.1.0
+av==19.0.2
+certifi==2026.5.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+click==8.5.1
+cloudpickle==3.1.3
+croniter==6.0.0
+cryptography==46.0.7
+distro==1.9.0
+dlinfo==2.0.0
+espeakng-loader==0.2.4
+fastapi==0.165.0
+filelock==4.3.2
+fire==0.7.1
+flatbuffers==25.12.19
+fsspec==2026.9.0
+h11==0.16.0
+hf-xet==1.8.0
+httpcore==1.0.9
+httptools==0.9.0
+httpx==0.28.1
+huggingface_hub==2.5.0
+idna==3.20
+iniconfig==2.3.1
+Jinja2==3.1.6
+jiter==0.19.0
+joblib==1.6.0
+Markdown==3.10.2
+markdown-it-py==4.3.0
+MarkupSafe==3.0.4
+mdurl==0.1.2
+mpmath==1.3.0
+networkx==3.7
+openai==2.24.0
+opentelemetry-api==1.45.2
+packaging==26.0
+pathspec==1.1.1
+phonemizer==3.6.0
+pillow==12.2.0
+pluggy==1.7.0
+prompt_toolkit==3.0.52
+protobuf==7.36.2
+psutil==7.2.2
+ptyprocess==0.7.0; sys_platform != "win32"
+pywinpty>=2.0.0,<3; sys_platform == "win32"
+pycparser==3.12
+pydantic==2.13.4
+pydantic_core==2.46.4
+Pygments==2.21.0
+PyJWT==2.13.0
+python-dateutil==4.0.0
+python-multipart==0.0.34
+pytz==2026.6
+PyYAML==6.0.3
+requests==2.33.0
+rich==14.3.3
+ruamel.yaml==0.18.17
+ruamel.yaml.clib==0.2.15
+setuptools==84.2.1
+sniffio==1.3.1
+socksio==1.0.0
+starlette==1.10.0
+sympy==1.14.0
+tenacity==9.1.4
+termcolor==3.3.0
+tokenizers==0.23.3
+tqdm==4.70.1
+truststore==0.10.5
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+tzdata==2026.6
+urllib3==2.8.0
+uvicorn==0.55.0
+uvloop==0.23.0; sys_platform != "win32"
+watchfiles==1.3.0
+wcwidth==0.9.5

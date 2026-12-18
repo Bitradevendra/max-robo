@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "petbot_protocol.h"
+#include "agentic/crypto_primitives.h"
 #include "apps/app_page.h"
 #include "hal/psram_allocator.h"
 #include "hal/display_hal.h"
@@ -104,6 +105,22 @@ public:
     bool init();
 
     /**
+     * Configure or clear an in-memory trusted Ed25519 public key (64 hex chars).
+     * Overrides NVS / compile-time key; passing nullptr or "" clears the runtime key.
+     */
+    bool setTrustedPublicKeyHex(const char* pubKeyHex) noexcept;
+
+    /**
+     * Verify manifest Ed25519 signature over UTF-8 payload "{version}:{totalBytes}:{sha256Hex}".
+     */
+    [[nodiscard]] bool verifyManifestSignature(
+        const char* version,
+        uint32_t totalBytes,
+        const char* sha256Hex,
+        const char* signatureHex
+    ) const noexcept;
+
+    /**
      * Inbound Protocol Frame Handlers
      */
     void handleOtaStart(const PetBotFrameHeader& header, const uint8_t* payload, size_t len);
@@ -129,6 +146,7 @@ private:
     OtaUpdater();
     ~OtaUpdater();
 
+    [[nodiscard]] bool loadTrustedPublicKey(uint8_t outPk[32]) const noexcept;
     void sendAck(uint32_t transferId, uint32_t nextExpectedChunk, uint8_t progressPct, OtaAckStatus status, uint16_t seqId = 0);
     void abortUpdate(OtaAckStatus status, const char* reason, uint16_t seqId = 0);
 
@@ -137,9 +155,15 @@ private:
     const esp_partition_t* m_updatePartition{nullptr};
     mbedtls_sha256_context m_shaCtx{};
     mutable SemaphoreHandle_t m_mutex{nullptr};
+#else
+    crypto::Sha256 m_hostShaCtx{};
 #endif
 
+    bool m_initialized{false};
+    bool m_shaInitialized{false};
     bool m_active{false};
+    uint8_t m_trustedPubKey[32]{0};
+    bool m_hasRuntimeTrustedPubKey{false};
     uint32_t m_transferId{0};
     char m_version[32]{0};
     uint32_t m_totalBytes{0};

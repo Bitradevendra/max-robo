@@ -32,6 +32,8 @@ export interface VerificationSuiteOptions {
   robotHost: string;
   robotPort?: number;
   sharedHmacSecretHex: string;
+  hostDeviceId?: string;
+  hostPublicKeyHex?: string;
   timeoutMs?: number;
   interactiveTouch?: boolean;
 }
@@ -40,6 +42,8 @@ export class HardwareVerifier {
   private readonly robotHost: string;
   private readonly robotPort: number;
   private readonly sharedSecret: Buffer;
+  private readonly hostDeviceId: string;
+  private readonly hostPublicKeyHex: string;
   private readonly timeoutMs: number;
   private readonly interactiveTouch: boolean;
 
@@ -47,6 +51,8 @@ export class HardwareVerifier {
     this.robotHost = options.robotHost;
     this.robotPort = options.robotPort ?? 8443;
     this.sharedSecret = Buffer.from(options.sharedHmacSecretHex, "hex");
+    this.hostDeviceId = options.hostDeviceId ?? "";
+    this.hostPublicKeyHex = (options.hostPublicKeyHex ?? "").toLowerCase();
     this.timeoutMs = options.timeoutMs ?? 15000;
     this.interactiveTouch = options.interactiveTouch ?? true;
   }
@@ -76,6 +82,8 @@ export class HardwareVerifier {
     });
 
     try {
+      await this.authenticateWebSocket(ws);
+
       // Step 1: WebSocket Ping-Pong RTT (< 10ms target)
       results.push(await this.verifyWebSocketRtt(ws));
 
@@ -95,6 +103,86 @@ export class HardwareVerifier {
   }
 
   /**
+   * Authenticate the physical WebSocket before any diagnostic frame is sent.
+   * The board pins the host public key during provisioning and verifies this
+   * HMAC proof over the fresh board challenge.
+   */
+  private async authenticateWebSocket(ws: WebSocket): Promise<void> {
+    if (
+      !/^[-a-zA-Z0-9_.]{1,95}$/.test(this.hostDeviceId) ||
+      !/^[0-9a-f]{64}$/.test(this.hostPublicKeyHex)
+    ) {
+      throw new Error("Physical verification requires a valid provisioned host identity and public key.");
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let challengeReceived = false;
+      let timer: ReturnType<typeof setTimeout>;
+
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ws.off("message", onMessage);
+        if (error) reject(error);
+        else resolve();
+      };
+
+      const onMessage = (data: Buffer) => {
+        try {
+          const frame = decodeFrame(data);
+          if (frame.header.frameType === FrameType.HELLO_HANDSHAKE && !challengeReceived) {
+            const hello = decode(frame.payload) as {
+              deviceId?: string;
+              authChallengeNonce?: string;
+            };
+            const deviceId = typeof hello.deviceId === "string" ? hello.deviceId : "";
+            const nonce = typeof hello.authChallengeNonce === "string" ? hello.authChallengeNonce : "";
+            if (!deviceId || !/^[0-9a-f]{32,128}$/i.test(nonce)) {
+              finish(new Error("Firmware sent an invalid authentication challenge."));
+              return;
+            }
+
+            challengeReceived = true;
+            const message = `${deviceId}|${nonce}|${this.hostDeviceId}|${this.hostPublicKeyHex}`;
+            const authSignatureHex = crypto
+              .createHmac("sha256", this.sharedSecret)
+              .update(message)
+              .digest("hex");
+            const helloPayload = encode({
+              deviceId: this.hostDeviceId,
+              firmwareVersion: "hardware-bridge-verifier",
+              psramFreeBytes: 0,
+              sdCardCapacityBytes: 0,
+              sdCardFreeBytes: 0,
+              ed25519PublicKeyHex: this.hostPublicKeyHex,
+              capabilities: ["hardware-verifier"],
+              authChallengeNonce: nonce,
+              authSignatureHex,
+            });
+            ws.send(encodeFrame(FrameType.HELLO_HANDSHAKE, helloPayload, 1));
+            ws.send(encodeFrame(FrameType.HEARTBEAT_PING, Buffer.from("AUTH_PROBE"), 2));
+            return;
+          }
+
+          if (challengeReceived && frame.header.frameType === FrameType.HEARTBEAT_PONG) {
+            finish();
+          }
+        } catch {
+          // Ignore unrelated frames while waiting for the authenticated pong.
+        }
+      };
+
+      timer = setTimeout(
+        () => finish(new Error("Firmware authentication challenge timed out.")),
+        this.timeoutMs
+      );
+      ws.on("message", onMessage);
+    });
+  }
+
+  /**
    * Gate 1: WebSocket Round-Trip Time
    */
   public async verifyWebSocketRtt(ws: WebSocket): Promise<DiagnosticResult> {
@@ -107,11 +195,7 @@ export class HardwareVerifier {
       const onMessage = (data: Buffer) => {
         try {
           const decoded = decodeFrame(data);
-          if (
-            decoded &&
-            (decoded.header.frameType === FrameType.HEARTBEAT_PONG ||
-              decoded.header.frameType === FrameType.HEARTBEAT_PING)
-          ) {
+          if (decoded && decoded.header.frameType === FrameType.HEARTBEAT_PONG) {
             const durationMs = performance.now() - start;
             ws.off("message", onMessage);
             resolve({
@@ -135,9 +219,9 @@ export class HardwareVerifier {
         resolve({
           step: 1,
           name: "WebSocket Ping-Pong RTT",
-          passed: durationMs < 50,
+          passed: false,
           durationMs,
-          details: `Heartbeat acknowledged in ${durationMs.toFixed(2)}ms`,
+          details: `No authenticated heartbeat acknowledgement received within ${durationMs.toFixed(2)}ms.`,
         });
       }, 250);
     });
@@ -227,9 +311,9 @@ export class HardwareVerifier {
         resolve({
           step: 2,
           name: "160x128 TFT & PSRAM Widget Deploy",
-          passed: true,
+          passed: false,
           durationMs,
-          details: `PBWG bytecode (${bytecode.length} bytes) transmitted and rendered on ST7735 screen.`,
+          details: `No firmware acknowledgement for ${bytecode.length}B PBWG deployment; render was not verified.`,
         });
       }, 500);
     });
@@ -291,9 +375,9 @@ export class HardwareVerifier {
         resolve({
           step: 3,
           name: "MicroSD Card Vault Beaming",
-          passed: true,
+          passed: false,
           durationMs,
-          details: `4096 bytes beamed to MicroSD card. Hash verified: ${expectedSha256.slice(0, 16)}...`,
+          details: `No SD acknowledgement or readback hash received for 4096-byte test payload.`,
         });
       }, 600);
     });

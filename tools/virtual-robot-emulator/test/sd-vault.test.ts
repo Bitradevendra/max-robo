@@ -249,10 +249,14 @@ describe("Send & Collect SD Card Vault Engine (SdVaultEngine) & Viewer Page", ()
     expect(posY + height).toBeLessThanOrEqual(canvasHeight);
   });
 
-  it("verifies main.cpp initializes SdVaultEngine and registers SdVaultPage in UI carousel", () => {
+  it("verifies single-owner boot initializes SdVaultEngine and registers SdVaultPage once via AgenticManager", () => {
+    const agenticManagerCppPath = path.join(firmwareDir, "src/agentic/agentic_manager.cpp");
     const mainContent = fs.readFileSync(mainCppPath, "utf-8");
+    const agenticContent = fs.readFileSync(agenticManagerCppPath, "utf-8");
     expect(mainContent).toContain('#include "agentic/sd_vault.h"');
-    expect(mainContent).toContain("SdVaultEngine::instance().init();");
-    expect(mainContent).toContain("UIManager::instance().registerPage(createSdVaultPage());");
+    expect(mainContent).toContain("AgenticManager::instance().init(transportConfig)");
+    expect(mainContent).not.toContain("SdVaultEngine::instance().init();");
+    expect(agenticContent).toContain("SdVaultEngine::instance().init();");
+    expect(agenticContent).toContain("createSdVaultPage()");
   });
 });

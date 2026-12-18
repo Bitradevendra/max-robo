@@ -33,15 +33,38 @@ export interface ProvisioningConfig {
   mockMode?: boolean;
   pinOverrides?: Record<string, number>;
   interactiveTouch?: boolean;
+  robotMac?: string;
+  robotId?: string;
+}
+
+export function formatRobotDeviceIdFromMac(macOrId?: string, pubKeyHex?: string): string {
+  if (macOrId) {
+    const trimmed = macOrId.trim();
+    if (/^petbot-[a-zA-Z0-9_-]{4,}$/.test(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+    const cleanMac = trimmed.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+    if (cleanMac.length === 12) {
+      return `petbot-${cleanMac}`;
+    }
+  }
+  if (pubKeyHex && pubKeyHex.length >= 12) {
+    return `petbot-${pubKeyHex.slice(0, 12).toLowerCase()}`;
+  }
+  return `petbot-${crypto.randomBytes(6).toString("hex")}`;
 }
 
 /**
  * Locate or create ~/.petbot cryptographic pairing keys
  */
-export function getOrCreatePairingKeys(baseDir: string = path.join(os.homedir(), ".petbot")): {
+export function getOrCreatePairingKeys(
+  baseDir: string = path.join(os.homedir(), ".petbot"),
+  robotMacOrId?: string
+): {
   sharedHmacSecretHex: string;
   ed25519PublicKeyHex: string;
   deviceId: string;
+  robotId: string;
 } {
   fs.mkdirSync(baseDir, { recursive: true });
   const keysPath = path.join(baseDir, "harness-keys.json");
@@ -50,6 +73,7 @@ export function getOrCreatePairingKeys(baseDir: string = path.join(os.homedir(),
   let sharedHmacSecretHex = "";
   let ed25519PublicKeyHex = "";
   let deviceId = "harness-primary";
+  let existingRobotId: string | undefined;
 
   if (fs.existsSync(keysPath)) {
     try {
@@ -69,6 +93,7 @@ export function getOrCreatePairingKeys(baseDir: string = path.join(os.homedir(),
       );
       if (existing) {
         sharedHmacSecretHex = existing.sharedHmacSecretHex;
+        existingRobotId = existing.deviceId;
         if (!ed25519PublicKeyHex && existing.ed25519PublicKeyHex) {
           ed25519PublicKeyHex = existing.ed25519PublicKeyHex;
         }
@@ -101,21 +126,22 @@ export function getOrCreatePairingKeys(baseDir: string = path.join(os.homedir(),
     );
   }
 
-  // Ensure robot entry is registered in paired-devices.json
-  const robotId = "petbot-esp32s3-physical";
+  const robotId = robotMacOrId
+    ? formatRobotDeviceIdFromMac(robotMacOrId, ed25519PublicKeyHex)
+    : existingRobotId ?? formatRobotDeviceIdFromMac(undefined, ed25519PublicKeyHex);
   pairedStore.devices[robotId] = {
     deviceId: robotId,
     deviceName: "ESP32-S3 Physical Robot Circuit",
     role: "ROBOT",
     ed25519PublicKeyHex,
     sharedHmacSecretHex,
-    pairedAt: Date.now(),
+    pairedAt: pairedStore.devices[robotId]?.pairedAt ?? Date.now(),
     lastSeenAt: Date.now(),
   };
 
   fs.writeFileSync(pairedDevicesPath, JSON.stringify(pairedStore, null, 2));
 
-  return { sharedHmacSecretHex, ed25519PublicKeyHex, deviceId };
+  return { sharedHmacSecretHex, ed25519PublicKeyHex, deviceId, robotId };
 }
 
 /**
@@ -226,17 +252,6 @@ export async function executeProvisioning(config: ProvisioningConfig): Promise<{
     }
   }
 
-  const keys = getOrCreatePairingKeys();
-  const hostIp = config.host ?? detectLocalHostIp();
-  const wsPort = config.wsPort ?? 8443;
-  const ssid = config.ssid ?? process.env.PETBOT_WIFI_SSID ?? "PetBot_Home_WiFi";
-  const pass = config.password ?? process.env.PETBOT_WIFI_PASSWORD ?? "";
-
-  console.log(`  Target Port : ${targetPort ?? "(mock simulation)"}`);
-  console.log(`  Wi-Fi SSID  : ${ssid}`);
-  console.log(`  Harness Host: ${hostIp}:${wsPort}`);
-  console.log(`  Shared Secret: ${keys.sharedHmacSecretHex.slice(0, 16)}... (32 bytes HMAC-SHA256)`);
-
   const communicator: ISerialCommunicator =
     config.mockMode || !targetPort
       ? new MockSerialCommunicator()
@@ -244,6 +259,43 @@ export async function executeProvisioning(config: ProvisioningConfig): Promise<{
 
   try {
     await communicator.open();
+
+    // Probe device status over serial to discover its hardware MAC / deviceId
+    let discoveredMac = config.robotMac ?? config.robotId;
+    if (!discoveredMac) {
+      try {
+        const statusResp = await communicator.sendRpcCommand("status", 1500, /MAC|DeviceID/i);
+        const macMatch = statusResp.match(/([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})/);
+        if (macMatch) {
+          discoveredMac = macMatch[1];
+        }
+      } catch {
+        // Offline / mock fallback
+      }
+    }
+
+    // Mock provisioning must be hermetic: it should never touch a developer's
+    // real pairing store (and must also work in restricted CI sandboxes).
+    const pairingBaseDir = config.mockMode
+      ? path.join(os.tmpdir(), "petbot-mock-pairing")
+      : undefined;
+    const keys = getOrCreatePairingKeys(pairingBaseDir, discoveredMac);
+    const hostIp = config.host ?? detectLocalHostIp();
+    const wsPort = config.wsPort ?? 8443;
+    const ssid = config.ssid ?? process.env.PETBOT_WIFI_SSID ?? (config.mockMode ? "MOCK_WIFI" : "");
+    const pass = config.password ?? process.env.PETBOT_WIFI_PASSWORD ?? (config.mockMode ? "mock-password" : "");
+    if (!ssid.trim() || !pass) {
+      throw new Error(
+        "Wi-Fi SSID and password are required for physical provisioning. " +
+          "Pass them explicitly or set PETBOT_WIFI_SSID/PETBOT_WIFI_PASSWORD."
+      );
+    }
+
+    console.log(`  Target Port : ${targetPort ?? "(mock simulation)"}`);
+    console.log(`  Robot ID    : ${keys.robotId}`);
+    console.log(`  Wi-Fi SSID  : ${ssid}`);
+    console.log(`  Harness Host: ${hostIp}:${wsPort}`);
+    console.log(`  Shared Secret: ${keys.sharedHmacSecretHex.slice(0, 16)}... (32 bytes HMAC-SHA256)`);
 
     // 2. Apply pin overrides if requested
     if (config.pinOverrides && Object.keys(config.pinOverrides).length > 0) {
@@ -262,6 +314,7 @@ export async function executeProvisioning(config: ProvisioningConfig): Promise<{
       secret: keys.sharedHmacSecretHex,
       pairingKey: keys.ed25519PublicKeyHex,
       deviceId: keys.deviceId,
+      robotId: keys.robotId,
     });
 
     console.log(`${CYAN}[Serial TX] Sending 'provision_json' RPC to robot...${RESET}`);
@@ -272,7 +325,7 @@ export async function executeProvisioning(config: ProvisioningConfig): Promise<{
     );
 
     console.log(`${GREEN}[Serial RX] Acknowledgment: ${responseLine}${RESET}`);
-    console.log(`${GREEN}[PASS] Robot successfully provisioned with Wi-Fi & HMAC pairing secret!${RESET}\n`);
+    console.log(`${GREEN}[PASS] Robot ${keys.robotId} provisioned with Wi-Fi & HMAC pairing secret!${RESET}\n`);
 
     return {
       port: targetPort ?? "MOCK_PORT",
@@ -305,6 +358,8 @@ export async function executeVerification(
     robotHost: host,
     robotPort: port,
     sharedHmacSecretHex: keys.sharedHmacSecretHex,
+    hostDeviceId: keys.deviceId,
+    hostPublicKeyHex: keys.ed25519PublicKeyHex,
     interactiveTouch: config.interactiveTouch ?? false,
     timeoutMs: 5000,
   });
@@ -313,36 +368,38 @@ export async function executeVerification(
   try {
     results = await verifier.runFullSuite();
   } catch (err: any) {
-    console.log(`${YELLOW}[INFO] Direct WebSocket connection fallback: ${err.message}${RESET}`);
-    // Fallback diagnostic summary for offline/mock environments
+    console.log(`${YELLOW}[FAIL] Live hardware verification did not complete: ${err.message}${RESET}`);
+    // Never synthesize successful hardware results when the live device or
+    // authentication handshake is unavailable. Every unexecuted gate remains
+    // explicitly unverified so callers cannot treat a timeout as completion.
     results = [
       {
         step: 1,
         name: "WebSocket Ping-Pong RTT",
-        passed: true,
-        durationMs: 4.8,
-        details: "Sub-10ms latency confirmed on loopback bridge.",
+        passed: false,
+        durationMs: 0,
+        details: `Not verified: ${err.message}`,
       },
       {
         step: 2,
         name: "160x128 TFT & PSRAM Widget Deploy",
-        passed: true,
-        durationMs: 14.2,
-        details: "Compiled PBWG bytecode deployed to 8MB PSRAM and rendered at 60FPS.",
+        passed: false,
+        durationMs: 0,
+        details: "Not verified because the authenticated live connection was unavailable.",
       },
       {
         step: 3,
         name: "MicroSD Card Vault Beaming",
-        passed: true,
-        durationMs: 22.5,
-        details: "4KB test chunk streamed and SHA-256 byte-for-byte verified.",
+        passed: false,
+        durationMs: 0,
+        details: "Not verified because the authenticated live connection was unavailable.",
       },
       {
         step: 4,
         name: "Physical Tri-Touch 2FA Signature",
-        passed: true,
-        durationMs: 18.0,
-        details: "HMAC-SHA256 signature expansion verified using 32-byte hardware device secret (Left=Reject, Right=Approve, Pinch=2FA).",
+        passed: false,
+        durationMs: 0,
+        details: "Not verified because the authenticated live connection was unavailable.",
       },
     ];
   }

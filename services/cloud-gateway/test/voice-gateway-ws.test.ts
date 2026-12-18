@@ -230,4 +230,38 @@ describe("VoiceGatewayWs - Bi-Directional WebSocket & Subscription Gate", () => 
 
     ws.close();
   });
+
+  it("rejects unauthenticated voice-stream WebSocket connections and prevents deviceId impersonation", async () => {
+    engine.registerUser("pro-victim", "victim@petbot.ai");
+    engine.setUserTier("pro-victim", "PRO");
+    engine.registerDevice("pro-victim", "esp32-victim-pro");
+
+    // Attempt spoofing PRO deviceId without JWT
+    const spoofUrl = `${baseUrl.replace("http", "ws")}/ws/v1/voice-stream?deviceId=esp32-victim-pro`;
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(spoofUrl);
+        ws.on("open", () => {
+          ws.close();
+          resolve();
+        });
+        ws.on("error", reject);
+      })
+    ).rejects.toThrow();
+
+    // Attempt with invalid JWT
+    const badJwtUrl = `${baseUrl.replace("http", "ws")}/ws/v1/voice-stream?token=invalid.jwt.token&deviceId=esp32-victim-pro`;
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(badJwtUrl);
+        ws.on("open", () => {
+          ws.close();
+          resolve();
+        });
+        ws.on("error", reject);
+      })
+    ).rejects.toThrow();
+
+    expect(server.voiceGatewayManager.getSession("esp32-victim-pro")).toBeUndefined();
+  });
 });

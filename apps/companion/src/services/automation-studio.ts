@@ -9,6 +9,10 @@ import {
 } from "@petbot/widget-schema";
 import { robotConnection } from "./robot-connection.js";
 import { webAudioSynth } from "./web-audio-synth.js";
+import { mobilePartnerBridge } from "../mobile-harness/mobile-partner-bridge.js";
+import { generateRawGeminiText, getSavedAiApiKey } from "./gemini-voice-client.js";
+
+const HOSTED_AUTOMATIONS_STORAGE_KEY = "lobo_hosted_automations_v1";
 
 export interface DryRunStepPreview {
   readonly stepNumber: number;
@@ -65,10 +69,61 @@ export class AutomationStudioService {
     return AutomationStudioService.instance;
   }
 
+  public listSavedAutomations(): HostedAutomationPackage[] {
+    try {
+      if (typeof localStorage === "undefined") return [];
+      const raw = localStorage.getItem(HOSTED_AUTOMATIONS_STORAGE_KEY);
+      if (!raw) return [];
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public saveAutomationLocally(pkg: HostedAutomationPackage): void {
+    try {
+      if (typeof localStorage === "undefined") return;
+      const existing = this.listSavedAutomations().filter((a) => a.id !== pkg.id);
+      localStorage.setItem(
+        HOSTED_AUTOMATIONS_STORAGE_KEY,
+        JSON.stringify([pkg, ...existing].slice(0, 25))
+      );
+    } catch {}
+  }
+
   /**
-   * Compiles natural language input into a complete, verified HostedAutomationPackage.
+   * Compiles natural language input into a HostedAutomationPackage (real Gemini planner when configured, else clean verified tool mapping).
    */
   public async compilePromptToAutomation(userPrompt: string): Promise<HostedAutomationPackage> {
+    const apiKey = getSavedAiApiKey();
+    if (apiKey) {
+      const sys = [
+        "Compile user request into a compact valid JSON HostedAutomationPackage (version=1).",
+        "ONLY use real existing tools:",
+        "- DESKTOP_TOOL: file_search, file_read, file_list_dir, sys_inspect_processes, os_organize_downloads, os_dnd_toggle, os_media_control, os_notification, script_run",
+        "- MOBILE_TOOL: mobile_get_unread_notifications, mobile_reply_notification, mobile_set_timer, mobile_set_alarm, mobile_set_ringer, mobile_open_app, mobile_toggle_flashlight",
+        "- AI_TRANSFORM: SUMMARIZE, EXTRACT_ACTION_ITEMS, DRAFT_REPLY",
+        "- ROBOT_ACTION: SHOW_ALERT_CARD, PLAY_SOUND, SAVE_VAULT_FILE",
+        "Return strict JSON matching triggers, steps, robotCardPreview.",
+      ].join("\n");
+      try {
+        const rawJson = await generateRawGeminiText(userPrompt, sys, apiKey, true);
+        if (rawJson) {
+          const parsedObj = JSON.parse(rawJson.replace(/^```json\s*|```$/g, "").trim());
+          parsedObj.id = parsedObj.id || `auto_${Date.now()}`;
+          parsedObj.createdAt = parsedObj.createdAt || Date.now();
+          parsedObj.updatedAt = Date.now();
+          parsedObj.version = 1;
+          parsedObj.enabled = parsedObj.enabled ?? true;
+          const validated = HostedAutomationPackageSchema.safeParse(parsedObj);
+          if (validated.success) {
+            return validated.data;
+          }
+        }
+      } catch {}
+    }
+
     const lower = userPrompt.toLowerCase();
     const id = `auto_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
 
@@ -99,7 +154,7 @@ export class AutomationStudioService {
       triggers.push({
         type: "VOICE_PHRASE",
         voiceShortcut,
-        activationPhrases: [voiceShortcut, `hey petbot ${voiceShortcut}`],
+        activationPhrases: [voiceShortcut, `hey lobo ${voiceShortcut}`],
       });
     }
 
@@ -137,30 +192,44 @@ export class AutomationStudioService {
     const steps: AutomationStep[] = [];
     let stepCount = 1;
 
-    // Step 1: Input / Inspection
-    if (lower.includes("slack") || lower.includes("message") || lower.includes("vip") || lower.includes("email") || lower.includes("read")) {
+    // Step 1: Input / Inspection using real HeadlessPartnerToolBus & Mobile tools
+    if (lower.includes("slack") || lower.includes("message") || lower.includes("vip") || lower.includes("notification") || lower.includes("whatsapp") || lower.includes("read")) {
       steps.push({
         stepId: `step_${stepCount++}`,
-        title: "Inspect Unread VIP Messages",
-        plainEnglishDescription: "Reads latest incoming messages from VIP senders without opening apps",
+        title: "Read Unread Phone Notifications",
+        plainEnglishDescription: "Fetches real unread messages via Android Notification Listener",
         payload: {
-          type: "DESKTOP_TOOL",
-          toolName: "desktop_read_file",
-          parameters: { query: "vip_messages" },
-          outputVariableKey: "vipMessages",
+          type: "MOBILE_TOOL",
+          toolName: "mobile_get_unread_notifications",
+          parameters: {},
+          outputVariableKey: "notifications",
         },
         requiresTouch2Fa: false,
-        failPolicy: "CONTINUE_WITH_DEFAULT",
+        failPolicy: "ABORT",
       });
-    } else if (lower.includes("focus") || lower.includes("deep work") || lower.includes("distraction")) {
+    } else if (lower.includes("downloads") || lower.includes("clean") || lower.includes("organize")) {
       steps.push({
         stepId: `step_${stepCount++}`,
-        title: "Engage Focus Shield",
-        plainEnglishDescription: "Suppresses non-urgent desktop notifications and pauses noisy browser tabs",
+        title: "Organize Downloads Folder",
+        plainEnglishDescription: "Sorts PC Downloads into Images, Documents, Archives, Installers, Code",
         payload: {
           type: "DESKTOP_TOOL",
-          toolName: "desktop_system_info",
-          parameters: { muteAudio: true },
+          toolName: "os_organize_downloads",
+          parameters: {},
+          outputVariableKey: "downloadsResult",
+        },
+        requiresTouch2Fa: true,
+        failPolicy: "ABORT",
+      });
+    } else if (lower.includes("focus") || lower.includes("deep work") || lower.includes("distraction") || lower.includes("dnd")) {
+      steps.push({
+        stepId: `step_${stepCount++}`,
+        title: "Enable Do Not Disturb",
+        plainEnglishDescription: "Enables Focus Assist / DND and inspects active system processes",
+        payload: {
+          type: "DESKTOP_TOOL",
+          toolName: "os_dnd_toggle",
+          parameters: { enabled: true },
           outputVariableKey: "focusState",
         },
         requiresTouch2Fa: false,
@@ -169,12 +238,12 @@ export class AutomationStudioService {
     } else {
       steps.push({
         stepId: `step_${stepCount++}`,
-        title: "Check System Environment",
-        plainEnglishDescription: "Gathers system telemetry and active work context in background",
+        title: "Inspect Live System Processes",
+        plainEnglishDescription: "Samples live desktop CPU, RAM, and running processes",
         payload: {
           type: "DESKTOP_TOOL",
-          toolName: "desktop_system_info",
-          parameters: {},
+          toolName: "sys_inspect_processes",
+          parameters: { topN: 8 },
           outputVariableKey: "systemContext",
         },
         requiresTouch2Fa: false,
@@ -258,7 +327,7 @@ export class AutomationStudioService {
         actionType: "SHOW_ALERT_CARD",
         parameters: {
           alertTitle: "ACTIVE BRIEFING",
-          bodyText: "$summaryText",
+          bodyText: "{{summaryText}}",
           soundName,
           emotion: robotEmotion,
         },
@@ -447,12 +516,15 @@ export class AutomationStudioService {
   }
 
   /**
-   * Runs an instant safe dry run simulation.
+   * Runs an honest capability preflight & preview without fabricating real external data.
    */
   public async runDryRunDemo(pkg: HostedAutomationPackage): Promise<AutomationDryRunResult> {
     const stepPreviews: DryRunStepPreview[] = [];
     const startTime = Date.now();
     let highestRisk: "TIER_1_SAFE" | "TIER_2_WORKFLOW" | "TIER_3_2FA_REQUIRED" = "TIER_1_SAFE";
+    const perms = await mobilePartnerBridge.checkPermissions();
+    const hasAi = Boolean(getSavedAiApiKey());
+    const robotOnline = robotConnection.isConnected();
 
     for (let i = 0; i < pkg.steps.length; i++) {
       const step = pkg.steps[i]!;
@@ -460,14 +532,23 @@ export class AutomationStudioService {
       if (is2Fa) highestRisk = "TIER_3_2FA_REQUIRED";
 
       let simulatedOutput = "";
+      const status: "VERIFIED" | "WARNING" | "2FA_REQUIRED" = is2Fa ? "2FA_REQUIRED" : "VERIFIED";
       if (step.payload.type === "DESKTOP_TOOL") {
-        simulatedOutput = "Read 3 unread VIP messages from Sarah, David, and Team Lead.";
+        simulatedOutput = `[PREVIEW] Will execute desktop tool "${step.payload.toolName}" on connected PC harness.`;
       } else if (step.payload.type === "MOBILE_TOOL") {
-        simulatedOutput = "Prepared silent WhatsApp RemoteInput reply in background.";
+        const needsNotif = step.payload.toolName.includes("notification");
+        simulatedOutput =
+          needsNotif && !perms.notificationListener
+            ? `[PREVIEW] Ready to execute "${step.payload.toolName}" (requires Android Notification Access enabled in Settings).`
+            : `[PREVIEW] Ready to execute phone tool "${step.payload.toolName}".`;
       } else if (step.payload.type === "AI_TRANSFORM") {
-        simulatedOutput = "1. PR #142 ready for OTA review.\n2. Board meeting rescheduled to 3 PM.\n3. 60 FPS widget benchmark passed.";
+        simulatedOutput = hasAi
+          ? `[PREVIEW] Will run AI ${step.payload.transformType} on live step output.`
+          : `[PREVIEW] Requires NVIDIA/Gemini API Key or local PC Ollama to run live AI ${step.payload.transformType}.`;
       } else {
-        simulatedOutput = `Displayed High-Contrast Card on 1.8" TFT: "${pkg.robotCardPreview.title}" with ${pkg.robotCardPreview.emotion} eyes.`;
+        simulatedOutput = robotOnline
+          ? `[PREVIEW] Ready on ESP32 1.8" TFT: "${pkg.robotCardPreview.title}".`
+          : `[PREVIEW] Ready for ESP32 1.8" TFT (connect robot over Wi-Fi/BLE to execute live).`;
       }
 
       stepPreviews.push({
@@ -478,7 +559,7 @@ export class AutomationStudioService {
         type: step.payload.type,
         simulatedOutput,
         durationMs: 35,
-        status: is2Fa ? "2FA_REQUIRED" : "VERIFIED",
+        status,
         mockData: {},
       });
     }
@@ -490,9 +571,9 @@ export class AutomationStudioService {
       title: pkg.robotCardPreview.title,
       lines: [
         pkg.name.toUpperCase(),
-        "STATUS: ACTIVE",
-        "Tap screen to run",
-        "Zero-code pipeline ready",
+        robotOnline ? "STATUS: READY" : "STATUS: OFFLINE",
+        `${pkg.steps.length} real steps`,
+        hasAi ? "Cloud AI Ready" : "Standard Tools",
       ],
       petEmotion: pkg.robotCardPreview.emotion,
       accentColorRgb565: pkg.robotCardPreview.accentColorRgb565,
@@ -501,7 +582,7 @@ export class AutomationStudioService {
 
     return {
       success: true,
-      totalDurationMs: Date.now() - startTime + 60,
+      totalDurationMs: Date.now() - startTime + 20,
       stepPreviews,
       overallSummary: generatePlainEnglishPipeline(pkg),
       robotCardPreview: pkg.robotCardPreview,
@@ -511,33 +592,71 @@ export class AutomationStudioService {
   }
 
   /**
-   * Deploys and hosts the automation package on the physical ESP32-S3 and Desktop Harness.
+   * Persists locally, deploys widget bytecode + automation_register RPC to ESP32-S3, and forwards to Desktop Harness when online.
    */
   public async deployAndHostOnRobot(pkg: HostedAutomationPackage): Promise<{
     success: boolean;
     widgetId: string;
     message: string;
   }> {
-    // 1. Compile 128x160 Widget Package for robot
+    this.saveAutomationLocally(pkg);
     const widgetPackage = compileAutomationToWidgetPackage(pkg);
 
-    // 2. Deploy bytecode directly to ESP32-S3 Octal PSRAM/Flash
-    const delivered = await robotConnection.deployWidget(widgetPackage);
-    if (!delivered) {
+    const deliveredWidget = await robotConnection.deployWidget(widgetPackage);
+    if (!deliveredWidget) {
       return {
         success: false,
         widgetId: widgetPackage.manifest.id,
-        message: "Not connected to Lobo. Pair over Wi-Fi or Bluetooth before saving to the device.",
+        message: "Not connected to ESP32 — saved locally on phone. Pair over Wi-Fi/BLE to push to Lobo.",
       };
     }
 
-    // 3. Play friendly celebratory chime
-    webAudioSynth.play("SUCCESS");
+    // Also register native trigger/schedule in ESP32 AutomationHost + Desktop Harness
+    const cronTrig = pkg.triggers.find((t) => t.type === "SCHEDULE_CRON");
+    const touchTrig = pkg.triggers.find((t) => t.type === "ROBOT_TOUCH_GESTURE");
+    let cronHour = 8;
+    let cronMinute = 30;
+    if (cronTrig && cronTrig.type === "SCHEDULE_CRON") {
+      const parts = cronTrig.cronExpression.trim().split(/\s+/);
+      const parsedMin = parseInt(parts[0] ?? "30", 10);
+      const parsedHr = parseInt(parts[1] ?? "8", 10);
+      cronMinute = Math.max(0, Math.min(59, Number.isFinite(parsedMin) ? parsedMin : 30));
+      cronHour = Math.max(0, Math.min(23, Number.isFinite(parsedHr) ? parsedHr : 8));
+    }
+    const regParams = {
+      id: pkg.id,
+      name: pkg.name,
+      description: pkg.description ?? pkg.plainEnglishSummary ?? pkg.name,
+      triggerType: cronTrig && !touchTrig ? 1 : 0,
+      touchGesture:
+        touchTrig && touchTrig.type === "ROBOT_TOUCH_GESTURE"
+          ? touchTrig.gesture === "DOUBLE_TAP"
+            ? 2
+            : touchTrig.gesture === "LONG_PRESS"
+              ? 3
+              : 1
+          : 1,
+      cronHour,
+      cronMinute,
+      runOfflineOnRtc: cronTrig && cronTrig.type === "SCHEDULE_CRON" ? cronTrig.runOfflineOnRtc : true,
+      headerBadge: pkg.robotCardPreview.headerBadge,
+      cardTitle: pkg.robotCardPreview.title,
+      cardSubtitle: pkg.robotCardPreview.subtitle,
+      emotion: pkg.robotCardPreview.emotion,
+      requires2Fa: pkg.steps.some((s) => s.requiresTouch2Fa),
+    };
+    const robotRes = await robotConnection.sendHarnessRpcAndWait("automation_register", regParams, 6000);
+    if (robotConnection.isDesktopHarnessConnected()) {
+      void robotConnection.sendDesktopHarnessRpcAndWait("automation_host_on_robot", { package: pkg }, 8000);
+    }
 
+    webAudioSynth.play("SUCCESS");
     return {
       success: true,
       widgetId: widgetPackage.manifest.id,
-      message: `Saved "${pkg.name}" to your Lobo device.`,
+      message: robotRes.success
+        ? `Saved "${pkg.name}" card + live trigger to Lobo!`
+        : `Saved widget card "${pkg.name}" to Lobo screen (offline cache).`,
     };
   }
 }

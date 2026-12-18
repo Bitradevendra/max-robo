@@ -60,11 +60,11 @@ static TaskHandle_t s_touchPollTaskHandle{nullptr};
 static TaskHandle_t s_storageWorkerTaskHandle{nullptr};
 
 // ============================================================================
-// Core 1 Real-Time UI Render Task (Priority 5, 60Hz via vTaskDelayUntil)
+// Core 1 Real-Time UI Render Task (Priority 5, 30Hz via vTaskDelayUntil)
 // ============================================================================
 void Task_UIRender(void* pvParameters) {
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    constexpr TickType_t xFrequency = pdMS_TO_TICKS(16); // 16.6ms for 60FPS
+    constexpr TickType_t xFrequency = pdMS_TO_TICKS(33); // 33ms for 30Hz
 
     while (true) {
         const uint32_t frameStartUs = micros();
@@ -80,14 +80,14 @@ void Task_UIRender(void* pvParameters) {
         // 3. Dynamic backlight control matching pet attention state
         DisplayHal::instance().setBacklightPct(ExpressionEngine::instance().getTargetBacklightPct());
 
-        // 4. Trigger non-blocking DMA flush
-        DisplayHal::instance().swapAndFlushDMA();
+        // 4. Wait for any in-flight DMA transfer cleanly before swapping & flushing
+        DisplayHal::instance().swapAndFlushDMA(true);
 
         // 5. Calculate frame duration and filter live FPS telemetry
         const uint32_t frameTimeUs = micros() - frameStartUs;
         UIManager::instance().updateTelemetry(frameTimeUs);
 
-        // Deterministic 60Hz loop timing
+        // Deterministic 30Hz loop timing
         vTaskDelayUntil(&xLastWakeTime, xFrequency);
     }
 }
@@ -102,11 +102,17 @@ void Task_TouchPoll(void* pvParameters) {
     while (true) {
         TouchGestureEvent touchEv{};
         if (TouchHal::instance().getNextEvent(touchEv, 0)) {
+            const auto activePage = UIManager::instance().getActivePage();
+            const bool isHomePage = (activePage == nullptr) || (std::strcmp(activePage->getPageId(), "home") == 0);
+
             if (Touch2FAManager::instance().isModalActive()) {
                 // Immediate preemption: physical touch sensors operate as hardware 2FA keys
-                // Left = REJECT, Right = APPROVE, Side = DETAILS, Right Pinch = 2-Step
+                // Left = REJECT, Right = APPROVE, Side = DETAILS, Dual Tap = INSPECT
                 Touch2FAManager::instance().handleTouch(touchEv);
-            } else if (touchEv.gesture == TouchGesture::TripleTap) {
+            } else {
+                AutomationHost::instance().handleTouchGesture(touchEv.gesture);
+
+                if (touchEv.gesture == TouchGesture::TripleTap) {
                 // Triple Tap across all 3 sensors: Global Emergency Stop
                 VoiceStreamer::instance().stopVoiceStream();
                 ExpressionEngine::instance().setEmotion(EmotionId::Alert);
@@ -118,22 +124,18 @@ void Task_TouchPoll(void* pvParameters) {
                 UIManager::instance().showToast("Tri-Touch: Sys Reset", 2000);
                 AudioHal::instance().playProceduralSound(petbot::hal::SoundId::Chirp);
             } else if (touchEv.gesture == TouchGesture::PettingRapid || petbot::hal::isPettingGesture(touchEv.gesture)) {
-                // 2-Sensor Happy Petting (Left / Right / Dual): Pure happy petting, no question mark
-                if (touchEv.gesture == TouchGesture::LeftPetting) {
-                    ExpressionEngine::instance().setTemporaryEmotion(EmotionId::Happy, 1500);
-                    UIManager::instance().showToast("Left Ear Tickle! ^_^", 1500);
-                } else if (touchEv.gesture == TouchGesture::RightPetting) {
-                    ExpressionEngine::instance().setTemporaryEmotion(EmotionId::Happy, 1500);
-                    UIManager::instance().showToast("Right Ear Tickle! ^_^", 1500);
-                } else {
+                if (isHomePage || touchEv.gesture == TouchGesture::DualPetting || touchEv.gesture == TouchGesture::FullBodyGrooming) {
+                    // On Home Pet Face: affectionate petting reaction
                     ExpressionEngine::instance().onPettingGesture();
-                    UIManager::instance().showToast("Happy Petting! <3", 1800);
+                    UIManager::instance().showToast("Happy Petting", 1200);
+                } else {
+                    // On utility widgets: never block fast repeated taps with a petting modal toast
+                    TouchGestureEvent tapFallback = touchEv;
+                    tapFallback.gesture = (touchEv.gesture == TouchGesture::LeftPetting)
+                        ? TouchGesture::LeftTap
+                        : TouchGesture::RightTap;
+                    UIManager::instance().handleTouch(tapFallback);
                 }
-            } else if (touchEv.gesture == TouchGesture::LeftDoubleTap) {
-                // Left Double-Tap: Quick Return to Pet Home Living Face
-                UIManager::instance().navigateToPage("home");
-                AudioHal::instance().playProceduralSound(petbot::hal::SoundId::Chirp);
-                UIManager::instance().showToast("Pet Home", 1200);
             } else if (touchEv.gesture == TouchGesture::DoubleTap ||
                        touchEv.gesture == TouchGesture::SwipeLeftToRight ||
                        touchEv.gesture == TouchGesture::SwipeTopToSide ||
@@ -141,10 +143,11 @@ void Task_TouchPoll(void* pvParameters) {
                        touchEv.gesture == TouchGesture::RightDoubleTap) {
                 // Next Page Navigation
                 UIManager::instance().nextPage();
-            } else if (touchEv.gesture == TouchGesture::SwipeRightToLeft ||
+            } else if (touchEv.gesture == TouchGesture::LeftDoubleTap ||
+                       touchEv.gesture == TouchGesture::SwipeRightToLeft ||
                        touchEv.gesture == TouchGesture::SwipeSideToTop ||
                        touchEv.gesture == TouchGesture::TripleRollCounterClockwise) {
-                // Previous Page Navigation
+                // Previous Page Navigation (symmetric Left Double-Tap <-> Right Double-Tap carousel control)
                 UIManager::instance().prevPage();
             } else if (touchEv.gesture == TouchGesture::SideDoubleTap) {
                 // Side Double-Tap: Configurable Everyday Quick Action (Default: AI Daily Briefing)
@@ -157,61 +160,74 @@ void Task_TouchPoll(void* pvParameters) {
                     AgenticManager::instance().triggerQuickBriefing();
                 }
             } else if (touchEv.gesture == TouchGesture::DualTap) {
-                // Dual Head Tap: Quick Petting & Affection Boost
-                ExpressionEngine::instance().onPettingGesture();
-                AudioHal::instance().playProceduralSound(petbot::hal::SoundId::HappyTrill);
-                UIManager::instance().showToast("Affection Boost! <3", 1500);
-            } else if (touchEv.gesture == TouchGesture::DualLongPress) {
-                // Dual Long-Press (Both Ears held >= 650ms): Night Light / Ambient Sleep Dimmer Toggle
-                static bool s_nightMode = false;
-                s_nightMode = !s_nightMode;
-                if (s_nightMode) {
-                    DisplayHal::instance().setBacklightPct(15);
-                    ExpressionEngine::instance().setEmotion(EmotionId::Sleepy);
-                    AudioHal::instance().playProceduralSound(petbot::hal::SoundId::SleepySigh);
-                    UIManager::instance().showToast("Night Mode (15%)", 2000);
+                if (isHomePage) {
+                    ExpressionEngine::instance().onPettingGesture();
+                    AudioHal::instance().playProceduralSound(petbot::hal::SoundId::HappyTrill);
+                    UIManager::instance().showToast("Affection +1", 1200);
                 } else {
-                    DisplayHal::instance().setBacklightPct(100);
-                    ExpressionEngine::instance().setEmotion(EmotionId::Happy);
+                    // Route DualTap directly to active widget (Pin, Check, Advance Phase, Beam, Toggle)
+                    UIManager::instance().handleTouch(touchEv);
+                }
+            } else if (touchEv.gesture == TouchGesture::DualLongPress) {
+                if (!isHomePage) {
+                    // Both Ears Held from any widget: instant jump back to Pet Home
+                    UIManager::instance().navigateToPage("home");
                     AudioHal::instance().playProceduralSound(petbot::hal::SoundId::Chirp);
-                    UIManager::instance().showToast("Day Mode (100%)", 2000);
+                    UIManager::instance().showToast("Pet Home", 1000);
+                } else {
+                    // On Pet Home: toggle Night Dimmer
+                    static bool s_nightMode = false;
+                    s_nightMode = !s_nightMode;
+                    if (s_nightMode) {
+                        ExpressionEngine::instance().setUserBrightnessPct(15);
+                        DisplayHal::instance().setBacklightPct(15);
+                        ExpressionEngine::instance().setEmotion(EmotionId::Sleepy);
+                        AudioHal::instance().playProceduralSound(petbot::hal::SoundId::SleepySigh);
+                        UIManager::instance().showToast("Night Mode (15%)", 1500);
+                    } else {
+                        ExpressionEngine::instance().setUserBrightnessPct(100);
+                        DisplayHal::instance().setBacklightPct(100);
+                        ExpressionEngine::instance().setEmotion(EmotionId::Happy);
+                        AudioHal::instance().playProceduralSound(petbot::hal::SoundId::Chirp);
+                        UIManager::instance().showToast("Day Mode (100%)", 1500);
+                    }
                 }
             } else if (touchEv.gesture == TouchGesture::SideLongPress) {
-                // Side Flank Long-Press (Natural thumb grip hold): Push-to-Talk AI Voice Assistant
+                // Side Flank Long-Press: Push-to-Talk Voice Assistant
                 VoiceStreamer::instance().toggleVoiceStream();
-                if (VoiceStreamer::instance().isVoiceStreaming()) {
-                    ExpressionEngine::instance().setEmotion(EmotionId::Listening);
-                    AudioHal::instance().playProceduralSound(petbot::hal::SoundId::Tick);
-                    UIManager::instance().showToast("AI Voice: Listening...", 2000);
-                } else {
-                    ExpressionEngine::instance().setEmotion(EmotionId::Speaking);
-                    AudioHal::instance().playProceduralSound(petbot::hal::SoundId::Chirp);
-                    UIManager::instance().showToast("AI Voice: Processing...", 2000);
-                }
             } else if (touchEv.gesture == TouchGesture::RightLongPress) {
-                // Right Ear Long-Press: Instant 25-Min Deep Work Focus / Pomodoro Mode
-                UIManager::instance().navigateToPage("pomodoro");
-                auto pomoPage = std::static_pointer_cast<apps::PomodoroPage>(
-                    UIManager::instance().getPageById("pomodoro")
-                );
-                if (pomoPage) {
-                    pomoPage->startFocus();
+                if (isHomePage) {
+                    // Right Ear Long-Press on Home: Quick 25m Deep Work / Pomodoro shortcut
+                    UIManager::instance().navigateToPage("pomodoro");
+                    auto pomoPage = std::static_pointer_cast<apps::PomodoroPage>(
+                        UIManager::instance().getPageById("pomodoro")
+                    );
+                    if (pomoPage) {
+                        pomoPage->startFocus();
+                    }
+                    ExpressionEngine::instance().setEmotion(EmotionId::Focused);
+                    AudioHal::instance().playProceduralSound(petbot::hal::SoundId::HappyTrill);
+                    UIManager::instance().showToast("Focus 25m ON", 1600);
+                } else {
+                    // Inside widgets: honor "Hold R" widget controls (Pin note, Check habit, Reset timer, Beam file)
+                    UIManager::instance().handleTouch(touchEv);
                 }
-                ExpressionEngine::instance().setEmotion(EmotionId::Focused);
-                AudioHal::instance().playProceduralSound(petbot::hal::SoundId::HappyTrill);
-                UIManager::instance().showToast("Focus Mode: 25m ON", 2500);
             } else if (touchEv.gesture == TouchGesture::LeftLongPress) {
-                // Left Ear Long-Press (2-sensor PTT): Start or Stop AI Voice Listening
-                VoiceStreamer::instance().toggleVoiceStream();
+                if (isHomePage || petbot::hal::pins::PIN_TOUCH_SIDE < 0) {
+                    // 2-sensor hardware or Home screen: Left Ear Long-Press triggers PTT Voice Listening
+                    VoiceStreamer::instance().toggleVoiceStream();
+                } else {
+                    UIManager::instance().handleTouch(touchEv);
+                }
             } else if (touchEv.gesture == TouchGesture::RightPinchTap || touchEv.gesture == TouchGesture::RightPinchLongPress ||
                        touchEv.gesture == TouchGesture::CrossChordTap || touchEv.gesture == TouchGesture::CrossChordLongPress) {
-                // Keep speaker locked at maximum volume on 2-sensor layout
                 AudioHal::instance().setVolumePct(100);
                 UIManager::instance().showToast("Volume: MAX", 1000);
             } else {
                 // LeftTap, RightTap, SideTap, SingleTap: Routed directly to active page
                 UIManager::instance().handleTouch(touchEv);
             }
+            } // end !isModalActive
         }
         vTaskDelayUntil(&xLastWakeTime, xFrequency);
     }
@@ -225,8 +241,8 @@ void Task_StorageWorker(void* pvParameters) {
         // Drain asynchronous file write queue so Flash/SD SPI latency never stalls Core 1 UI
         StorageHal::instance().processAsyncWrites();
 
-        // Audio & network uplink processing strictly isolated to Core 0
-        VoiceStreamer::instance().update(millis());
+        // Drain SoundManager queued audio cues safely on Core 0
+        petbot::firmware::audio::SoundManager::instance().processQueuedSounds();
 
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -428,10 +444,15 @@ void executeCliCommand(const char* cmd) {
         UIManager::instance().showToast("Focus Mode: 25m ON", 2500);
         Serial.println("[CLI] Triggered 25-Min Deep Work Focus Mode.");
     } else if (strcmp(cmd, "memo") == 0) {
-        ExpressionEngine::instance().setEmotion(EmotionId::Curious);
-        AudioHal::instance().playProceduralSound(petbot::hal::SoundId::Tick);
-        UIManager::instance().showToast("Voice Memo: /sd/vault/", 2500);
-        Serial.println("[CLI] Triggered Voice Memo to SD Vault.");
+        if (AgenticTransport::instance().hasActiveLink()) {
+            VoiceStreamer::instance().startVoiceStream();
+            Serial.println("[CLI] Started live voice stream to host.");
+        } else {
+            ExpressionEngine::instance().setEmotion(EmotionId::Curious);
+            AudioHal::instance().playProceduralSound(petbot::hal::SoundId::Tick);
+            UIManager::instance().showToast("Connect Host First", 2000);
+            Serial.println("[CLI] Cannot record voice memo: no active host connection.");
+        }
     } else if (strcmp(cmd, "mute") == 0) {
         const bool muted = !AudioHal::instance().isSpeakerMuted();
         AudioHal::instance().setSpeakerMute(muted);
@@ -481,70 +502,70 @@ void executeCliCommand(const char* cmd) {
         Serial.println("[CLI] Injected simulated Touch 2FA challenge. Tap robot to approve or long-press to deny.");
     } else if (strcmp(cmd, "sim_widget") == 0) {
         JsonDocument doc;
-        doc["widgetId"] = "crypto_ticker";
-        doc["name"] = "Crypto Ticker";
-        doc["version"] = 1;
-        doc["author"] = "PetBot Agent";
-        doc["persistToSd"] = false;
+        JsonObject meta = doc["m"].to<JsonObject>();
+        meta["id"] = "crypto_ticker";
+        meta["name"] = "BTC Ticker";
+        meta["ver"] = "1.0.0";
+        meta["auth"] = "Lobo Studio";
+        meta["icon"] = 1;
+        meta["rate"] = 1000;
+        meta["agent"] = 0;
 
-        JsonArray stateSlots = doc["stateSlots"].to<JsonArray>();
-        JsonObject slot0 = stateSlots.add<JsonObject>();
-        slot0["index"] = 0;
-        slot0["name"] = "btc_price";
-        slot0["type"] = static_cast<uint8_t>(petbot::widget::bytecode::StateVarType::String);
-        slot0["initialValue"] = "$94,250";
+        JsonArray stateSlots = doc["slots"].to<JsonArray>();
+        JsonArray slot0 = stateSlots.add<JsonArray>();
+        slot0.add(0);
+        slot0.add("btc_price");
+        slot0.add(static_cast<uint8_t>(petbot::widget::bytecode::StateVarType::String));
+        slot0.add("$94,250");
+        slot0.add(0);
 
-        JsonObject root = doc["rootNode"].to<JsonObject>();
-        root["type"] = static_cast<uint8_t>(petbot::widget::bytecode::NodeType::Container);
-        root["x"] = 0;
-        root["y"] = 0;
-        root["width"] = 160;
-        root["height"] = 128;
-        root["backgroundColor"] = petbot::hal::colors::White;
-        root["borderColor"] = petbot::hal::colors::DarkGray;
-        root["borderWidth"] = 1;
-        root["cornerRadius"] = 4;
+        JsonObject root = doc["ui"].to<JsonObject>();
+        root["t"] = static_cast<uint8_t>(petbot::widget::bytecode::NodeType::Container);
+        JsonArray rootBounds = root["b"].to<JsonArray>();
+        rootBounds.add(0);
+        rootBounds.add(0);
+        rootBounds.add(160);
+        rootBounds.add(128);
+        root["bg"] = petbot::hal::colors::Black;
+        root["bc"] = petbot::hal::colors::DarkGray;
+        root["r"] = 4;
 
-        JsonArray children = root["children"].to<JsonArray>();
+        JsonArray children = root["ch"].to<JsonArray>();
 
         JsonObject titleNode = children.add<JsonObject>();
-        titleNode["type"] = static_cast<uint8_t>(petbot::widget::bytecode::NodeType::Text);
-        titleNode["x"] = 8;
-        titleNode["y"] = 10;
-        titleNode["width"] = 144;
-        titleNode["height"] = 16;
-        titleNode["color"] = petbot::hal::colors::DarkGray;
-        titleNode["fontSize"] = static_cast<uint8_t>(petbot::widget::bytecode::FontSize::Md);
-        titleNode["align"] = static_cast<uint8_t>(petbot::widget::bytecode::TextAlign::Center);
-        titleNode["text"] = "BTC / USD";
+        titleNode["t"] = static_cast<uint8_t>(petbot::widget::bytecode::NodeType::Text);
+        JsonArray titleB = titleNode["b"].to<JsonArray>();
+        titleB.add(8);
+        titleB.add(10);
+        titleB.add(144);
+        titleB.add(16);
+        titleNode["c"] = petbot::hal::colors::LightGray;
+        titleNode["sz"] = static_cast<uint8_t>(petbot::widget::bytecode::FontSize::Md);
+        titleNode["al"] = static_cast<uint8_t>(petbot::widget::bytecode::TextAlign::Center);
+        titleNode["txt"] = "BTC / USD";
 
         JsonObject priceNode = children.add<JsonObject>();
-        priceNode["type"] = static_cast<uint8_t>(petbot::widget::bytecode::NodeType::Text);
-        priceNode["x"] = 8;
-        priceNode["y"] = 30;
-        priceNode["width"] = 144;
-        priceNode["height"] = 20;
-        priceNode["color"] = petbot::hal::colors::Black;
-        priceNode["fontSize"] = static_cast<uint8_t>(petbot::widget::bytecode::FontSize::Lg);
-        priceNode["align"] = static_cast<uint8_t>(petbot::widget::bytecode::TextAlign::Center);
-        priceNode["text"] = "{{slot0}}";
+        priceNode["t"] = static_cast<uint8_t>(petbot::widget::bytecode::NodeType::Text);
+        JsonArray priceB = priceNode["b"].to<JsonArray>();
+        priceB.add(8);
+        priceB.add(32);
+        priceB.add(144);
+        priceB.add(24);
+        priceNode["c"] = petbot::hal::colors::White;
+        priceNode["sz"] = static_cast<uint8_t>(petbot::widget::bytecode::FontSize::Lg);
+        priceNode["al"] = static_cast<uint8_t>(petbot::widget::bytecode::TextAlign::Center);
+        priceNode["txt"] = "{{slot0}}";
 
         JsonObject sparkNode = children.add<JsonObject>();
-        sparkNode["type"] = static_cast<uint8_t>(petbot::widget::bytecode::NodeType::Sparkline);
-        sparkNode["x"] = 12;
-        sparkNode["y"] = 56;
-        sparkNode["width"] = 88;
-        sparkNode["height"] = 30;
-        sparkNode["color"] = petbot::hal::colors::Black;
-        sparkNode["strokeWidth"] = 2;
-
-        JsonObject petNode = children.add<JsonObject>();
-        petNode["type"] = static_cast<uint8_t>(petbot::widget::bytecode::NodeType::PetExpression);
-        petNode["x"] = 108;
-        petNode["y"] = 56;
-        petNode["width"] = 40;
-        petNode["height"] = 36;
-        petNode["emotion"] = static_cast<uint8_t>(petbot::widget::bytecode::EmotionType::Happy);
+        sparkNode["t"] = static_cast<uint8_t>(petbot::widget::bytecode::NodeType::Sparkline);
+        JsonArray sparkB = sparkNode["b"].to<JsonArray>();
+        sparkB.add(14);
+        sparkB.add(68);
+        sparkB.add(132);
+        sparkB.add(36);
+        sparkNode["c"] = petbot::hal::colors::White;
+        sparkNode["w"] = 2;
+        sparkNode["dataSlot"] = 0;
 
         std::vector<uint8_t> msgpackBytes(measureMsgPack(doc));
         if (!msgpackBytes.empty()) {
@@ -667,7 +688,7 @@ void executeCliCommand(const char* cmd) {
             char name[32]{0};
             int gpio = -1;
             if (sscanf(args, "%31s %d", name, &gpio) == 2) {
-                if (gpio >= 0 && gpio <= 48 && petbot::hal::pins::setPinOverride(name, gpio)) {
+                if (gpio >= -1 && gpio <= 48 && petbot::hal::pins::setPinOverride(name, gpio)) {
                     Serial.printf("[Pins] Pin '%s' successfully set to GPIO %d in NVS namespace \"pins\". Reboot or reinitialize to apply.\n", name, gpio);
                 } else {
                     Serial.printf("[Pins] Invalid pin override request: '%s' -> GPIO %d\n", name, gpio);
@@ -682,7 +703,12 @@ void executeCliCommand(const char* cmd) {
         if (strlen(name) == 0) {
             Serial.println("[Pins] Usage: getpin <name>");
         } else {
-            Serial.printf("[Pins] Queried pin '%s'\n", name);
+            int gpioVal = -1;
+            if (petbot::hal::pins::getPinOverride(name, &gpioVal)) {
+                Serial.printf("[Pins] %s = GPIO %d\n", name, gpioVal);
+            } else {
+                Serial.printf("[Pins] Unknown pin '%s'\n", name);
+            }
         }
     } else if (strncmp(cmd, "provision_json ", 15) == 0 || strncmp(cmd, "provision_json", 14) == 0) {
         const char* jsonStr = cmd + 14;
@@ -696,14 +722,19 @@ void executeCliCommand(const char* cmd) {
             const uint16_t port = doc["port"] | DEFAULT_WS_PORT;
             const char* secretHex = doc["secret"] | doc["sharedSecret"] | "";
             const char* pairingKey = doc["pairingKey"] | "";
+            const bool validHost = (strlen(host) > 0) && (strcasecmp(host, "petbot.local") != 0);
 
             // 1. Store credentials into NVS namespace "petbot_prov"
 #ifdef ESP32
             Preferences provPrefs;
             if (provPrefs.begin("petbot_prov", false)) {
-                if (strlen(ssid) > 0) provPrefs.putString("ssid", ssid);
-                if (strlen(pass) > 0) provPrefs.putString("password", pass);
-                if (strlen(host) > 0) provPrefs.putString("host", host);
+                if (strlen(ssid) > 0) {
+                    provPrefs.putString("ssid", ssid);
+                    provPrefs.putString("password", pass);
+                }
+                if (validHost) {
+                    provPrefs.putString("host", host);
+                }
                 if (port > 0) provPrefs.putUShort("port", port);
                 if (strlen(secretHex) > 0) provPrefs.putString("secret", secretHex);
                 if (strlen(pairingKey) > 0) provPrefs.putString("pairingKey", pairingKey);
@@ -711,30 +742,38 @@ void executeCliCommand(const char* cmd) {
             }
 #endif
 
-            // 2. Configure 32-byte hardware device secret if supplied in 64-character hex
+            // 2. Configure 32-byte hardware device secret if supplied in valid 64-character hex
             bool secretConfigured = false;
-            if (strlen(secretHex) == 64) {
-                uint8_t secretBytes[32]{0};
-                for (size_t b = 0; b < 32; ++b) {
-                    char hexByte[3] = {secretHex[b * 2], secretHex[b * 2 + 1], '\0'};
-                    secretBytes[b] = static_cast<uint8_t>(strtol(hexByte, nullptr, 16));
-                }
-                secretConfigured = Touch2FAManager::instance().setDeviceSecret(secretBytes, 32);
+            uint8_t secretBytes[32]{0};
+            if (petbot::firmware::agentic::crypto::parseHex(secretHex, secretBytes, sizeof(secretBytes))) {
+                secretConfigured = Touch2FAManager::instance().setDeviceSecret(secretBytes, sizeof(secretBytes));
             }
+            petbot::firmware::agentic::crypto::secureZero(secretBytes, sizeof(secretBytes));
 
-            // 3. Output JSON acknowledgment over serial
-            Serial.printf("{\"status\":\"PROVISION_OK\",\"ssid\":\"%s\",\"host\":\"%s\",\"port\":%u,\"secretConfigured\":%s,\"msg\":\"Credentials persisted to NVS namespace 'petbot_prov'. Connecting immediately.\"}\n",
-                          ssid, host, port, secretConfigured ? "true" : "false");
+            // 3. Output properly escaped JSON acknowledgment over serial
+            JsonDocument respDoc;
+            respDoc["status"] = "PROVISION_OK";
+            respDoc["ssid"] = ssid;
+            respDoc["host"] = validHost ? host : "";
+            respDoc["port"] = port;
+            respDoc["secretConfigured"] = secretConfigured;
+            respDoc["msg"] = "Credentials persisted to NVS namespace 'petbot_prov'. Connecting immediately.";
+            serializeJson(respDoc, Serial);
+            Serial.println();
 
             // 4. Initiate Wi-Fi & Outbound Harness connection immediately
             if (strlen(ssid) > 0) {
                 AgenticTransport::instance().connectWifi(ssid, pass);
             }
-            if (strlen(host) > 0) {
+            if (validHost) {
                 AgenticTransport::instance().connectOutbound(host, port, "/ws");
             }
         } else {
-            Serial.printf("{\"status\":\"PROVISION_ERROR\",\"error\":\"JSON parse failed: %s\"}\n", err.c_str());
+            JsonDocument errDoc;
+            errDoc["status"] = "PROVISION_ERROR";
+            errDoc["error"] = err.c_str();
+            serializeJson(errDoc, Serial);
+            Serial.println();
         }
     } else if (strncmp(cmd, "rotation ", 9) == 0) {
         const uint8_t rot = static_cast<uint8_t>(atoi(cmd + 9) & 0x03);
@@ -834,7 +873,9 @@ void setup() {
     }
 
     // 2. Initialize StorageHal (SD Card with LittleFS fallback) and load persisted RTC/Notes/Habits state
-    StorageHal::instance().init();
+    if (!StorageHal::instance().init()) {
+        Serial.println("[Boot] Warning: StorageHal init failed; continuing with safe fallbacks.");
+    }
     StorageHal::instance().ensureStandardDirectories();
     if (StorageHal::instance().getFileSize("/flash/aha.wav") != petbot::hal::assets::AHA_WAV_SIZE) {
         if (StorageHal::instance().writeFileAtomic(
@@ -849,11 +890,13 @@ void setup() {
     Serial.println("[Storage] Initialized StorageHal (SD Card with LittleFS fallback) and ensured directories.");
 
     // 3. Initialize DisplayHal in 160x128 Horizontal Landscape (pins on LEFT), play crisp white wakeup animation
-    DisplayHal::instance().init();
+    if (!DisplayHal::instance().init()) {
+        Serial.println("[Boot] CRITICAL: DisplayHal init returned false!");
+    }
 #ifdef ESP32
     {
         Preferences cfgPrefs;
-        if (cfgPrefs.begin("petbot_cfg", true)) {
+        if (cfgPrefs.begin("petbot_cfg", false)) {
             if (cfgPrefs.isKey("disp_rot")) {
                 const uint8_t savedRot = cfgPrefs.getUChar("disp_rot", 1) & 0x03;
                 if (savedRot != 1) {
@@ -864,7 +907,9 @@ void setup() {
         }
     }
 #endif
-    AudioHal::instance().init(); // Spawns Task_AudioEngine on Core 0, Priority 4
+    if (!AudioHal::instance().init()) { // Spawns Task_AudioEngine on Core 0, Priority 4
+        Serial.println("[Boot] Warning: AudioHal init failed!");
+    }
 
     // Confirm running app is healthy once storage and display are initialized
     OtaUpdater::instance().confirmRunningAppValid();
@@ -899,7 +944,9 @@ void setup() {
     ExpressionEngine::instance().setEmotion(EmotionId::Idle);
 
     // 4. Initialize TouchHal and UIManager (loads persisted RTC, Notes, Habits on page init)
-    TouchHal::instance().init();
+    if (!TouchHal::instance().init()) {
+        Serial.println("[Boot] Warning: TouchHal init failed!");
+    }
     UIManager::instance().init();
     SoundManager::instance().init();
 
@@ -910,16 +957,16 @@ void setup() {
     transportConfig.bleDeviceName = "PetBot-Agent";
     transportConfig.ringBufferBytes = 256 * 1024;
     transportConfig.heartbeatIntervalMs = 3000;
-    transportConfig.heartbeatTimeoutMs = 6000;
+    transportConfig.heartbeatTimeoutMs = config::HEARTBEAT_TIMEOUT_MS;
 
-    SdVaultEngine::instance().init();
-    UIManager::instance().registerPage(createSdVaultPage());
-    VoiceStreamer::instance().init();
-    Touch2FAManager::instance().init();
-    OtaUpdater::instance().init();
-    AgenticManager::instance().init(transportConfig);
+    if (!OtaUpdater::instance().init()) {
+        Serial.println("[Boot] Warning: OtaUpdater init failed!");
+    }
+    if (!AgenticManager::instance().init(transportConfig)) {
+        Serial.println("[Boot] CRITICAL: AgenticManager init failed!");
+    }
 
-    // Auto-connect saved NVS Wi-Fi ("petbot_prov") or fall back to default Wi-Fi ("lobo" / "lobo1234")
+    // Auto-connect saved NVS Wi-Fi ("petbot_prov") or fall back to default Wi-Fi ("Santosh" / "santosh666")
 #ifdef ESP32
     {
         String targetSsid;
@@ -969,7 +1016,7 @@ void setup() {
     xTaskCreatePinnedToCore(
         Task_TouchPoll,
         "Task_TouchPoll",
-        3072,
+        6144,
         nullptr,
         6,
         &s_touchPollTaskHandle,
@@ -999,9 +1046,6 @@ void loop() {
     processSerialCli();
 
     const uint32_t now = millis();
-
-    // VoiceStreamer runs exclusively on Core 0 inside Task_StorageWorker; update Touch 2FA FSM on Core 1
-    Touch2FAManager::instance().update(now);
 
     // Heartbeat log every 2000ms
     static uint32_t last_heartbeat = 0;

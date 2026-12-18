@@ -269,6 +269,14 @@ export class VirtualEsp32S3Robot {
     return this.publicKeyHex;
   }
 
+  public signHandshakeChallenge(harnessDeviceId: string, authChallengeNonce: string): string {
+    const msg = Buffer.from(
+      `${harnessDeviceId}|${authChallengeNonce}|${this.deviceId}|${this.publicKeyHex}`,
+      "utf-8"
+    );
+    return crypto.sign(null, msg, this.ed25519KeyPair.privateKey).toString("hex");
+  }
+
   public getFirmwareVersion(): string {
     return this.firmwareVersion;
   }
@@ -1104,6 +1112,21 @@ export class VirtualEsp32S3Robot {
       }
 
       case FrameType.HELLO_HANDSHAKE: {
+        let authChallengeNonce: string | undefined;
+        let authSignatureHex: string | undefined;
+        try {
+          const peerHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          if (peerHello.authChallengeNonce) {
+            authChallengeNonce = peerHello.authChallengeNonce;
+            authSignatureHex = this.signHandshakeChallenge(
+              peerHello.deviceId,
+              peerHello.authChallengeNonce
+            );
+          }
+        } catch {
+          // Ignore malformed peer hello
+        }
+
         const handshake: HelloHandshake = {
           deviceId: this.deviceId,
           firmwareVersion: this.firmwareVersion,
@@ -1112,6 +1135,8 @@ export class VirtualEsp32S3Robot {
           sdCardFreeBytes: 30 * 1024 * 1024 * 1024,
           ed25519PublicKeyHex: this.publicKeyHex,
           capabilities: ["TFT_160X128", "TOUCH_CAP", "I2S_AUDIO", "PSRAM_8MB", "SD_MMC"],
+          ...(authChallengeNonce ? { authChallengeNonce } : {}),
+          ...(authSignatureHex ? { authSignatureHex } : {}),
         };
         const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
         const resFrame = encodeFrame(FrameType.HELLO_HANDSHAKE, payload, frame.header.seqId);

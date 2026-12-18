@@ -196,8 +196,8 @@ describe("Firmware HAL & Configuration Verification", () => {
     expect(cppContent).toContain("swapAndFlushDMA");
     expect(cppContent).toContain("setBacklightPct");
 
-    // 40MHz SPI clock configured
-    expect(hContent).toContain("40000000");
+    // Flicker-free 24MHz SPI clock configured for 1.8" ST7735 panels
+    expect(hContent).toContain("24000000");
 
     // Asynchronous DMA pipeline execution
     expect(cppContent).toContain("runDmaFlushPipeline");
@@ -327,14 +327,14 @@ describe("Firmware HAL & Configuration Verification", () => {
     expect(hContent).not.toMatch(/\bFIXME\b/i);
     expect(cppContent).not.toMatch(/\bFIXME\b/i);
 
-    // Hardware GPIO interrupt and 200Hz debounce filter (20ms)
-    expect(hContent).toContain("TOUCH_DEBOUNCE_MS         = 20");
-    expect(hContent).toContain("TOUCH_TAP_MIN_MS          = 25");
-    expect(hContent).toContain("TOUCH_TAP_MAX_MS          = 350");
-    expect(hContent).toContain("TOUCH_DOUBLE_TAP_GAP_MS   = 240");
-    expect(hContent).toContain("TOUCH_LONG_PRESS_MS       = 650");
-    expect(hContent).toContain("TOUCH_PETTING_WINDOW_MS   = 1400");
-    expect(hContent).toContain("TOUCH_PETTING_MIN_TAPS    = 4");
+    // Hardware GPIO interrupt and glitch-resistant debounce/touch thresholds
+    expect(hContent).toContain("TOUCH_DEBOUNCE_MS          = 30");
+    expect(hContent).toContain("TOUCH_TAP_MIN_MS           = 30");
+    expect(hContent).toContain("TOUCH_TAP_MAX_MS           = 480");
+    expect(hContent).toContain("TOUCH_DOUBLE_TAP_GAP_MS    = 210");
+    expect(hContent).toContain("TOUCH_LONG_PRESS_MS        = 520");
+    expect(hContent).toContain("TOUCH_PETTING_WINDOW_MS    = 1100");
+    expect(hContent).toContain("TOUCH_PETTING_MIN_TAPS     = 4");
 
     // Gestures defined
     const gestures = ["SingleTap", "DoubleTap", "LongPress", "PettingRapid"];

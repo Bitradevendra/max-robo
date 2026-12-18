@@ -1,6 +1,10 @@
 # Building the Native Android APK for Real Mobile Actions
 
-`apps/companion` includes complete native Android Kotlin services in `android-plugin/`:
+`apps/companion/android/` is the canonical checked-in Capacitor Android project. The
+`android-plugin/` directory is retained as a source/reference mirror; normal builds do
+not require copying files or running `cap add android`.
+
+The native Android layer includes:
 - `PetBotMobileHarnessPlugin.kt` (Alarms, Timers, Phone Calls, Flashlight, Ringer, Maps, Calendar, Media)
 - `PetBotNotificationListenerService.kt` (WhatsApp/Slack/SMS capture + silent inline `RemoteInput` replies)
 - `PetBotAccessibilityService.kt` (Headless Android UI tree inspection & programmatic clicking/typing)
@@ -13,19 +17,33 @@ When viewed inside a regular mobile browser (Chrome/Safari), browser sandboxes b
    cd apps/companion
    pnpm run build
    ```
-2. **Initialize Capacitor Android** *(one-time setup, requires Android Studio / SDK)*:
+2. **Build the checked-in Android project** *(Android SDK + JDK 21 required)*:
    ```bash
-   pnpm add @capacitor/core @capacitor/cli @capacitor/android
-   npx cap add android
+   cd apps/companion/android
+   .\gradlew.bat assembleDebug
+   .\gradlew.bat assembleRelease
    ```
-3. **Copy native Kotlin plugins into the Android project**:
-   - Copy all `.kt` files from `apps/companion/android-plugin/` into `android/app/src/main/java/com/petbot/companion/harness/`.
-   - Copy `accessibility_service_config.xml` into `android/app/src/main/res/xml/`.
-   - Merge permissions and `<service>` declarations from `android-plugin/AndroidManifest.xml` into `android/app/src/main/AndroidManifest.xml`.
-   - Register `PetBotMobileHarnessPlugin::class.java` in `MainActivity.kt` (or let Capacitor's `@CapacitorPlugin` auto-register it).
-4. **Sync and build APK**:
+   Outputs are:
+   - `app/build/outputs/apk/debug/app-debug.apk` — package `com.petbot.companion.debug`, Android debug signer.
+   - `app/build/outputs/apk/release/app-release.apk` — package `com.petbot.companion`, release signer from ignored `keystore.properties` or `LOBO_SIGNING_*` CI variables.
+
+   Release builds fail closed when signing secrets are absent. Copy
+   `keystore.properties.example` to `keystore.properties` locally, fill it with the
+   existing release keystore values, and never commit that file or the keystore.
+
+3. **Install the matching artifact**:
    ```bash
-   npx cap sync android
-   npx cap open android
+   adb install -r app/build/outputs/apk/debug/app-debug.apk
+   # or, for a signed release already installed with the same key:
+   adb install -r app/build/outputs/apk/release/app-release.apk
    ```
-   Build & install on your phone from Android Studio (or run `./gradlew assembleDebug`), then enable **Notification Access** and **Accessibility Service** for **Lobo Companion** in Android Settings.
+   Debug and release now have different package IDs, so they can coexist and no
+   longer collide on signatures. An older release signed by a different key still
+   must be uninstalled once; Android/Play Protect can still block unknown-source
+   installs and the OS cannot be bypassed by the app.
+
+4. **Complete first-run device setup**:
+   grant microphone/Bluetooth/notifications as requested, then explicitly enable
+   **Notification Access** and **Accessibility Service** for **Lobo Companion** in
+   Android Settings. For reliable background wake, exempt it from battery
+   optimization on OEMs that suspend foreground services.

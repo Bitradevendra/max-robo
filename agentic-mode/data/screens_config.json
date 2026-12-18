@@ -1,0 +1,7 @@
+{
+  "active_screen": "clock",
+  "clock_format": "24h",
+  "pomodoro_minutes": 25,
+  "city": "Auto (Local)",
+  "esp32_sync_pending": false
+}

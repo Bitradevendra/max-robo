@@ -12,6 +12,7 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import chokidar, { type FSWatcher } from "chokidar";
 import cron, { type ScheduledTask } from "node-cron";
 import clipboardy from "clipboardy";
+import { validatePathSafety } from "../sandbox/capability-sandbox.js";
 
 export interface McpServerConfig {
   command: string;
@@ -47,6 +48,7 @@ export interface CronRegistration {
 export interface OssLoaderOptions {
   logger?: pino.Logger | undefined;
   vendorDir?: string | undefined;
+  allowedWorkspaceRoots?: string[] | undefined;
 }
 
 /**
@@ -59,6 +61,7 @@ export interface OssLoaderOptions {
 export class OssAgentEcosystemLoader extends EventEmitter {
   private readonly logger: pino.Logger;
   private readonly vendorDir: string;
+  private readonly allowedWorkspaceRoots: string[];
   private readonly mcpClients = new Map<string, { client: Client; transport: StdioClientTransport }>();
   private headlessBrowser: Browser | null = null;
   private browserContext: BrowserContext | null = null;
@@ -78,6 +81,17 @@ export class OssAgentEcosystemLoader extends EventEmitter {
     this.vendorDir =
       options?.vendorDir ??
       path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, "$1")), "../../vendor");
+
+    this.allowedWorkspaceRoots = (
+      options?.allowedWorkspaceRoots ?? [process.cwd(), os.tmpdir()]
+    ).map((root) => {
+      const abs = path.resolve(root);
+      try {
+        return fs.realpathSync(abs);
+      } catch {
+        return abs;
+      }
+    });
   }
 
   // ============================================================================
@@ -204,6 +218,47 @@ export class OssAgentEcosystemLoader extends EventEmitter {
     return [];
   }
 
+  private resolveConfinedFilesystemPath(rawPath: string): string {
+    const safety = validatePathSafety(rawPath);
+    if (!safety.safe) {
+      throw new Error(`Security Sandbox Violation: ${safety.reason ?? "Unsafe path"}`);
+    }
+
+    const abs = path.resolve(rawPath);
+    if (fs.existsSync(abs) && fs.lstatSync(abs).isSymbolicLink()) {
+      throw new Error(`Security Sandbox Violation: Symlink access refused for "${rawPath}"`);
+    }
+
+    let checkTarget = abs;
+    const suffixParts: string[] = [];
+    while (!fs.existsSync(checkTarget)) {
+      const parent = path.dirname(checkTarget);
+      if (parent === checkTarget) break;
+      suffixParts.unshift(path.basename(checkTarget));
+      checkTarget = parent;
+    }
+
+    const realExisting = fs.existsSync(checkTarget)
+      ? fs.realpathSync(checkTarget)
+      : checkTarget;
+    const effectiveReal = path.join(realExisting, ...suffixParts);
+
+    const isWin = process.platform === "win32";
+    const norm = (p: string): string => (isWin ? p.toLowerCase() : p);
+    const allowed = this.allowedWorkspaceRoots.some((root) => {
+      const rel = path.relative(norm(root), norm(effectiveReal));
+      return !rel.startsWith("..") && !path.isAbsolute(rel);
+    });
+
+    if (!allowed) {
+      throw new Error(
+        `Security Sandbox Violation: Path "${rawPath}" is outside allowed workspace roots`
+      );
+    }
+
+    return effectiveReal;
+  }
+
   private async executeNativeFallbackTool(
     serverName: string,
     toolName: string,
@@ -212,17 +267,44 @@ export class OssAgentEcosystemLoader extends EventEmitter {
     try {
       if (serverName === "filesystem") {
         if (toolName === "read_file" && typeof args["path"] === "string") {
-          const content = fs.readFileSync(args["path"], "utf-8");
+          const safePath = this.resolveConfinedFilesystemPath(args["path"]);
+          const content = fs.readFileSync(safePath, "utf-8");
           return { content: [{ type: "text", text: content }] };
         }
         if (toolName === "write_file" && typeof args["path"] === "string" && typeof args["content"] === "string") {
-          fs.mkdirSync(path.dirname(args["path"]), { recursive: true });
-          fs.writeFileSync(args["path"], args["content"], "utf-8");
-          return { content: [{ type: "text", text: `Successfully wrote ${args["content"].length} bytes to ${args["path"]}` }] };
+          const safePath = this.resolveConfinedFilesystemPath(args["path"]);
+          fs.mkdirSync(path.dirname(safePath), { recursive: true });
+          fs.writeFileSync(safePath, args["content"], "utf-8");
+          return { content: [{ type: "text", text: `Successfully wrote ${args["content"].length} bytes to ${safePath}` }] };
         }
         if (toolName === "list_directory" && typeof args["path"] === "string") {
-          const items = fs.readdirSync(args["path"], { withFileTypes: true }).map((d) => `${d.isDirectory() ? "[DIR]" : "[FILE]"} ${d.name}`);
+          const safePath = this.resolveConfinedFilesystemPath(args["path"]);
+          const items = fs.readdirSync(safePath, { withFileTypes: true }).map((d) => `${d.isDirectory() ? "[DIR]" : "[FILE]"} ${d.name}`);
           return { content: [{ type: "text", text: items.join("\n") }] };
+        }
+        if (
+          toolName === "search_files" &&
+          typeof args["directory"] === "string" &&
+          typeof args["pattern"] === "string"
+        ) {
+          const safeDir = this.resolveConfinedFilesystemPath(args["directory"]);
+          const needle = args["pattern"].toLowerCase();
+          const matches: string[] = [];
+          const walk = (dir: string, depth = 0): void => {
+            if (depth > 4 || matches.length >= 200) return;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.isSymbolicLink()) continue;
+              const full = path.join(dir, entry.name);
+              if (entry.name.toLowerCase().includes(needle)) {
+                matches.push(full);
+              }
+              if (entry.isDirectory()) {
+                walk(full, depth + 1);
+              }
+            }
+          };
+          walk(safeDir);
+          return { content: [{ type: "text", text: matches.join("\n") }] };
         }
       }
 

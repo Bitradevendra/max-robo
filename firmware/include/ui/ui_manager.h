@@ -116,6 +116,7 @@ public:
      */
     bool registerWidgetPage(std::shared_ptr<IAppPage> page);
     bool unregisterWidgetPage(const char* pageId);
+    bool reorderWidgetPages(const std::vector<std::string>& orderedIds);
 
     /**
      * Navigate immediately or with smooth cubicOut slide animation to a page by pageId.
@@ -169,8 +170,8 @@ private:
     UIManager();
     ~UIManager();
 
-    void drawToastOverlay(Canvas128x160& canvas);
-    void drawPageIndicators(Canvas128x160& canvas);
+    void drawToastOverlay(Canvas128x160& canvas, const char* toastText, float toastAlpha);
+    void drawPageIndicators(Canvas128x160& canvas, size_t pageCount, size_t activeIndex);
 
 #ifdef ESP32
     mutable SemaphoreHandle_t m_mutex{nullptr};

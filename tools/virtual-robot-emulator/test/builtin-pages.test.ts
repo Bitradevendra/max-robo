@@ -80,7 +80,7 @@ describe("Built-In Offline Normal Mode Pages & Carousel Router", () => {
     expect(cppContent).toContain("Uptime:");
   });
 
-  it("verifies ClockWeatherPage (Page 2) features digital/analog toggle, weather card, and peeking eyes", () => {
+  it("verifies ClockWeatherPage (Page 2) features digital/analog toggle, weather card, and pure B&W UI without peeking eyes", () => {
     const hContent = fs.readFileSync(builtinPagesHPath, "utf-8");
     const cppContent = fs.readFileSync(builtinPagesCppPath, "utf-8");
 
@@ -99,14 +99,14 @@ describe("Built-In Offline Normal Mode Pages & Carousel Router", () => {
     expect(cppContent).toContain("sAngle");
     expect(cppContent).toContain("renderWeatherIcon");
 
-    // Peeking animated pet eyes
-    expect(cppContent).toContain("renderPeekingPetEyes");
+    // Strictly no peeking bot eyes inside Clock widget
+    expect(cppContent).not.toContain("renderPeekingPetEyes");
 
     // Persistence to /state/weather.bin
     expect(cppContent).toContain("/state/weather.bin");
   });
 
-  it("verifies PomodoroPage (Page 3) arc gauge, phases, celebration, and persistence", () => {
+  it("verifies PomodoroPage (Page 3) arc gauge, phases, monochrome celebration, and persistence", () => {
     const hContent = fs.readFileSync(builtinPagesHPath, "utf-8");
     const cppContent = fs.readFileSync(builtinPagesCppPath, "utf-8");
 
@@ -118,9 +118,9 @@ describe("Built-In Offline Normal Mode Pages & Carousel Router", () => {
     expect(cppContent).toContain("5 * 60");
     expect(cppContent).toContain("15 * 60");
 
-    // Arc progress gauge & session indicator dots
+    // Arc progress gauge & monochrome celebration without pet eyes
     expect(cppContent).toContain("renderArcProgressGauge");
-    expect(cppContent).toContain("renderMiniPetAvatar");
+    expect(cppContent).not.toContain("renderMiniPetAvatar");
     expect(cppContent).toContain("renderCelebrationOverlay");
     expect(cppContent).toContain("SoundId::AlarmChime");
 
@@ -161,10 +161,10 @@ describe("Built-In Offline Normal Mode Pages & Carousel Router", () => {
 
     // 4 Default habits seeded
     expect(cppContent).toContain("seedDefaultHabits");
-    expect(cppContent).toContain("Drink 2L Water");
-    expect(cppContent).toContain("Deep Work 2h");
-    expect(cppContent).toContain("Workout 30m");
-    expect(cppContent).toContain("Read 15 Pages");
+    expect(cppContent).toContain("Drink 2.5L Water");
+    expect(cppContent).toContain("15min Screen Break");
+    expect(cppContent).toContain("Posture Check");
+    expect(cppContent).toContain("Deep Work Sprint (45m)");
 
     // Streak and checkmark logic
     expect(cppContent).toContain("streakDays");

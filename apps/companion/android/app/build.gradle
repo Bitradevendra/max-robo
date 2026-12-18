@@ -1,6 +1,28 @@
 apply plugin: 'com.android.application'
 apply plugin: 'kotlin-android'
 
+// Release credentials must come from the local ignored file or CI environment;
+// never embed them in source control or in the APK project itself.
+def signingProperties = new Properties()
+def signingPropertiesFile = rootProject.file("keystore.properties")
+if (signingPropertiesFile.exists()) {
+    signingPropertiesFile.withInputStream { signingProperties.load(it) }
+}
+def signingValue = { String envName, String propertyName ->
+    def envValue = System.getenv(envName)
+    return (envValue ?: signingProperties.getProperty(propertyName, "")).toString().trim()
+}
+def signingStoreFile = signingValue("LOBO_SIGNING_STORE_FILE", "storeFile")
+def signingStorePassword = signingValue("LOBO_SIGNING_STORE_PASSWORD", "storePassword")
+def signingKeyAlias = signingValue("LOBO_SIGNING_KEY_ALIAS", "keyAlias")
+def signingKeyPassword = signingValue("LOBO_SIGNING_KEY_PASSWORD", "keyPassword")
+def releaseSigningConfigured = [
+        signingStoreFile,
+        signingStorePassword,
+        signingKeyAlias,
+        signingKeyPassword
+].every { it }
+
 android {
     namespace "com.petbot.companion"
     compileSdk rootProject.ext.compileSdkVersion
@@ -15,8 +37,8 @@ android {
         applicationId "com.petbot.companion"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 12
-        versionName "1.0.11"
+        versionCode 16
+        versionName "1.0.15"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -26,14 +48,11 @@ android {
     }
     signingConfigs {
         release {
-            def ksPropsFile = rootProject.file("keystore.properties")
-            if (ksPropsFile.exists()) {
-                def ksProps = new Properties()
-                ksProps.load(new FileInputStream(ksPropsFile))
-                storeFile rootProject.file(ksProps.getProperty("storeFile"))
-                storePassword ksProps.getProperty("storePassword")
-                keyAlias ksProps.getProperty("keyAlias")
-                keyPassword ksProps.getProperty("keyPassword")
+            if (releaseSigningConfigured) {
+                storeFile rootProject.file(signingStoreFile)
+                storePassword signingStorePassword
+                keyAlias signingKeyAlias
+                keyPassword signingKeyPassword
                 enableV1Signing = true
                 enableV2Signing = true
                 enableV3Signing = true
@@ -41,13 +60,37 @@ android {
         }
     }
     buildTypes {
+        debug {
+            // Keep debug and release installable side-by-side. This avoids the
+            // common Android "app not installed" signature mismatch when a
+            // debug APK is installed over a release-signed APK (or vice versa).
+            applicationIdSuffix ".debug"
+            versionNameSuffix "-debug"
+            debuggable true
+        }
         release {
-            if (rootProject.file("keystore.properties").exists()) {
+            if (releaseSigningConfigured) {
                 signingConfig signingConfigs.release
             }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
+    }
+}
+
+// Fail closed for release distribution instead of silently emitting an
+// unsigned APK that Android will reject or that users cannot upgrade safely.
+gradle.taskGraph.whenReady { graph ->
+    def releaseTaskRequested = graph.allTasks.any { task ->
+        def name = task.name.toLowerCase()
+        name.contains("release") && (name.startsWith("assemble") || name.startsWith("bundle") || name.startsWith("package"))
+    }
+    if (releaseTaskRequested && !releaseSigningConfigured) {
+        throw new GradleException(
+                "Release signing is not configured. Set LOBO_SIGNING_STORE_FILE, " +
+                        "LOBO_SIGNING_STORE_PASSWORD, LOBO_SIGNING_KEY_ALIAS, and " +
+                        "LOBO_SIGNING_KEY_PASSWORD (or use ignored keystore.properties)."
+        )
     }
 }
 

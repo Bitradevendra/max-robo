@@ -263,6 +263,57 @@ void TouchHal::emitGesture(
                   gestureName, durationMs, tapCount, isLeft ? 1 : 0, isRight ? 1 : 0, isSide ? 1 : 0);
 }
 
+void TouchHal::recordAndClassifyTap(
+    uint32_t* tapHistory,
+    size_t& tapHistoryCount,
+    uint32_t& releaseTimeMs,
+    SensorFsmState& fsmState,
+    uint32_t nowMs,
+    uint16_t tapDurationMs,
+    TouchGesture doubleGesture,
+    TouchGesture pettingGesture,
+    bool isLeft,
+    bool isRight,
+    bool isSide
+) noexcept {
+    const bool hasPrev = (tapHistoryCount > 0);
+    const uint32_t prevTapMs = hasPrev ? tapHistory[(tapHistoryCount - 1) % TAP_HISTORY_SIZE] : 0;
+
+    tapHistory[tapHistoryCount % TAP_HISTORY_SIZE] = nowMs;
+    tapHistoryCount++;
+
+    // 1. Check Double-Tap FIRST: two consecutive taps within TOUCH_DOUBLE_TAP_GAP_MS
+    if (hasPrev && nowMs >= prevTapMs && (nowMs - prevTapMs) <= TOUCH_DOUBLE_TAP_GAP_MS) {
+        emitGesture(doubleGesture, nowMs, tapDurationMs, 2, isLeft, isRight, isSide);
+        AudioHal::instance().playProceduralSound(SoundId::Tick);
+        // Reset history so consecutive double-taps keep switching pages smoothly and never morph into Petting
+        tapHistoryCount = 0;
+        releaseTimeMs = 0;
+        fsmState = SensorFsmState::Idle;
+        return;
+    }
+
+    // 2. Check Petting: >= TOUCH_PETTING_MIN_TAPS continuous pats inside TOUCH_PETTING_WINDOW_MS
+    uint8_t recentTaps = 0;
+    for (size_t i = 0; i < TAP_HISTORY_SIZE && i < tapHistoryCount; ++i) {
+        const uint32_t t = tapHistory[(tapHistoryCount - 1 - i) % TAP_HISTORY_SIZE];
+        if (nowMs >= t && (nowMs - t) <= TOUCH_PETTING_WINDOW_MS) {
+            recentTaps++;
+        }
+    }
+
+    if (recentTaps >= TOUCH_PETTING_MIN_TAPS) {
+        emitGesture(pettingGesture, nowMs, tapDurationMs, recentTaps, isLeft, isRight, isSide);
+        AudioHal::instance().playProceduralSound(SoundId::Purr);
+        tapHistoryCount = 0;
+        releaseTimeMs = 0;
+        fsmState = SensorFsmState::Idle;
+        return;
+    }
+
+    fsmState = SensorFsmState::AwaitingSecondTap;
+}
+
 // ============================================================================
 // Deterministic Tri-Channel Gesture Recognition State Machine
 // ============================================================================
@@ -294,8 +345,12 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
                         releaseTimeSideMs_  > 0 && (nowMs - releaseTimeSideMs_)  <= TOUCH_DUAL_CHORD_WINDOW_MS) {
                         emitGesture(TouchGesture::TripleTap, nowMs, lastTapDurationLeftMs_, 1, true, true, true);
                         AudioHal::instance().playProceduralSound(SoundId::Tick);
+                        releaseTimeLeftMs_  = 0;
                         releaseTimeRightMs_ = 0;
                         releaseTimeSideMs_  = 0;
+                        leftTapHistoryCount_  = 0;
+                        rightTapHistoryCount_ = 0;
+                        sideTapHistoryCount_  = 0;
                         leftFsmState_ = SensorFsmState::Idle;
                         rightFsmState_ = SensorFsmState::Idle;
                         sideFsmState_  = SensorFsmState::Idle;
@@ -306,13 +361,29 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
                     if (releaseTimeSideMs_ > 0 && (nowMs - releaseTimeSideMs_) <= TOUCH_DUAL_CHORD_WINDOW_MS) {
                         emitGesture(TouchGesture::CrossChordTap, nowMs, lastTapDurationLeftMs_, 1, true, false, true);
                         AudioHal::instance().playProceduralSound(SoundId::Tick);
+                        releaseTimeLeftMs_ = 0;
                         releaseTimeSideMs_ = 0;
+                        leftTapHistoryCount_ = 0;
+                        sideTapHistoryCount_ = 0;
                         leftFsmState_ = SensorFsmState::Idle;
                         sideFsmState_ = SensorFsmState::Idle;
                         return;
                     }
 
-                    // Check Directional Swipe: Right was released recently within swipe window
+                    // Check Simultaneous Dual Tap FIRST (Both ears released within chord window)
+                    if (releaseTimeRightMs_ > 0 && (nowMs - releaseTimeRightMs_) <= TOUCH_DUAL_CHORD_WINDOW_MS) {
+                        emitGesture(TouchGesture::DualTap, nowMs, lastTapDurationLeftMs_, 1, true, true, false);
+                        AudioHal::instance().playProceduralSound(SoundId::Tick);
+                        releaseTimeLeftMs_  = 0;
+                        releaseTimeRightMs_ = 0;
+                        leftTapHistoryCount_  = 0;
+                        rightTapHistoryCount_ = 0;
+                        leftFsmState_  = SensorFsmState::Idle;
+                        rightFsmState_ = SensorFsmState::Idle;
+                        return;
+                    }
+
+                    // Check Directional Swipe: Right was released sequentially within swipe window
                     if (releaseTimeRightMs_ > 0 && (nowMs - releaseTimeRightMs_) <= TOUCH_SWIPE_MAX_GAP_MS) {
                         // Check if Side was also touched before Right -> Triple Roll Counter-Clockwise (Side -> Right -> Left)
                         if (lastSwipeSideTriggerMs_ > 0 && (nowMs - lastSwipeSideTriggerMs_) <= (TOUCH_SWIPE_MAX_GAP_MS * 2)) {
@@ -323,53 +394,24 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
                             emitGesture(TouchGesture::SwipeRightToLeft, nowMs, lastTapDurationLeftMs_, 1, true, true, false);
                             AudioHal::instance().playProceduralSound(SoundId::Tick);
                         }
+                        releaseTimeLeftMs_  = 0;
                         releaseTimeRightMs_ = 0;
-                        leftFsmState_ = SensorFsmState::Idle;
+                        leftTapHistoryCount_  = 0;
+                        rightTapHistoryCount_ = 0;
+                        leftFsmState_  = SensorFsmState::Idle;
                         rightFsmState_ = SensorFsmState::Idle;
                         return;
                     }
 
-                    // Check Simultaneous Dual Tap (Left + Right released close together)
-                    if (releaseTimeRightMs_ > 0 && (nowMs - releaseTimeRightMs_) <= TOUCH_DUAL_CHORD_WINDOW_MS) {
-                        emitGesture(TouchGesture::DualTap, nowMs, lastTapDurationLeftMs_, 1, true, true, false);
-                        AudioHal::instance().playProceduralSound(SoundId::Tick);
-                        releaseTimeRightMs_ = 0;
-                        leftFsmState_ = SensorFsmState::Idle;
-                        rightFsmState_ = SensorFsmState::Idle;
-                        return;
-                    }
-
-                    // Record in Left tap history
-                    leftTapHistory_[leftTapHistoryCount_ % TAP_HISTORY_SIZE] = nowMs;
-                    leftTapHistoryCount_++;
-
-                    // Check Petting
-                    uint8_t recentLeftTaps = 0;
-                    for (size_t i = 0; i < TAP_HISTORY_SIZE && i < leftTapHistoryCount_; ++i) {
-                        const uint32_t t = leftTapHistory_[(leftTapHistoryCount_ - 1 - i) % TAP_HISTORY_SIZE];
-                        if (nowMs >= t && (nowMs - t) <= TOUCH_PETTING_WINDOW_MS) {
-                            recentLeftTaps++;
-                        }
-                    }
-
-                    if (recentLeftTaps >= TOUCH_PETTING_MIN_TAPS) {
-                        emitGesture(TouchGesture::LeftPetting, nowMs, lastTapDurationLeftMs_, recentLeftTaps, true, false, false);
-                        AudioHal::instance().playProceduralSound(SoundId::Purr);
-                        leftTapHistoryCount_ = 0;
-                        leftFsmState_ = SensorFsmState::Idle;
-                        return;
-                    }
-
-                    // Check Double Tap
-                    if (recentLeftTaps >= 2) {
-                        emitGesture(TouchGesture::LeftDoubleTap, nowMs, lastTapDurationLeftMs_, 2, true, false, false);
-                        AudioHal::instance().playProceduralSound(SoundId::Tick);
-                        leftFsmState_ = SensorFsmState::Idle;
-                        return;
-                    }
-
-                    leftFsmState_ = SensorFsmState::AwaitingSecondTap;
+                    recordAndClassifyTap(
+                        leftTapHistory_, leftTapHistoryCount_,
+                        releaseTimeLeftMs_, leftFsmState_,
+                        nowMs, lastTapDurationLeftMs_,
+                        TouchGesture::LeftDoubleTap, TouchGesture::LeftPetting,
+                        true, false, false
+                    );
                 } else {
+                    releaseTimeLeftMs_ = 0;
                     leftFsmState_ = SensorFsmState::Idle;
                 }
             }
@@ -403,8 +445,12 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
                         releaseTimeSideMs_ > 0 && (nowMs - releaseTimeSideMs_) <= TOUCH_DUAL_CHORD_WINDOW_MS) {
                         emitGesture(TouchGesture::TripleTap, nowMs, lastTapDurationRightMs_, 1, true, true, true);
                         AudioHal::instance().playProceduralSound(SoundId::Tick);
-                        releaseTimeLeftMs_ = 0;
-                        releaseTimeSideMs_ = 0;
+                        releaseTimeLeftMs_  = 0;
+                        releaseTimeRightMs_ = 0;
+                        releaseTimeSideMs_  = 0;
+                        leftTapHistoryCount_  = 0;
+                        rightTapHistoryCount_ = 0;
+                        sideTapHistoryCount_  = 0;
                         leftFsmState_  = SensorFsmState::Idle;
                         rightFsmState_ = SensorFsmState::Idle;
                         sideFsmState_  = SensorFsmState::Idle;
@@ -415,7 +461,10 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
                     if (releaseTimeSideMs_ > 0 && (nowMs - releaseTimeSideMs_) <= TOUCH_DUAL_CHORD_WINDOW_MS) {
                         emitGesture(TouchGesture::RightPinchTap, nowMs, lastTapDurationRightMs_, 1, false, true, true);
                         AudioHal::instance().playProceduralSound(SoundId::Tick);
+                        releaseTimeRightMs_ = 0;
                         releaseTimeSideMs_ = 0;
+                        rightTapHistoryCount_ = 0;
+                        sideTapHistoryCount_  = 0;
                         rightFsmState_ = SensorFsmState::Idle;
                         sideFsmState_  = SensorFsmState::Idle;
                         return;
@@ -431,58 +480,42 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
                         return;
                     }
 
-                    // Check Directional Swipe (Left was released recently -> Swipe Left to Right across Head)
+                    // Check Simultaneous Dual Tap FIRST (Both ears released within chord window)
+                    if (releaseTimeLeftMs_ > 0 && (nowMs - releaseTimeLeftMs_) <= TOUCH_DUAL_CHORD_WINDOW_MS) {
+                        emitGesture(TouchGesture::DualTap, nowMs, lastTapDurationRightMs_, 1, true, true, false);
+                        AudioHal::instance().playProceduralSound(SoundId::Tick);
+                        releaseTimeLeftMs_  = 0;
+                        releaseTimeRightMs_ = 0;
+                        leftTapHistoryCount_  = 0;
+                        rightTapHistoryCount_ = 0;
+                        leftFsmState_  = SensorFsmState::Idle;
+                        rightFsmState_ = SensorFsmState::Idle;
+                        return;
+                    }
+
+                    // Check Directional Swipe (Left was released sequentially -> Swipe Left to Right across Head)
                     if (releaseTimeLeftMs_ > 0 && (nowMs - releaseTimeLeftMs_) <= TOUCH_SWIPE_MAX_GAP_MS) {
                         lastSwipeRightTriggerMs_ = nowMs;
                         emitGesture(TouchGesture::SwipeLeftToRight, nowMs, lastTapDurationRightMs_, 1, true, true, false);
                         AudioHal::instance().playProceduralSound(SoundId::Tick);
-                        releaseTimeLeftMs_ = 0;
-                        leftFsmState_  = SensorFsmState::Idle;
-                        rightFsmState_ = SensorFsmState::Idle;
-                        return;
-                    }
-
-                    // Check Simultaneous Dual Tap (Both ears released close together)
-                    if (releaseTimeLeftMs_ > 0 && (nowMs - releaseTimeLeftMs_) <= TOUCH_DUAL_CHORD_WINDOW_MS) {
-                        emitGesture(TouchGesture::DualTap, nowMs, lastTapDurationRightMs_, 1, true, true, false);
-                        AudioHal::instance().playProceduralSound(SoundId::Tick);
-                        releaseTimeLeftMs_ = 0;
-                        leftFsmState_  = SensorFsmState::Idle;
-                        rightFsmState_ = SensorFsmState::Idle;
-                        return;
-                    }
-
-                    // Record in Right tap history
-                    rightTapHistory_[rightTapHistoryCount_ % TAP_HISTORY_SIZE] = nowMs;
-                    rightTapHistoryCount_++;
-
-                    // Check Petting
-                    uint8_t recentRightTaps = 0;
-                    for (size_t i = 0; i < TAP_HISTORY_SIZE && i < rightTapHistoryCount_; ++i) {
-                        const uint32_t t = rightTapHistory_[(rightTapHistoryCount_ - 1 - i) % TAP_HISTORY_SIZE];
-                        if (nowMs >= t && (nowMs - t) <= TOUCH_PETTING_WINDOW_MS) {
-                            recentRightTaps++;
-                        }
-                    }
-
-                    if (recentRightTaps >= TOUCH_PETTING_MIN_TAPS) {
-                        emitGesture(TouchGesture::RightPetting, nowMs, lastTapDurationRightMs_, recentRightTaps, false, true, false);
-                        AudioHal::instance().playProceduralSound(SoundId::Purr);
+                        releaseTimeLeftMs_  = 0;
+                        releaseTimeRightMs_ = 0;
+                        leftTapHistoryCount_  = 0;
                         rightTapHistoryCount_ = 0;
+                        leftFsmState_  = SensorFsmState::Idle;
                         rightFsmState_ = SensorFsmState::Idle;
                         return;
                     }
 
-                    // Check Double Tap
-                    if (recentRightTaps >= 2) {
-                        emitGesture(TouchGesture::RightDoubleTap, nowMs, lastTapDurationRightMs_, 2, false, true, false);
-                        AudioHal::instance().playProceduralSound(SoundId::Tick);
-                        rightFsmState_ = SensorFsmState::Idle;
-                        return;
-                    }
-
-                    rightFsmState_ = SensorFsmState::AwaitingSecondTap;
+                    recordAndClassifyTap(
+                        rightTapHistory_, rightTapHistoryCount_,
+                        releaseTimeRightMs_, rightFsmState_,
+                        nowMs, lastTapDurationRightMs_,
+                        TouchGesture::RightDoubleTap, TouchGesture::RightPetting,
+                        false, true, false
+                    );
                 } else {
+                    releaseTimeRightMs_ = 0;
                     rightFsmState_ = SensorFsmState::Idle;
                 }
             }
@@ -518,6 +551,10 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
                         AudioHal::instance().playProceduralSound(SoundId::Tick);
                         releaseTimeLeftMs_  = 0;
                         releaseTimeRightMs_ = 0;
+                        releaseTimeSideMs_  = 0;
+                        leftTapHistoryCount_  = 0;
+                        rightTapHistoryCount_ = 0;
+                        sideTapHistoryCount_  = 0;
                         leftFsmState_  = SensorFsmState::Idle;
                         rightFsmState_ = SensorFsmState::Idle;
                         sideFsmState_  = SensorFsmState::Idle;
@@ -529,6 +566,9 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
                         emitGesture(TouchGesture::RightPinchTap, nowMs, lastTapDurationSideMs_, 1, false, true, true);
                         AudioHal::instance().playProceduralSound(SoundId::Tick);
                         releaseTimeRightMs_ = 0;
+                        releaseTimeSideMs_  = 0;
+                        rightTapHistoryCount_ = 0;
+                        sideTapHistoryCount_  = 0;
                         rightFsmState_ = SensorFsmState::Idle;
                         sideFsmState_  = SensorFsmState::Idle;
                         return;
@@ -539,6 +579,9 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
                         emitGesture(TouchGesture::CrossChordTap, nowMs, lastTapDurationSideMs_, 1, true, false, true);
                         AudioHal::instance().playProceduralSound(SoundId::Tick);
                         releaseTimeLeftMs_ = 0;
+                        releaseTimeSideMs_ = 0;
+                        leftTapHistoryCount_ = 0;
+                        sideTapHistoryCount_ = 0;
                         leftFsmState_ = SensorFsmState::Idle;
                         sideFsmState_ = SensorFsmState::Idle;
                         return;
@@ -556,6 +599,9 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
                             AudioHal::instance().playProceduralSound(SoundId::Tick);
                         }
                         releaseTimeRightMs_ = 0;
+                        releaseTimeSideMs_  = 0;
+                        rightTapHistoryCount_ = 0;
+                        sideTapHistoryCount_  = 0;
                         rightFsmState_ = SensorFsmState::Idle;
                         sideFsmState_  = SensorFsmState::Idle;
                         return;
@@ -563,37 +609,15 @@ void TouchHal::processStateMachine(uint32_t nowMs, bool rawPressedLeft, bool raw
 
                     lastSwipeSideTriggerMs_ = nowMs;
 
-                    // Record in Side tap history
-                    sideTapHistory_[sideTapHistoryCount_ % TAP_HISTORY_SIZE] = nowMs;
-                    sideTapHistoryCount_++;
-
-                    // Check Petting
-                    uint8_t recentSideTaps = 0;
-                    for (size_t i = 0; i < TAP_HISTORY_SIZE && i < sideTapHistoryCount_; ++i) {
-                        const uint32_t t = sideTapHistory_[(sideTapHistoryCount_ - 1 - i) % TAP_HISTORY_SIZE];
-                        if (nowMs >= t && (nowMs - t) <= TOUCH_PETTING_WINDOW_MS) {
-                            recentSideTaps++;
-                        }
-                    }
-
-                    if (recentSideTaps >= TOUCH_PETTING_MIN_TAPS) {
-                        emitGesture(TouchGesture::SidePetting, nowMs, lastTapDurationSideMs_, recentSideTaps, false, false, true);
-                        AudioHal::instance().playProceduralSound(SoundId::Purr);
-                        sideTapHistoryCount_ = 0;
-                        sideFsmState_ = SensorFsmState::Idle;
-                        return;
-                    }
-
-                    // Check Double Tap
-                    if (recentSideTaps >= 2) {
-                        emitGesture(TouchGesture::SideDoubleTap, nowMs, lastTapDurationSideMs_, 2, false, false, true);
-                        AudioHal::instance().playProceduralSound(SoundId::Tick);
-                        sideFsmState_ = SensorFsmState::Idle;
-                        return;
-                    }
-
-                    sideFsmState_ = SensorFsmState::AwaitingSecondTap;
+                    recordAndClassifyTap(
+                        sideTapHistory_, sideTapHistoryCount_,
+                        releaseTimeSideMs_, sideFsmState_,
+                        nowMs, lastTapDurationSideMs_,
+                        TouchGesture::SideDoubleTap, TouchGesture::SidePetting,
+                        false, false, true
+                    );
                 } else {
+                    releaseTimeSideMs_ = 0;
                     sideFsmState_ = SensorFsmState::Idle;
                 }
             }
@@ -731,13 +755,27 @@ void TouchHal::runTouchEngine() noexcept {
 #ifdef ESP32
     while (true) {
         RawEdge edge{};
+        bool hadEdge = false;
         if (xQueueReceive(rawEdgeQueue_, &edge, pdMS_TO_TICKS(5)) == pdTRUE) {
-            if (edge.sensorId == 0) {
-                isPressedLeftRaw_.store(edge.pressed, std::memory_order_relaxed);
-            } else if (edge.sensorId == 1) {
-                isPressedRightRaw_.store(edge.pressed, std::memory_order_relaxed);
-            } else if (edge.sensorId == 2) {
-                isPressedSideRaw_.store(edge.pressed, std::memory_order_relaxed);
+            hadEdge = true;
+            int drainCount = 0;
+            do {
+                if (edge.sensorId == 0) {
+                    isPressedLeftRaw_.store(edge.pressed, std::memory_order_relaxed);
+                } else if (edge.sensorId == 1) {
+                    isPressedRightRaw_.store(edge.pressed, std::memory_order_relaxed);
+                } else if (edge.sensorId == 2) {
+                    isPressedSideRaw_.store(edge.pressed, std::memory_order_relaxed);
+                }
+            } while (++drainCount < 16 && xQueueReceive(rawEdgeQueue_, &edge, 0) == pdTRUE);
+        }
+
+        // Sync live GPIO pin levels when idle so a missed ISR edge can never latch a sensor stuck pressed
+        if (!hadEdge) {
+            isPressedLeftRaw_.store(gpio_get_level(static_cast<gpio_num_t>(petbot::hal::pins::PIN_TOUCH_LEFT)) != 0, std::memory_order_relaxed);
+            isPressedRightRaw_.store(gpio_get_level(static_cast<gpio_num_t>(petbot::hal::pins::PIN_TOUCH_RIGHT)) != 0, std::memory_order_relaxed);
+            if (petbot::hal::pins::PIN_TOUCH_SIDE >= 0) {
+                isPressedSideRaw_.store(gpio_get_level(static_cast<gpio_num_t>(petbot::hal::pins::PIN_TOUCH_SIDE)) != 0, std::memory_order_relaxed);
             }
         }
 

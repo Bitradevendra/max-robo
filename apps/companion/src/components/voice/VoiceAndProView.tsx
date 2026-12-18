@@ -1,4 +1,4 @@
-import React, { useState, useRef } from "react";
+import React, { useState, useRef, useEffect } from "react";
 import {
   Mic,
   MicOff,
@@ -11,9 +11,14 @@ import {
   ChevronDown,
   ChevronUp,
   SlidersHorizontal,
+  Square,
+  Lock,
+  Unlock,
 } from "lucide-react";
 import { usePetBotStore } from "../../store/usePetBotStore.js";
 import { webAudioSynth } from "../../services/web-audio-synth.js";
+import { mobilePartnerBridge } from "../../mobile-harness/index.js";
+import { robotConnection } from "../../services/robot-connection.js";
 
 type CommandFilter = "NONE" | "ALL" | "WIDGETS" | "HABITS" | "PHONE";
 type LogFilter = "ALL" | "EXECUTED" | "PENDING";
@@ -35,9 +40,15 @@ export const VoiceAndProView: React.FC = () => {
     setVoicePersona,
     wakeMode,
     setWakeMode,
+    voiceHostLocked,
+    setVoiceHostLocked,
+    interruptRobotPlayback,
     harnessLogs,
     hardwareSettings,
     updateHardwareSettings,
+    nvidiaApiKey,
+    setNvidiaApiKey,
+    resetNvidiaApiKey,
     geminiApiKey,
     setGeminiApiKey,
     lastVoiceStatus,
@@ -51,17 +62,28 @@ export const VoiceAndProView: React.FC = () => {
   const [isSendingCommand, setIsSendingCommand] = useState(false);
   const [executedActionTags, setExecutedActionTags] = useState<string[]>([]);
   const commandInputRef = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<{ stop?: () => void; abort?: () => void } | null>(null);
 
   // Compact Toggles & Filters
   const [commandFilter, setCommandFilter] = useState<CommandFilter>("NONE");
   const [showVoicePicker, setShowVoicePicker] = useState(false);
   const [showMicSettings, setShowMicSettings] = useState(false);
   const [showGeminiKey, setShowGeminiKey] = useState(false);
+  const [nvidiaDraft, setNvidiaDraft] = useState(nvidiaApiKey);
+  const [showNvidiaPlain, setShowNvidiaPlain] = useState(false);
   const [geminiDraft, setGeminiDraft] = useState(geminiApiKey);
   const [showActivityDrawer, setShowActivityDrawer] = useState(false);
   const [logFilter, setLogFilter] = useState<LogFilter>("ALL");
 
-  const handleRunCommand = async (text: string) => {
+  useEffect(() => {
+    setNvidiaDraft(nvidiaApiKey);
+  }, [nvidiaApiKey]);
+
+  useEffect(() => {
+    setGeminiDraft(geminiApiKey);
+  }, [geminiApiKey]);
+
+  const handleRunCommand = async (text: string, speakOut = false) => {
     if (!text.trim() || isSendingCommand) return;
     setIsSendingCommand(true);
     setCommandInput("");
@@ -76,28 +98,51 @@ export const VoiceAndProView: React.FC = () => {
         res.actions.length > 0 ? `Done (${res.actions.length} action)` : "Ready"
       );
       webAudioSynth.play("SUCCESS");
+      if (speakOut && !robotConnection.isConnected()) {
+        await mobilePartnerBridge.speakOutLoud(res.spokenText);
+      }
     } finally {
       setIsSendingCommand(false);
     }
   };
 
-  const handleDictateCommand = () => {
+  const handleDictateCommand = async () => {
     if (isRecording) {
       setIsRecording(false);
+      setMicFeedback("Stopped.");
+      try {
+        recognitionRef.current?.stop?.();
+        recognitionRef.current = null;
+        await mobilePartnerBridge.cancelSpeechRecognition?.();
+      } catch {}
       return;
     }
 
     const SpeechRec =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
 
-    if (!SpeechRec) {
-      setMicFeedback("Tap the text box and use your keyboard mic or type a command.");
-      commandInputRef.current?.focus();
+    if (mobilePartnerBridge.isNative() || !SpeechRec) {
+      setIsRecording(true);
+      setMicFeedback("Listening via Android Speech...");
+      webAudioSynth.play("CHIRP");
+      try {
+        const res = await mobilePartnerBridge.recognizeSpeech(7000);
+        if (res.success && res.transcript) {
+          setCommandInput(res.transcript);
+          setIsRecording(false);
+          await handleRunCommand(res.transcript, true);
+          return;
+        }
+        setMicFeedback(res.error || "Tap text box and use keyboard mic or type a command.");
+      } finally {
+        setIsRecording(false);
+      }
       return;
     }
 
     try {
       const recognition = new SpeechRec();
+      recognitionRef.current = recognition;
       recognition.continuous = false;
       recognition.interimResults = false;
       recognition.lang = "en-US";
@@ -112,21 +157,24 @@ export const VoiceAndProView: React.FC = () => {
         const transcript = event.results[0]?.[0]?.transcript;
         if (transcript) {
           setCommandInput(transcript);
-          void handleRunCommand(transcript);
+          void handleRunCommand(transcript, true);
         }
       };
 
       recognition.onerror = () => {
+        recognitionRef.current = null;
         setIsRecording(false);
         setMicFeedback("Could not capture speech. Try typing a command.");
       };
 
       recognition.onend = () => {
+        recognitionRef.current = null;
         setIsRecording(false);
       };
 
       recognition.start();
     } catch {
+      recognitionRef.current = null;
       setIsRecording(false);
       commandInputRef.current?.focus();
     }
@@ -186,18 +234,29 @@ export const VoiceAndProView: React.FC = () => {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void handleDictateCommand()}
-            className={`flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-colors shrink-0 ${
-              isRecording
-                ? "bg-red-600 border-red-600 text-white"
-                : "bg-zinc-950 border-zinc-950 text-white hover:bg-zinc-800"
-            }`}
-          >
-            {isRecording ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-            <span>{isRecording ? "Stop" : "Speak"}</span>
-          </button>
+          <div className="flex items-center space-x-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void interruptRobotPlayback(true)}
+              title="Stop Lobo speaking immediately and enter listening mode"
+              className="flex items-center space-x-1 px-3 py-2 rounded-xl text-xs font-semibold border bg-white hover:bg-zinc-100 border-zinc-300 text-zinc-950 transition-colors shrink-0"
+            >
+              <Square className="w-3 h-3 fill-current" />
+              <span>Stop</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDictateCommand()}
+              className={`flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-colors shrink-0 ${
+                isRecording
+                  ? "bg-red-600 border-red-600 text-white"
+                  : "bg-zinc-950 border-zinc-950 text-white hover:bg-zinc-800"
+              }`}
+            >
+              {isRecording ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+              <span>{isRecording ? "Stop Mic" : "Speak"}</span>
+            </button>
+          </div>
         </div>
 
         <form
@@ -346,6 +405,39 @@ export const VoiceAndProView: React.FC = () => {
             </button>
           </div>
 
+          {/* Host (Phone / PC) vs Lobo ESP32 Mic Source */}
+          <button
+            type="button"
+            onClick={() =>
+              void updateHardwareSettings({
+                micSource: (hardwareSettings.micSource ?? "HOST") === "ROBOT" ? "HOST" : "ROBOT",
+              })
+            }
+            title="Use Phone / PC mic by default instead of Lobo's ESP32 mic"
+            className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+              (hardwareSettings.micSource ?? "HOST") !== "ROBOT"
+                ? "bg-zinc-950 text-white border-zinc-950"
+                : "bg-white hover:bg-zinc-50 text-zinc-800 border-zinc-300"
+            }`}
+          >
+            {(hardwareSettings.micSource ?? "HOST") === "ROBOT" ? "Mic: Lobo" : "Mic: Phone"}
+          </button>
+
+          {/* Lock ESP32 UDP Audio to Phone vs Allow PC/Phone Handoff */}
+          <button
+            type="button"
+            onClick={() => void setVoiceHostLocked(!voiceHostLocked)}
+            title="When locked, ESP32 keeps UDP voice pinned to this phone until toggled or timed out"
+            className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+              voiceHostLocked
+                ? "bg-zinc-950 text-white border-zinc-950"
+                : "bg-white hover:bg-zinc-50 text-zinc-800 border-zinc-300"
+            }`}
+          >
+            {voiceHostLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+            <span>{voiceHostLocked ? "Audio Lock: Phone" : "Audio: Auto"}</span>
+          </button>
+
           {/* Mic Options Collapsible Toggle */}
           <button
             type="button"
@@ -371,7 +463,7 @@ export const VoiceAndProView: React.FC = () => {
             }`}
           >
             <Key className="w-3.5 h-3.5" />
-            <span>{geminiApiKey ? "Gemini: Ready" : "Gemini Key"}</span>
+            <span>{nvidiaApiKey ? "NVIDIA: Ready" : geminiApiKey ? "Gemini: Ready" : "API Keys"}</span>
           </button>
         </div>
 
@@ -382,30 +474,74 @@ export const VoiceAndProView: React.FC = () => {
         )}
 
         {showGeminiKey && (
-          <div className="pt-2 border-t border-zinc-100 space-y-2">
-            <div className="text-[11px] text-zinc-600">
-              Auto-picks the most available free Gemini model (Flash-Lite / Flash / Hydrogen, with live model discovery).
+          <div className="pt-2 border-t border-zinc-100 space-y-2.5">
+            <div className="text-[11px] text-zinc-700 font-medium">
+              Primary: NVIDIA API (Nemotron 3.5 Lightning &amp; Nano Omni Audio)
             </div>
-            <div className="flex items-center space-x-2">
+            <div className="flex items-center space-x-1.5">
               <input
-                type="password"
-                value={geminiDraft}
-                onChange={(e) => setGeminiDraft(e.target.value)}
-                placeholder="Paste AIza... Gemini API key"
+                type={showNvidiaPlain ? "text" : "password"}
+                value={nvidiaDraft}
+                onChange={(e) => setNvidiaDraft(e.target.value)}
+                placeholder="Paste nvapi-... NVIDIA API key"
                 className="flex-1 px-3 py-1.5 rounded-lg bg-zinc-50 border border-zinc-300 focus:border-zinc-950 text-xs font-mono text-zinc-950 outline-none"
               />
               <button
                 type="button"
+                onClick={() => setShowNvidiaPlain(!showNvidiaPlain)}
+                className="px-2 py-1.5 rounded-lg border border-zinc-300 text-[11px] text-zinc-700 bg-white"
+              >
+                {showNvidiaPlain ? "Hide" : "Show"}
+              </button>
+              <button
+                type="button"
                 onClick={() => {
-                  setGeminiApiKey(geminiDraft);
-                  setShowGeminiKey(false);
+                  setNvidiaApiKey(nvidiaDraft);
                   webAudioSynth.play("SUCCESS");
-                  setMicFeedback(geminiDraft.trim() ? "Gemini API key saved" : "Gemini API key cleared");
+                  setMicFeedback(nvidiaDraft.trim() ? "NVIDIA API key saved" : "NVIDIA API key cleared");
                 }}
                 className="px-3 py-1.5 rounded-lg bg-zinc-950 text-white text-xs font-medium"
               >
                 Save
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  resetNvidiaApiKey();
+                  webAudioSynth.play("TICK");
+                  setMicFeedback("Restored default NVIDIA API key");
+                }}
+                className="px-2.5 py-1.5 rounded-lg border border-zinc-300 text-[11px] text-zinc-700 bg-white"
+              >
+                Default
+              </button>
+            </div>
+
+            <div className="pt-1 border-t border-zinc-100 space-y-1.5">
+              <div className="text-[11px] text-zinc-500">
+                Optional Gemini Fallback Key (used only if NVIDIA key is cleared or unavailable)
+              </div>
+              <div className="flex items-center space-x-2">
+                <input
+                  type="password"
+                  value={geminiDraft}
+                  onChange={(e) => setGeminiDraft(e.target.value)}
+                  placeholder="Optional AIza... Gemini fallback key"
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-zinc-50 border border-zinc-300 focus:border-zinc-950 text-xs font-mono text-zinc-950 outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGeminiApiKey(geminiDraft);
+                    setShowGeminiKey(false);
+                    webAudioSynth.play("SUCCESS");
+                    setMicFeedback(geminiDraft.trim() ? "Gemini fallback key saved" : "Gemini key cleared");
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-zinc-950 text-white text-xs font-medium"
+                >
+                  Save
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -450,27 +586,8 @@ export const VoiceAndProView: React.FC = () => {
         {showMicSettings && (
           <div className="pt-2 border-t border-zinc-100 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center space-x-1.5">
-                {(["Hi ESP", "Hey Lobo", "Hey PetBot"] as const).map((phrase) => {
-                  const active = hardwareSettings.wakeWordPhrase === phrase;
-                  return (
-                    <button
-                      key={phrase}
-                      type="button"
-                      onClick={() => {
-                        webAudioSynth.play("TICK");
-                        void updateHardwareSettings({ wakeWordPhrase: phrase });
-                      }}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium border ${
-                        active
-                          ? "bg-zinc-950 border-zinc-950 text-white"
-                          : "bg-zinc-50 border-zinc-200 text-zinc-700"
-                      }`}
-                    >
-                      {phrase}
-                    </button>
-                  );
-                })}
+              <div className="px-2.5 py-1.5 rounded-md bg-zinc-950 text-white text-xs font-medium">
+                Fixed Wake Word: &quot;Hey Lobo&quot; (static 6.0s listening window)
               </div>
 
               <button

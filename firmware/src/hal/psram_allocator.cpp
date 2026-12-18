@@ -388,23 +388,25 @@ void Canvas128x160::drawLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uin
         return;
     }
 
-    const int16_t dx = std::abs(x1 - x0);
-    const int16_t dy = -std::abs(y1 - y0);
-    const int16_t sx = (x0 < x1) ? 1 : -1;
-    const int16_t sy = (y0 < y1) ? 1 : -1;
-    int16_t err = dx + dy;
+    const int32_t dx = std::abs(static_cast<int32_t>(x1) - static_cast<int32_t>(x0));
+    const int32_t dy = -std::abs(static_cast<int32_t>(y1) - static_cast<int32_t>(y0));
+    const int32_t sx = (x0 < x1) ? 1 : -1;
+    const int32_t sy = (y0 < y1) ? 1 : -1;
+    int32_t err = dx + dy;
+    int32_t x = x0;
+    int32_t y = y0;
 
     while (true) {
-        drawPixel(x0, y0, color);
-        if (x0 == x1 && y0 == y1) break;
+        drawPixel(static_cast<int16_t>(x), static_cast<int16_t>(y), color);
+        if (x == x1 && y == y1) break;
         const int32_t e2 = 2 * err;
         if (e2 >= dy) {
             err += dy;
-            x0 += sx;
+            x += sx;
         }
         if (e2 <= dx) {
             err += dx;
-            y0 += sy;
+            y += sy;
         }
     }
 }

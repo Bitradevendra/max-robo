@@ -48,6 +48,7 @@ export interface AutomationDryRunResult {
  */
 export class AutomationRunner {
   private readonly logger: pino.Logger;
+  private toolBusAvailableTools: Set<string> | null = null;
 
   constructor(logger?: pino.Logger) {
     this.logger =
@@ -59,9 +60,13 @@ export class AutomationRunner {
   }
 
   /**
-   * Executes an instant safe dry-run simulation of an automation package.
+   * Executes a dry-run preview and verifies every DESKTOP_TOOL exists when toolBus tools are provided.
    */
-  public async simulateDryRun(pkg: HostedAutomationPackage): Promise<AutomationDryRunResult> {
+  public async simulateDryRun(
+    pkg: HostedAutomationPackage,
+    options?: { availableTools?: string[] | undefined }
+  ): Promise<AutomationDryRunResult> {
+    this.toolBusAvailableTools = options?.availableTools ? new Set(options.availableTools) : null;
     const startTime = Date.now();
     const stepPreviews: DryRunStepPreview[] = [];
     const simulatedVariables = new Map<string, any>();
@@ -92,24 +97,31 @@ export class AutomationRunner {
         : "VERIFIED";
       const mockData: Record<string, any> = {};
 
+      const aliasMap: Record<string, string> = {
+        desktop_read_file: "file_read",
+        desktop_write_file: "file_write",
+        desktop_file_search: "file_search",
+        desktop_system_info: "sys_inspect_processes",
+        desktop_organize_downloads: "os_organize_downloads",
+        desktop_notification: "os_notification",
+        desktop_clipboard_read: "os_clipboard_read",
+      };
+
       switch (step.payload.type) {
         case "DESKTOP_TOOL": {
-          const tool = step.payload.toolName;
-          if (tool.includes("file") || tool.includes("read")) {
-            simulatedOutput = "Read 3 unread VIP messages from Sarah, David, and Team Lead.";
-            mockData["messages"] = [
-              { from: "Sarah", text: "Please review PR #142 for the firmware OTA updater." },
-              { from: "David", text: "Board meeting moved to 3:00 PM EST today." },
-              { from: "Team Lead", text: "Great work on the 60 FPS widget rendering test!" },
-            ];
-          } else if (tool.includes("system") || tool.includes("info")) {
-            simulatedOutput = "System healthy: CPU 18%, RAM 42%, Battery 88% AC Connected.";
-            mockData["cpu"] = 18;
-            mockData["ram"] = 42;
+          const rawTool = step.payload.toolName;
+          const resolvedTool = aliasMap[rawTool] ?? rawTool;
+          if (this.toolBusAvailableTools && !this.toolBusAvailableTools.has(resolvedTool)) {
+            status = "WARNING";
+            simulatedOutput = `[DRY-RUN WARNING] Tool "${rawTool}" is NOT registered on HeadlessPartnerToolBus.`;
+          } else if (rawTool.includes("file") || rawTool.includes("read")) {
+            simulatedOutput = "[DRY-RUN PREVIEW] Will execute file tool against local disk.";
+          } else if (rawTool.includes("system") || rawTool.includes("info") || rawTool.includes("process")) {
+            simulatedOutput = "System healthy: [DRY-RUN PREVIEW] will sample CPU/RAM/processes.";
           } else {
-            simulatedOutput = `Executed headless tool ${tool} in background sandbox without GUI interference.`;
-            mockData["executedTool"] = tool;
+            simulatedOutput = `[DRY-RUN PREVIEW] Ready to run tool ${resolvedTool}.`;
           }
+          mockData["resolvedTool"] = resolvedTool;
 
           if (step.payload.outputVariableKey) {
             simulatedVariables.set(step.payload.outputVariableKey, simulatedOutput);

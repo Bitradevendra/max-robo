@@ -19,6 +19,7 @@
  *    - Synchronizes mouth openness (0..255) and natural eye gaze tracking for physical robot playback.
  */
 
+import { generateKeyPairSync, sign } from "node:crypto";
 import WebSocket from "ws";
 import pino from "pino";
 import {
@@ -280,36 +281,55 @@ export class PartnerOrchestrator {
         reject(new Error(`Timeout connecting to Desktop Harness at ${this.harnessWsUrl}`));
       }, 4000);
 
+      const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+      const spkiDer = publicKey.export({ format: "der", type: "spki" }) as Buffer;
+      const peerPublicKeyHex = spkiDer.subarray(-32).toString("hex");
+      const peerDeviceId = "cloud-voice-partner-orchestrator";
+
       const ws = new WebSocket(this.harnessWsUrl);
       const parser = new FrameStreamParser();
 
       ws.on("message", (data: WebSocket.RawData) => {
-        parser.push(new Uint8Array(data as Buffer));
-      });
-
-      ws.on("open", () => {
-        // Authenticate with HelloHandshake
-        const handshake: HelloHandshake = {
-          deviceId: "cloud-voice-partner-orchestrator",
-          firmwareVersion: "cloud-gateway-1.0.0",
-          psramFreeBytes: 0,
-          sdCardCapacityBytes: 0,
-          sdCardFreeBytes: 0,
-          ed25519PublicKeyHex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-          capabilities: ["rpc_client"],
-        };
-
-        const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
-        ws.send(encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1));
+        try {
+          parser.push(new Uint8Array(data as Buffer));
+        } catch {
+          // Drop corrupted frames cleanly
+        }
       });
 
       let handshakeDone = false;
 
       parser.onFrame((frame) => {
         if (frame.header.frameType === FrameType.HELLO_HANDSHAKE && !handshakeDone) {
-          handshakeDone = true;
+          const serverHandshake = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          const challengeNonce = serverHandshake.authChallengeNonce;
+          if (!challengeNonce) {
+            clearTimeout(timeoutTimer);
+            ws.close();
+            reject(new Error("Desktop Harness omitted cryptographic handshake challenge nonce"));
+            return;
+          }
 
-          // Dispatch partner_agent_execute RPC
+          handshakeDone = true;
+          const challengeMsg = `${serverHandshake.deviceId}|${challengeNonce}|${peerDeviceId}|${peerPublicKeyHex}`;
+          const authSignatureHex = sign(null, Buffer.from(challengeMsg, "utf-8"), privateKey).toString("hex");
+
+          const clientHandshake: HelloHandshake = {
+            deviceId: peerDeviceId,
+            firmwareVersion: "cloud-gateway-1.0.0",
+            psramFreeBytes: 0,
+            sdCardCapacityBytes: 0,
+            sdCardFreeBytes: 0,
+            ed25519PublicKeyHex: peerPublicKeyHex,
+            capabilities: ["rpc_client"],
+            authChallengeNonce: challengeNonce,
+            authSignatureHex,
+          };
+
+          const payload = encodeControlPayload(HelloHandshakeSchema, clientHandshake);
+          ws.send(encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1));
+
+          // Dispatch partner_agent_execute RPC immediately after signed handshake
           const callId = `call_cloud_${Date.now()}`;
           const rpcReq: HarnessRpcReq = {
             callId,

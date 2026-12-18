@@ -199,7 +199,7 @@ describe("Cross-Platform OS Control Adapters (Windows, macOS, Linux)", () => {
       expect(fs.existsSync(safeTemp2)).toBe(false);
     });
 
-    it("blocks path traversal outside system temp directory", async () => {
+    it("blocks path traversal outside system temp directory and refuses deleting os.tmpdir() itself", async () => {
       const adapter = new WindowsAdapter({ mock: false });
 
       // Attempt deletion outside temp directory (e.g. root or user home)
@@ -207,6 +207,28 @@ describe("Cross-Platform OS Control Adapters (Windows, macOS, Linux)", () => {
       await expect(
         adapter.emptyTrashOrDeleteTempFiles([prohibitedPath])
       ).rejects.toThrow(/Security Sandbox Violation/);
+
+      // Attempt deleting os.tmpdir() itself
+      await expect(
+        adapter.emptyTrashOrDeleteTempFiles([os.tmpdir()])
+      ).rejects.toThrow(/Security Sandbox Violation/);
+    });
+
+    it("prevents command and XML injection in desktop notification helpers", async () => {
+      const win = new WindowsAdapter({ mock: true });
+      await win.showDesktopNotification(
+        "$(calc.exe) </text><evil/>",
+        "`whoami` & <foo>"
+      );
+      const winCmd = win.getRecordedCommands()[0]!;
+      expect(winCmd.args.join(" ")).not.toContain("$(calc.exe)");
+      expect(winCmd.args.join(" ")).toContain("SecurityElement");
+
+      const mac = new MacAdapter({ mock: true });
+      await mac.showDesktopNotification('Alert "quoted"', 'Body "rm -rf"');
+      const macCmd = mac.getRecordedCommands()[0]!;
+      expect(macCmd.args).toContain("on run argv");
+      expect(macCmd.args).toContain('Alert "quoted"');
     });
 
     it("executes approved whitelisted shell workflows and blocks unapproved commands", async () => {

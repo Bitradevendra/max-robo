@@ -13,6 +13,9 @@ import {
   type OtaUpdateStart,
 } from "@petbot/protocol";
 import { robotConnection, type RobotConnectionManager } from "./robot-connection.js";
+import { computeSha256Hex, sha256HexPureTs } from "./sha256.js";
+
+export { computeSha256Hex, sha256HexPureTs };
 
 export const PBOTA_MAGIC = 0x50424f54; // 'P', 'B', 'O', 'T'
 export const PBOTA_VERSION = 1;
@@ -55,18 +58,21 @@ export interface ParsedOtaBundle {
 
 export type OtaProgressListener = (progress: OtaUpdateProgress) => void;
 
-/**
- * Universal browser & Node.js SHA-256 hex digest helper.
- */
-export async function computeSha256Hex(data: Uint8Array): Promise<string> {
-  const subtle = globalThis.crypto?.subtle;
-  if (subtle && typeof subtle.digest === "function") {
-    const hashBuffer = await subtle.digest("SHA-256", data as any);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
+function abortableDelay(ms: number, abortSignal: AbortSignal): Promise<void> {
+  if (abortSignal.aborted) {
+    return Promise.reject(new Error("OTA session aborted"));
   }
-
-  throw new Error("No cryptographic SHA-256 provider available");
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("OTA session aborted"));
+    };
+    const timer = setTimeout(() => {
+      abortSignal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    abortSignal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -122,14 +128,17 @@ export function parsePbotaFile(data: Uint8Array): ParsedOtaBundle {
 export class OtaUpdateClient {
   private static instance: OtaUpdateClient | null = null;
 
-  public static getInstance(connection: RobotConnectionManager = robotConnection): OtaUpdateClient {
+  public static getInstance(connection?: RobotConnectionManager): OtaUpdateClient {
     if (!OtaUpdateClient.instance) {
       OtaUpdateClient.instance = new OtaUpdateClient(connection);
     }
     return OtaUpdateClient.instance;
   }
 
-  private connection: RobotConnectionManager;
+  private connectionOverride: RobotConnectionManager | undefined;
+  private get connection(): RobotConnectionManager {
+    return this.connectionOverride ?? robotConnection;
+  }
   private progressListeners = new Set<OtaProgressListener>();
   private activeAbortController: AbortController | null = null;
 
@@ -144,8 +153,8 @@ export class OtaUpdateClient {
     version: "",
   };
 
-  constructor(connection: RobotConnectionManager = robotConnection) {
-    this.connection = connection;
+  constructor(connection?: RobotConnectionManager) {
+    this.connectionOverride = connection;
   }
 
   public getProgress(): Readonly<OtaUpdateProgress> {
@@ -187,12 +196,20 @@ export class OtaUpdateClient {
     fallbackVersion = "v2.0.0",
     fallbackSignatureHex = "00".repeat(64)
   ): Promise<void> {
-    if (this.currentProgress.phase === "STREAMING" || this.currentProgress.phase === "STARTING") {
+    if (
+      this.activeAbortController !== null ||
+      this.currentProgress.phase === "PREPARING" ||
+      this.currentProgress.phase === "STARTING" ||
+      this.currentProgress.phase === "STREAMING" ||
+      this.currentProgress.phase === "VERIFYING" ||
+      this.currentProgress.phase === "REBOOTING"
+    ) {
       throw new Error("Another firmware update is already in progress");
     }
 
-    this.activeAbortController = new AbortController();
-    const abortSignal = this.activeAbortController.signal;
+    const controller = new AbortController();
+    this.activeAbortController = controller;
+    const abortSignal = controller.signal;
 
     try {
       this.updateProgress({
@@ -300,7 +317,9 @@ export class OtaUpdateClient {
       });
       throw (err instanceof Error ? err : new Error(message));
     } finally {
-      this.activeAbortController = null;
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
+      }
     }
   }
 
@@ -348,19 +367,42 @@ export class OtaUpdateClient {
           return;
         }
 
-        const timer = setTimeout(() => {
+        let settled = false;
+
+        const cleanup = () => {
+          clearTimeout(timer);
+          abortSignal.removeEventListener("abort", onAbort);
           pendingAckResolve = null;
           pendingAckReject = null;
+        };
+
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error("OTA session aborted"));
+        };
+
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           reject(new Error(`Timeout waiting for OTA ACK (${timeoutMs}ms)`));
         }, timeoutMs);
 
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+
         pendingAckResolve = (ack: OtaAckPayload) => {
-          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          cleanup();
           resolve(ack);
         };
 
         pendingAckReject = (err: Error) => {
-          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          cleanup();
           reject(err);
         };
       });
@@ -376,6 +418,7 @@ export class OtaUpdateClient {
         ed25519SignatureHex: signatureHex,
       };
       const startBytes = encodeControlPayload(OtaUpdateStartSchema, startPayload);
+      const startAckPromise = waitForAck(5000);
 
       const startSent = await this.connection.sendRawFrame(
         FrameType.OTA_UPDATE_START,
@@ -384,11 +427,12 @@ export class OtaUpdateClient {
       );
 
       if (!startSent) {
+        void startAckPromise.catch(() => {});
         throw new Error("Failed to transmit OTA_UPDATE_START frame to device");
       }
 
-      // Await start confirmation ACK
-      const startAck = await waitForAck(5000);
+      // Await start confirmation ACK registered BEFORE frame transmit
+      const startAck = await startAckPromise;
       awaitingStartAck = false;
 
       if (startAck.status !== OtaAckStatus.OK) {
@@ -437,14 +481,23 @@ export class OtaUpdateClient {
         let chunkSuccess = false;
 
         while (retries <= maxRetries && !chunkSuccess) {
-          await this.connection.sendRawFrame(
+          if (abortSignal.aborted) {
+            throw new Error("Update cancelled");
+          }
+
+          const chunkAckPromise = waitForAck(6000);
+          const chunkSent = await this.connection.sendRawFrame(
             FrameType.OTA_UPDATE_CHUNK,
             packedChunk,
             flags | FLAG_PRIORITY_REALTIME
           );
+          if (!chunkSent) {
+            void chunkAckPromise.catch(() => {});
+            throw new Error(`Failed to transmit OTA_UPDATE_CHUNK ${chunkIndex} to device`);
+          }
 
           try {
-            const chunkAck = await waitForAck(6000);
+            const chunkAck = await chunkAckPromise;
 
             if (chunkAck.status === OtaAckStatus.OK || chunkAck.status === OtaAckStatus.REBOOTING_INTO_NEW_FIRMWARE) {
               chunkSuccess = true;
@@ -452,16 +505,30 @@ export class OtaUpdateClient {
                 this.updateProgress({ phase: "REBOOTING" });
               }
             } else if (chunkAck.status === OtaAckStatus.CRC_RETRY) {
+              if (
+                typeof chunkAck.nextExpectedChunk === "number" &&
+                chunkAck.nextExpectedChunk > chunkIndex &&
+                chunkAck.nextExpectedChunk <= totalChunks
+              ) {
+                chunkSuccess = true;
+                break;
+              }
               retries++;
+              if (retries > maxRetries) {
+                throw new Error(`Chunk ${chunkIndex} failed after ${maxRetries} CRC retries`);
+              }
               console.warn(`Chunk ${chunkIndex} CRC error, retransmitting (attempt ${retries}/${maxRetries})...`);
-              await new Promise((r) => setTimeout(r, 50));
+              await abortableDelay(50, abortSignal);
             } else {
               throw new Error(`OTA chunk rejected with status: ${chunkAck.status}`);
             }
           } catch (ackErr) {
+            if (abortSignal.aborted) {
+              throw ackErr;
+            }
             retries++;
             if (retries > maxRetries) throw ackErr;
-            await new Promise((r) => setTimeout(r, 100));
+            await abortableDelay(100, abortSignal);
           }
         }
 
@@ -483,10 +550,10 @@ export class OtaUpdateClient {
 
       // Step C: Verifying & Rebooting
       this.updateProgress({ phase: "VERIFYING", progressPct: 99 });
-      await new Promise((r) => setTimeout(r, 100));
+      await abortableDelay(100, abortSignal);
 
       this.updateProgress({ phase: "REBOOTING", progressPct: 100 });
-      await new Promise((r) => setTimeout(r, 200));
+      await abortableDelay(200, abortSignal);
 
       this.updateProgress({
         phase: "COMPLETED",
@@ -495,6 +562,9 @@ export class OtaUpdateClient {
       });
     } finally {
       unbindAck();
+      if (pendingAckReject) {
+        pendingAckReject(new Error("OTA session closed"));
+      }
     }
   }
 
@@ -514,7 +584,7 @@ export class OtaUpdateClient {
 
     // Verification step
     this.updateProgress({ phase: "STARTING", progressPct: 1 });
-    await new Promise((r) => setTimeout(r, 300));
+    await abortableDelay(300, abortSignal);
 
     this.updateProgress({ phase: "STREAMING" });
 
@@ -544,14 +614,14 @@ export class OtaUpdateClient {
       });
 
       // Realistic ~12-18ms pacing per 16KB chunk
-      await new Promise((r) => setTimeout(r, 15));
+      await abortableDelay(15, abortSignal);
     }
 
     this.updateProgress({ phase: "VERIFYING", progressPct: 99 });
-    await new Promise((r) => setTimeout(r, 500));
+    await abortableDelay(500, abortSignal);
 
     this.updateProgress({ phase: "REBOOTING", progressPct: 100, estimatedSecondsRemaining: 0 });
-    await new Promise((r) => setTimeout(r, 1200));
+    await abortableDelay(1200, abortSignal);
 
     this.updateProgress({
       phase: "COMPLETED",

@@ -8,6 +8,7 @@ import {
   FrameType,
   encodeFrame,
   encodeControlPayload,
+  decodeControlPayload,
   HelloHandshakeSchema,
   type HelloHandshake,
   type DecodedFrame,
@@ -117,6 +118,29 @@ export class PetBotTestCluster {
     const parser = new FrameStreamParser({ zeroCopy: true });
 
     parser.onFrame((frame: DecodedFrame) => {
+      if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+        const serverHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+        if (serverHello.authChallengeNonce) {
+          const authSignatureHex = this.robot.signHandshakeChallenge(
+            serverHello.deviceId,
+            serverHello.authChallengeNonce
+          );
+          const handshake: HelloHandshake = {
+            deviceId: this.robot.getTelemetrySnapshot().deviceId,
+            firmwareVersion: this.robot.getTelemetrySnapshot().firmwareVersion,
+            psramFreeBytes: 6 * 1024 * 1024,
+            sdCardCapacityBytes: 32 * 1024 * 1024 * 1024,
+            sdCardFreeBytes: 30 * 1024 * 1024 * 1024,
+            ed25519PublicKeyHex: this.robot.getPublicKeyHex(),
+            capabilities: ["TFT_160X128", "TOUCH_CAP", "I2S_AUDIO", "PSRAM_8MB", "SD_MMC"],
+            authChallengeNonce: serverHello.authChallengeNonce,
+            authSignatureHex,
+          };
+          const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
+          ws.send(encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1));
+          return;
+        }
+      }
       this.robot.handleInboundFrame(frame);
     });
 
@@ -151,21 +175,7 @@ export class PetBotTestCluster {
       }
     });
 
-    // Transmit Robot HELLO_HANDSHAKE to Harness
-    const handshake: HelloHandshake = {
-      deviceId: this.robot.getTelemetrySnapshot().deviceId,
-      firmwareVersion: this.robot.getTelemetrySnapshot().firmwareVersion,
-      psramFreeBytes: 6 * 1024 * 1024,
-      sdCardCapacityBytes: 32 * 1024 * 1024 * 1024,
-      sdCardFreeBytes: 30 * 1024 * 1024 * 1024,
-      ed25519PublicKeyHex: this.robot.getPublicKeyHex(),
-      capabilities: ["TFT_160X128", "TOUCH_CAP", "I2S_AUDIO", "PSRAM_8MB", "SD_MMC"],
-    };
-    const payload = encodeControlPayload(HelloHandshakeSchema, handshake);
-    const frame = encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1);
-    ws.send(frame);
-
-    // Wait up to 3 seconds for Harness to authenticate the session
+    // Wait up to 3 seconds for Harness to authenticate the session via challenge-response
     const startTime = Date.now();
     while (Date.now() - startTime < 3000) {
       if (this.harnessDaemon.server.getActiveRobotSession()?.authenticated) {

@@ -52,20 +52,27 @@ describe("Voice AI Streaming Pipeline & Hardware 2FA Consent Engine Verification
     }
   });
 
-  it("verifies UIManager and main.cpp properly integrate VoiceStreamer and Touch2FAManager", () => {
+  it("verifies UIManager, main.cpp, and AgenticManager integrate VoiceStreamer and Touch2FAManager without duplicate init", () => {
+    const agenticManagerCppPath = path.join(firmwareDir, "src/agentic/agentic_manager.cpp");
     const uiContent = fs.readFileSync(uiManagerCppPath, "utf-8");
     expect(uiContent).toContain("Touch2FAManager::instance().isModalActive()");
+    expect(uiContent).toContain("Touch2FAManager::instance().update(");
     expect(uiContent).toContain("Touch2FAManager::instance().render(canvas)");
     expect(uiContent).toContain("Touch2FAManager::instance().handleTouch(evt)");
     expect(uiContent).toContain("VoiceStreamer::instance().isUpsellPromptActive()");
     expect(uiContent).toContain("VoiceStreamer::instance().renderUpsellPrompt(canvas)");
 
     const mainContent = fs.readFileSync(mainCppPath, "utf-8");
-    expect(mainContent).toContain("VoiceStreamer::instance().init();");
-    expect(mainContent).toContain("Touch2FAManager::instance().init();");
-    expect(mainContent).toContain("VoiceStreamer::instance().update");
-    expect(mainContent).toContain("Touch2FAManager::instance().update");
+    const agenticContent = fs.readFileSync(agenticManagerCppPath, "utf-8");
+    expect(mainContent).toContain("AgenticManager::instance().init(transportConfig)");
     expect(mainContent).toContain("Touch2FAManager::instance().isModalActive()");
+    // Single-owner guarantee: avoid double PSRAM allocation or duplicate update calls in main.cpp
+    expect(mainContent).not.toContain("Touch2FAManager::instance().update(");
+    expect(mainContent).not.toContain("VoiceStreamer::instance().init();");
+    expect(mainContent).not.toContain("VoiceStreamer::instance().update(");
+    expect(agenticContent).toContain("VoiceStreamer::instance().init();");
+    expect(agenticContent).toContain("Touch2FAManager::instance().init();");
+    expect(agenticContent).toContain("VoiceStreamer::instance().update(");
   });
 
   describe("Binary Audio Uplink Framing (ESP32 Mic -> Cloud/Host)", () => {

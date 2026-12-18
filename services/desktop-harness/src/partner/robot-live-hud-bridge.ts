@@ -466,11 +466,19 @@ export class RobotLiveHudBridge extends EventEmitter {
         method: "task_progress_hud",
         params: {
           taskName: progress.taskName,
+          title: progress.taskName,
           currentStep: progress.currentStep,
           totalSteps: progress.totalSteps,
           stepDescription: progress.stepDescription,
           progressPercent: progress.progressPercent,
+          progressPct: progress.progressPercent,
           state: progress.state,
+          emotion:
+            progress.state === "FAILED" || progress.state === "ABORTED"
+              ? 4
+              : progress.state === "COMPLETED"
+                ? 2
+                : 5,
           activeWindow: progress.taskName,
           mediaState: `[${progress.currentStep}/${progress.totalSteps}] ${progress.stepDescription} (${progress.progressPercent}%)`,
           timestamp: Date.now(),

@@ -1,14 +1,88 @@
 #include "hal/storage_hal.h"
+#ifdef ESP32
 #include <Arduino.h>
+#else
+#include <algorithm>
+#include <cstring>
+#endif
 
 namespace petbot::hal {
 
+namespace {
+#ifdef ESP32
+struct RecursiveMutexGuard {
+    SemaphoreHandle_t mtx;
+    explicit RecursiveMutexGuard(SemaphoreHandle_t m) noexcept : mtx(m) {
+        if (mtx) xSemaphoreTakeRecursive(mtx, portMAX_DELAY);
+    }
+    ~RecursiveMutexGuard() {
+        if (mtx) xSemaphoreGiveRecursive(mtx);
+    }
+};
+struct MutexGuard {
+    SemaphoreHandle_t mtx;
+    explicit MutexGuard(SemaphoreHandle_t m) noexcept : mtx(m) {
+        if (mtx) xSemaphoreTake(mtx, portMAX_DELAY);
+    }
+    ~MutexGuard() {
+        if (mtx) xSemaphoreGive(mtx);
+    }
+};
+#else
+struct RecursiveMutexGuard {
+    std::recursive_mutex& mtx;
+    explicit RecursiveMutexGuard(std::recursive_mutex& m) : mtx(m) { mtx.lock(); }
+    ~RecursiveMutexGuard() { mtx.unlock(); }
+};
+struct MutexGuard {
+    std::mutex& mtx;
+    explicit MutexGuard(std::mutex& m) : mtx(m) { mtx.lock(); }
+    ~MutexGuard() { mtx.unlock(); }
+};
+#endif
+} // namespace
+
 // ============================================================================
-// Singleton Access
+// Singleton Access & Synchronization
 // ============================================================================
 StorageHal& StorageHal::instance() noexcept {
     static StorageHal s_instance;
     return s_instance;
+}
+
+void StorageHal::ensureMutexes() const noexcept {
+#ifdef ESP32
+    if (!fsMutex_) {
+        fsMutex_ = xSemaphoreCreateRecursiveMutex();
+    }
+    if (!queueMutex_) {
+        queueMutex_ = xSemaphoreCreateMutex();
+    }
+#endif
+}
+
+std::string StorageHal::toFsRelativePath(std::string_view resolvedPath) {
+    if (resolvedPath.empty() || resolvedPath == "/") {
+        return "/";
+    }
+    std::string out;
+    if (resolvedPath == "/flash" || resolvedPath == "/sd") {
+        return "/";
+    }
+    if (resolvedPath.rfind("/flash/", 0) == 0) {
+        out = std::string(resolvedPath.substr(6)); // keeps leading '/'
+    } else if (resolvedPath.rfind("/sd/", 0) == 0) {
+        out = std::string(resolvedPath.substr(3)); // keeps leading '/'
+    } else if (resolvedPath.front() == '/') {
+        out = std::string(resolvedPath);
+    } else {
+        out = "/";
+        out.append(resolvedPath.data(), resolvedPath.size());
+    }
+    while (out.size() > 1 && out.back() == '/') {
+        out.pop_back();
+    }
+    return out;
 }
 
 // ============================================================================
@@ -16,7 +90,7 @@ StorageHal& StorageHal::instance() noexcept {
 // ============================================================================
 #ifdef ESP32
 fs::FS& StorageHal::getFsForPath(const std::string& path) const noexcept {
-    if (path.rfind("/sd", 0) == 0 && isSdMounted_) {
+    if ((path == "/sd" || path.rfind("/sd/", 0) == 0) && isSdMounted_) {
         return SD;
     }
     return LittleFS;
@@ -39,22 +113,21 @@ std::string StorageHal::resolvePath(std::string_view virtualPath) const {
     }
 
     // Direct /flash access
-    if (virtualPath.rfind("/flash", 0) == 0) {
+    if (virtualPath == "/flash" || virtualPath.rfind("/flash/", 0) == 0) {
         return std::string(virtualPath);
     }
 
-    // Direct /sd access - if SD unmounted, redirect to /flash
-    if (virtualPath.rfind("/sd", 0) == 0) {
+    // Direct /sd access - if SD unmounted, transparently redirect to /flash
+    if (virtualPath == "/sd" || virtualPath.rfind("/sd/", 0) == 0) {
         if (isSdMounted_) {
             return std::string(virtualPath);
         }
-        // Transparent fallback to flash
         std::string fallback = "/flash";
         fallback += virtualPath.substr(3); // strip "/sd"
         return fallback;
     }
 
-    // Relative or standard top-level directory access
+    // Standard top-level / or relative virtual path
     std::string resolved = getPrimaryMount();
     if (virtualPath.front() != '/') {
         resolved += '/';
@@ -67,41 +140,48 @@ std::string StorageHal::resolvePath(std::string_view virtualPath) const {
 // Initialization Sequence
 // ============================================================================
 bool StorageHal::init() noexcept {
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
+
 #ifdef ESP32
     Serial.println("[StorageHal] Initializing storage subsystems...");
 
     // 1. Mount LittleFS internal 6MB storage partition
-    if (LittleFS.begin(true, "/flash", 10, "storage")) {
-        isLittleFsMounted_ = true;
-        const size_t totalBytes = LittleFS.totalBytes();
-        const size_t usedBytes  = LittleFS.usedBytes();
-        Serial.printf("[StorageHal] LittleFS mounted at /flash (Total: %u bytes, Used: %u bytes)\n",
-                      static_cast<unsigned int>(totalBytes), static_cast<unsigned int>(usedBytes));
-    } else {
-        Serial.println("[StorageHal] ERROR: LittleFS mount failed on partition 'storage'!");
+    if (!isLittleFsMounted_) {
+        if (LittleFS.begin(true, "/flash", 10, "storage")) {
+            isLittleFsMounted_ = true;
+            const size_t totalBytes = LittleFS.totalBytes();
+            const size_t usedBytes  = LittleFS.usedBytes();
+            Serial.printf("[StorageHal] LittleFS mounted at /flash (Total: %u bytes, Used: %u bytes)\n",
+                          static_cast<unsigned int>(totalBytes), static_cast<unsigned int>(usedBytes));
+        } else {
+            Serial.println("[StorageHal] ERROR: LittleFS mount failed on partition 'storage'!");
+        }
     }
 
     // 2. Attempt mounting MicroSD Card via SPI
-    sdSpi_.begin(
-        petbot::hal::pins::PIN_SD_SCLK,
-        petbot::hal::pins::PIN_SD_MISO,
-        petbot::hal::pins::PIN_SD_MOSI,
-        petbot::hal::pins::PIN_SD_CS
-    );
+    if (!isSdMounted_) {
+        sdSpi_.begin(
+            petbot::hal::pins::PIN_SD_SCLK,
+            petbot::hal::pins::PIN_SD_MISO,
+            petbot::hal::pins::PIN_SD_MOSI,
+            petbot::hal::pins::PIN_SD_CS
+        );
 
-    if (SD.begin(petbot::hal::pins::PIN_SD_CS, sdSpi_, 20000000, "/sd")) {
-        isSdMounted_ = true;
-        const uint64_t sdTotal = SD.totalBytes();
-        const uint64_t sdUsed  = SD.usedBytes();
-        Serial.printf("[StorageHal] MicroSD Card mounted at /sd (Total: %llu bytes, Used: %llu bytes)\n",
-                      sdTotal, sdUsed);
-    } else {
-        isSdMounted_ = false;
-        Serial.println("[StorageHal] WARNING: MicroSD card not detected or mount failed. Falling back to /flash.");
+        if (SD.begin(petbot::hal::pins::PIN_SD_CS, sdSpi_, 20000000, "/sd")) {
+            isSdMounted_ = true;
+            const uint64_t sdTotal = SD.totalBytes();
+            const uint64_t sdUsed  = SD.usedBytes();
+            Serial.printf("[StorageHal] MicroSD Card mounted at /sd (Total: %llu bytes, Used: %llu bytes)\n",
+                          sdTotal, sdUsed);
+        } else {
+            isSdMounted_ = false;
+            Serial.println("[StorageHal] WARNING: MicroSD card not detected or mount failed. Falling back to /flash.");
+        }
     }
 #else
     isLittleFsMounted_ = true;
-    isSdMounted_ = false;
+    isSdMounted_ = hostSdForced_;
 #endif
 
     // 3. Ensure mandatory directory tree
@@ -115,27 +195,45 @@ bool StorageHal::init() noexcept {
 // ============================================================================
 bool StorageHal::mkdir(const char* path) noexcept {
     if (!path || *path == '\0') return false;
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
 
+    const std::string resolved = resolvePath(path);
 #ifdef ESP32
-    const std::string fullPath = resolvePath(path);
-    fs::FS& fs = getFsForPath(fullPath);
+    fs::FS& fs = getFsForPath(resolved);
+    const std::string relPath = toFsRelativePath(resolved);
 
-    if (fs.exists(fullPath.c_str())) {
+    if (relPath == "/" || fs.exists(relPath.c_str())) {
         return true;
     }
 
-    // Recursively create parent segments
+    // Recursively create parent segments inside the target filesystem
     size_t pos = 1;
-    while ((pos = fullPath.find('/', pos)) != std::string::npos) {
-        const std::string sub = fullPath.substr(0, pos);
-        if (!fs.exists(sub.c_str())) {
+    while ((pos = relPath.find('/', pos)) != std::string::npos) {
+        const std::string sub = relPath.substr(0, pos);
+        if (!sub.empty() && !fs.exists(sub.c_str())) {
             fs.mkdir(sub.c_str());
         }
         pos++;
     }
 
-    return fs.mkdir(fullPath.c_str());
+    return fs.mkdir(relPath.c_str());
 #else
+    std::string cleanDir = resolved;
+    while (cleanDir.size() > 1 && cleanDir.back() == '/') {
+        cleanDir.pop_back();
+    }
+    size_t pos = 1;
+    while ((pos = cleanDir.find('/', pos)) != std::string::npos) {
+        const std::string sub = cleanDir.substr(0, pos);
+        if (!sub.empty() && std::find(hostDirs_.begin(), hostDirs_.end(), sub) == hostDirs_.end()) {
+            hostDirs_.push_back(sub);
+        }
+        ++pos;
+    }
+    if (std::find(hostDirs_.begin(), hostDirs_.end(), cleanDir) == hostDirs_.end()) {
+        hostDirs_.push_back(cleanDir);
+    }
     return true;
 #endif
 }
@@ -156,7 +254,9 @@ bool StorageHal::ensureStandardDirectories() noexcept {
         const std::string resolved = resolvePath(dir);
         if (!mkdir(resolved.c_str())) {
             allCreated = false;
+#ifdef ESP32
             Serial.printf("[StorageHal] Warning: failed to create dir %s\n", resolved.c_str());
+#endif
         }
     }
 
@@ -181,10 +281,10 @@ bool StorageHal::writeFileAtomic(
     bool appendCrc32Trailer
 ) noexcept {
     if (!path || (!data && length > 0)) return false;
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
 
-#ifdef ESP32
     const std::string resolved = resolvePath(path);
-    fs::FS& fs = getFsForPath(resolved);
 
     // Ensure parent directory exists
     const size_t slashPos = resolved.find_last_of('/');
@@ -192,11 +292,15 @@ bool StorageHal::writeFileAtomic(
         mkdir(resolved.substr(0, slashPos).c_str());
     }
 
+#ifdef ESP32
+    fs::FS& fs = getFsForPath(resolved);
+    const std::string relPath = toFsRelativePath(resolved);
+    const std::string relTmpPath = relPath + ".tmp";
+
     // 1. Write to temporary file
-    const std::string tmpPath = resolved + ".tmp";
-    fs::File tmpFile = fs.open(tmpPath.c_str(), FILE_WRITE);
+    fs::File tmpFile = fs.open(relTmpPath.c_str(), FILE_WRITE);
     if (!tmpFile) {
-        Serial.printf("[StorageHal] ERROR: Failed to open temp file for writing: %s\n", tmpPath.c_str());
+        Serial.printf("[StorageHal] ERROR: Failed to open temp file for writing: %s\n", relTmpPath.c_str());
         return false;
     }
 
@@ -206,7 +310,7 @@ bool StorageHal::writeFileAtomic(
             Serial.printf("[StorageHal] ERROR: Incomplete write: %u / %u bytes\n", 
                           static_cast<unsigned int>(written), static_cast<unsigned int>(length));
             tmpFile.close();
-            fs.remove(tmpPath.c_str());
+            fs.remove(relTmpPath.c_str());
             return false;
         }
     }
@@ -227,7 +331,7 @@ bool StorageHal::writeFileAtomic(
         if (tmpFile.write(crcBytes, 4) != 4) {
             Serial.println("[StorageHal] ERROR: Failed to append CRC32 trailer!");
             tmpFile.close();
-            fs.remove(tmpPath.c_str());
+            fs.remove(relTmpPath.c_str());
             return false;
         }
     }
@@ -236,9 +340,9 @@ bool StorageHal::writeFileAtomic(
     tmpFile.close();
 
     // 3. Verify size on disk
-    fs::File verifyFile = fs.open(tmpPath.c_str(), FILE_READ);
+    fs::File verifyFile = fs.open(relTmpPath.c_str(), FILE_READ);
     if (!verifyFile) {
-        fs.remove(tmpPath.c_str());
+        fs.remove(relTmpPath.c_str());
         return false;
     }
     const size_t expectedSize = length + (appendCrc32Trailer ? 4 : 0);
@@ -246,26 +350,40 @@ bool StorageHal::writeFileAtomic(
         Serial.printf("[StorageHal] ERROR: Size mismatch on verify: %u != %u\n",
                       static_cast<unsigned int>(verifyFile.size()), static_cast<unsigned int>(expectedSize));
         verifyFile.close();
-        fs.remove(tmpPath.c_str());
+        fs.remove(relTmpPath.c_str());
         return false;
     }
     verifyFile.close();
 
     // 4. Atomic Replace: Remove existing target and rename temp
-    if (fs.exists(resolved.c_str())) {
-        fs.remove(resolved.c_str());
+    if (fs.exists(relPath.c_str())) {
+        fs.remove(relPath.c_str());
     }
 
-    if (!fs.rename(tmpPath.c_str(), resolved.c_str())) {
+    if (!fs.rename(relTmpPath.c_str(), relPath.c_str())) {
         Serial.printf("[StorageHal] ERROR: Atomic rename failed from %s to %s\n", 
-                      tmpPath.c_str(), resolved.c_str());
-        fs.remove(tmpPath.c_str());
+                      relTmpPath.c_str(), relPath.c_str());
+        fs.remove(relTmpPath.c_str());
         return false;
     }
 
     return true;
 #else
-    (void)path; (void)data; (void)length; (void)appendCrc32Trailer;
+    std::vector<uint8_t> buf;
+    buf.reserve(length + (appendCrc32Trailer ? 4 : 0));
+    if (length > 0 && data) {
+        buf.insert(buf.end(), data, data + length);
+    }
+    if (appendCrc32Trailer) {
+        const uint32_t crc = (length > 0)
+            ? petbot::protocol::petbot_crc32(data, length)
+            : 0xFFFFFFFFU;
+        buf.push_back(static_cast<uint8_t>(crc & 0xFF));
+        buf.push_back(static_cast<uint8_t>((crc >> 8) & 0xFF));
+        buf.push_back(static_cast<uint8_t>((crc >> 16) & 0xFF));
+        buf.push_back(static_cast<uint8_t>((crc >> 24) & 0xFF));
+    }
+    hostFiles_[resolved] = std::move(buf);
     return true;
 #endif
 }
@@ -283,25 +401,31 @@ uint8_t* StorageHal::readFileToPsram(
     *outLength = 0;
     if (outCrc32) *outCrc32 = 0;
 
-#ifdef ESP32
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
     const std::string resolved = resolvePath(path);
-    fs::FS& fs = getFsForPath(resolved);
 
-    if (!fs.exists(resolved.c_str())) {
-        Serial.printf("[StorageHal] File not found: %s\n", resolved.c_str());
+#ifdef ESP32
+    fs::FS& fs = getFsForPath(resolved);
+    const std::string relPath = toFsRelativePath(resolved);
+
+    if (!fs.exists(relPath.c_str())) {
+        Serial.printf("[StorageHal] File not found: %s (%s)\n", resolved.c_str(), relPath.c_str());
         return nullptr;
     }
 
-    fs::File file = fs.open(resolved.c_str(), FILE_READ);
+    fs::File file = fs.open(relPath.c_str(), FILE_READ);
     if (!file) {
-        Serial.printf("[StorageHal] Failed to open file: %s\n", resolved.c_str());
+        Serial.printf("[StorageHal] Failed to open file: %s\n", relPath.c_str());
         return nullptr;
     }
 
     const size_t totalBytes = file.size();
     if (totalBytes == 0) {
         file.close();
-        // Allocate 1-byte null-terminated empty buffer in PSRAM
+        if (verifyTrailingCrc) {
+            return nullptr;
+        }
         auto* emptyBuf = static_cast<uint8_t*>(PsramMemoryManager::allocatePsram(1, 4));
         if (emptyBuf) emptyBuf[0] = '\0';
         *outLength = 0;
@@ -365,8 +489,46 @@ uint8_t* StorageHal::readFileToPsram(
 
     return buffer;
 #else
-    (void)path; (void)outLength; (void)outCrc32; (void)verifyTrailingCrc;
-    return nullptr;
+    auto it = hostFiles_.find(resolved);
+    if (it == hostFiles_.end()) {
+        return nullptr;
+    }
+    const auto& src = it->second;
+    const size_t totalBytes = src.size();
+    if (totalBytes == 0) {
+        if (verifyTrailingCrc) return nullptr;
+        auto* emptyBuf = static_cast<uint8_t*>(PsramMemoryManager::allocatePsram(1, 4));
+        if (emptyBuf) emptyBuf[0] = '\0';
+        *outLength = 0;
+        return emptyBuf;
+    }
+    if (verifyTrailingCrc && totalBytes < 4) {
+        return nullptr;
+    }
+    auto* buffer = static_cast<uint8_t*>(PsramMemoryManager::allocatePsram(totalBytes + 1, 4));
+    if (!buffer) return nullptr;
+    std::memcpy(buffer, src.data(), totalBytes);
+    buffer[totalBytes] = '\0';
+    if (verifyTrailingCrc) {
+        const size_t payloadLen = totalBytes - 4;
+        const uint32_t expectedCrc =
+            static_cast<uint32_t>(buffer[payloadLen]) |
+            (static_cast<uint32_t>(buffer[payloadLen + 1]) << 8) |
+            (static_cast<uint32_t>(buffer[payloadLen + 2]) << 16) |
+            (static_cast<uint32_t>(buffer[payloadLen + 3]) << 24);
+        const uint32_t actualCrc = petbot::protocol::petbot_crc32(buffer, payloadLen);
+        if (actualCrc != expectedCrc) {
+            PsramMemoryManager::freePsram(buffer);
+            return nullptr;
+        }
+        buffer[payloadLen] = '\0';
+        *outLength = payloadLen;
+        if (outCrc32) *outCrc32 = actualCrc;
+    } else {
+        *outLength = totalBytes;
+        if (outCrc32) *outCrc32 = petbot::protocol::petbot_crc32(buffer, totalBytes);
+    }
+    return buffer;
 #endif
 }
 
@@ -380,23 +542,28 @@ void StorageHal::freeBuffer(void* ptr) noexcept {
 bool StorageHal::listDirectory(const char* dirPath, std::vector<FileEntry>& outEntries) noexcept {
     outEntries.clear();
     if (!dirPath) return false;
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
 
-#ifdef ESP32
     const std::string resolved = resolvePath(dirPath);
+#ifdef ESP32
     fs::FS& fs = getFsForPath(resolved);
+    const std::string relDir = toFsRelativePath(resolved);
 
-    fs::File root = fs.open(resolved.c_str());
+    fs::File root = fs.open(relDir.c_str());
     if (!root || !root.isDirectory()) {
-        Serial.printf("[StorageHal] Cannot open directory: %s\n", resolved.c_str());
+        Serial.printf("[StorageHal] Cannot open directory: %s\n", relDir.c_str());
         return false;
     }
 
     fs::File file = root.openNextFile();
     while (file) {
         FileEntry entry{};
-        entry.name = file.name();
+        std::string rawName = file.name() ? file.name() : "";
+        const size_t slashPos = rawName.find_last_of('/');
+        entry.name = (slashPos != std::string::npos) ? rawName.substr(slashPos + 1) : rawName;
         entry.fullPath = resolved;
-        if (entry.fullPath.back() != '/') {
+        if (!entry.fullPath.empty() && entry.fullPath.back() != '/') {
             entry.fullPath += '/';
         }
         entry.fullPath += entry.name;
@@ -404,13 +571,44 @@ bool StorageHal::listDirectory(const char* dirPath, std::vector<FileEntry>& outE
         entry.sizeBytes = file.isDirectory() ? 0 : file.size();
         entry.crc32 = 0; // Quick enumeration leaves crc32 0 until read
 
-        outEntries.push_back(entry);
+        if (!entry.name.empty()) {
+            outEntries.push_back(entry);
+        }
         file = root.openNextFile();
     }
 
     return true;
 #else
-    (void)dirPath; (void)outEntries;
+    std::string prefix = resolved;
+    if (!prefix.empty() && prefix.back() != '/') {
+        prefix += '/';
+    }
+    for (const auto& dir : hostDirs_) {
+        if (dir.rfind(prefix, 0) == 0) {
+            const std::string remainder = dir.substr(prefix.size());
+            if (!remainder.empty() && remainder.find('/') == std::string::npos) {
+                FileEntry entry{};
+                entry.name = remainder;
+                entry.fullPath = dir;
+                entry.isDirectory = true;
+                entry.sizeBytes = 0;
+                outEntries.push_back(entry);
+            }
+        }
+    }
+    for (const auto& kv : hostFiles_) {
+        if (kv.first.rfind(prefix, 0) == 0) {
+            const std::string remainder = kv.first.substr(prefix.size());
+            if (!remainder.empty() && remainder.find('/') == std::string::npos) {
+                FileEntry entry{};
+                entry.name = remainder;
+                entry.fullPath = kv.first;
+                entry.isDirectory = false;
+                entry.sizeBytes = kv.second.size();
+                outEntries.push_back(entry);
+            }
+        }
+    }
     return true;
 #endif
 }
@@ -420,75 +618,165 @@ bool StorageHal::listDirectory(const char* dirPath, std::vector<FileEntry>& outE
 // ============================================================================
 bool StorageHal::exists(const char* path) noexcept {
     if (!path) return false;
-#ifdef ESP32
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
     const std::string resolved = resolvePath(path);
-    return getFsForPath(resolved).exists(resolved.c_str());
+#ifdef ESP32
+    const std::string relPath = toFsRelativePath(resolved);
+    return getFsForPath(resolved).exists(relPath.c_str());
 #else
-    return false;
+    return hostFiles_.find(resolved) != hostFiles_.end() ||
+           std::find(hostDirs_.begin(), hostDirs_.end(), resolved) != hostDirs_.end();
 #endif
 }
 
 bool StorageHal::remove(const char* path) noexcept {
     if (!path) return false;
-#ifdef ESP32
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
     const std::string resolved = resolvePath(path);
-    return getFsForPath(resolved).remove(resolved.c_str());
+#ifdef ESP32
+    const std::string relPath = toFsRelativePath(resolved);
+    return getFsForPath(resolved).remove(relPath.c_str());
 #else
-    return false;
+    return hostFiles_.erase(resolved) > 0;
 #endif
 }
 
 bool StorageHal::rename(const char* fromPath, const char* toPath) noexcept {
     if (!fromPath || !toPath) return false;
-#ifdef ESP32
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
     const std::string resFrom = resolvePath(fromPath);
     const std::string resTo = resolvePath(toPath);
-    fs::FS& fs = getFsForPath(resFrom);
-    if (fs.exists(resTo.c_str())) {
-        fs.remove(resTo.c_str());
+    if (resFrom == resTo) return true;
+
+#ifdef ESP32
+    fs::FS& srcFs = getFsForPath(resFrom);
+    fs::FS& dstFs = getFsForPath(resTo);
+    const std::string relFrom = toFsRelativePath(resFrom);
+    const std::string relTo   = toFsRelativePath(resTo);
+
+    // Ensure destination parent directory exists
+    const size_t slashPos = resTo.find_last_of('/');
+    if (slashPos != std::string::npos && slashPos > 0) {
+        mkdir(resTo.substr(0, slashPos).c_str());
     }
-    return fs.rename(resFrom.c_str(), resTo.c_str());
+
+    if (&srcFs == &dstFs) {
+        if (dstFs.exists(relTo.c_str())) {
+            dstFs.remove(relTo.c_str());
+        }
+        return dstFs.rename(relFrom.c_str(), relTo.c_str());
+    }
+
+    // Cross-filesystem move (e.g., /flash <-> /sd): copy to tmp -> verify -> rename -> delete src
+    fs::File inFile = srcFs.open(relFrom.c_str(), FILE_READ);
+    if (!inFile) {
+        return false;
+    }
+    const size_t totalBytes = inFile.size();
+    const std::string relDstTmp = relTo + ".tmp";
+    fs::File outFile = dstFs.open(relDstTmp.c_str(), FILE_WRITE);
+    if (!outFile) {
+        inFile.close();
+        return false;
+    }
+
+    uint8_t copyBuf[512];
+    size_t copied = 0;
+    bool copyOk = true;
+    while (inFile.available()) {
+        const size_t n = inFile.read(copyBuf, sizeof(copyBuf));
+        if (n == 0) break;
+        if (outFile.write(copyBuf, n) != n) {
+            copyOk = false;
+            break;
+        }
+        copied += n;
+    }
+    outFile.flush();
+    outFile.close();
+    inFile.close();
+
+    if (!copyOk || copied != totalBytes) {
+        dstFs.remove(relDstTmp.c_str());
+        return false;
+    }
+    if (dstFs.exists(relTo.c_str())) {
+        dstFs.remove(relTo.c_str());
+    }
+    if (!dstFs.rename(relDstTmp.c_str(), relTo.c_str())) {
+        dstFs.remove(relDstTmp.c_str());
+        return false;
+    }
+    srcFs.remove(relFrom.c_str());
+    return true;
 #else
-    (void)fromPath; (void)toPath;
+    auto it = hostFiles_.find(resFrom);
+    if (it == hostFiles_.end()) return false;
+    const size_t slashPos = resTo.find_last_of('/');
+    if (slashPos != std::string::npos && slashPos > 0) {
+        mkdir(resTo.substr(0, slashPos).c_str());
+    }
+    hostFiles_[resTo] = it->second;
+    hostFiles_.erase(it);
     return true;
 #endif
 }
 
 bool StorageHal::appendFile(const char* path, const uint8_t* data, size_t length) noexcept {
     if (!path || !data || length == 0) return false;
-#ifdef ESP32
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
     const std::string resolved = resolvePath(path);
+
+    // Ensure parent directory exists
+    const size_t slashPos = resolved.find_last_of('/');
+    if (slashPos != std::string::npos && slashPos > 0) {
+        mkdir(resolved.substr(0, slashPos).c_str());
+    }
+
+#ifdef ESP32
     fs::FS& fs = getFsForPath(resolved);
-    fs::File f = fs.open(resolved.c_str(), FILE_APPEND);
+    const std::string relPath = toFsRelativePath(resolved);
+    fs::File f = fs.open(relPath.c_str(), FILE_APPEND);
     if (!f) return false;
     const size_t written = f.write(data, length);
     f.flush();
     f.close();
     return (written == length);
 #else
-    (void)path; (void)data; (void)length;
+    auto& buf = hostFiles_[resolved];
+    buf.insert(buf.end(), data, data + length);
     return true;
 #endif
 }
 
 size_t StorageHal::getFileSize(const char* path) noexcept {
     if (!path) return 0;
-#ifdef ESP32
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
     const std::string resolved = resolvePath(path);
+#ifdef ESP32
     fs::FS& fs = getFsForPath(resolved);
-    if (!fs.exists(resolved.c_str())) return 0;
+    const std::string relPath = toFsRelativePath(resolved);
+    if (!fs.exists(relPath.c_str())) return 0;
 
-    fs::File file = fs.open(resolved.c_str(), FILE_READ);
+    fs::File file = fs.open(relPath.c_str(), FILE_READ);
     if (!file) return 0;
     const size_t sz = file.size();
     file.close();
     return sz;
 #else
-    return 0;
+    auto it = hostFiles_.find(resolved);
+    return (it != hostFiles_.end()) ? it->second.size() : 0;
 #endif
 }
 
 StorageStats StorageHal::getStats(StorageDevice device) const noexcept {
+    ensureMutexes();
+    RecursiveMutexGuard lock(fsMutex_);
     StorageStats stats{};
 #ifdef ESP32
     if (device == StorageDevice::Flash || (device == StorageDevice::Auto && !isSdMounted_)) {
@@ -500,14 +788,42 @@ StorageStats StorageHal::getStats(StorageDevice device) const noexcept {
         }
     } else if (device == StorageDevice::MicroSD || (device == StorageDevice::Auto && isSdMounted_)) {
         if (isSdMounted_) {
-            stats.totalBytes = static_cast<size_t>(SD.totalBytes());
-            stats.usedBytes  = static_cast<size_t>(SD.usedBytes());
+            stats.totalBytes = SD.totalBytes();
+            stats.usedBytes  = SD.usedBytes();
             stats.freeBytes  = (stats.totalBytes >= stats.usedBytes) ? (stats.totalBytes - stats.usedBytes) : 0;
             stats.isMounted  = true;
         }
     }
 #else
-    (void)device;
+    uint64_t flashUsed = 0;
+    uint64_t sdUsed = 0;
+    for (const auto& kv : hostFiles_) {
+        if (kv.first.rfind("/sd", 0) == 0) sdUsed += kv.second.size();
+        else flashUsed += kv.second.size();
+    }
+    if (device == StorageDevice::MicroSD) {
+        if (isSdMounted_) {
+            stats.totalBytes = 1024ULL * 1024ULL * 1024ULL;
+            stats.usedBytes = sdUsed;
+            stats.freeBytes = (stats.totalBytes >= sdUsed) ? (stats.totalBytes - sdUsed) : 0;
+            stats.isMounted = true;
+        }
+    } else if (device == StorageDevice::Flash) {
+        stats.totalBytes = 6ULL * 1024ULL * 1024ULL;
+        stats.usedBytes = flashUsed;
+        stats.freeBytes = (stats.totalBytes >= flashUsed) ? (stats.totalBytes - flashUsed) : 0;
+        stats.isMounted = isLittleFsMounted_;
+    } else if (isSdMounted_) {
+        stats.totalBytes = 1024ULL * 1024ULL * 1024ULL;
+        stats.usedBytes = sdUsed;
+        stats.freeBytes = (stats.totalBytes >= sdUsed) ? (stats.totalBytes - sdUsed) : 0;
+        stats.isMounted = true;
+    } else if (isLittleFsMounted_) {
+        stats.totalBytes = 6ULL * 1024ULL * 1024ULL;
+        stats.usedBytes = flashUsed;
+        stats.freeBytes = (stats.totalBytes >= flashUsed) ? (stats.totalBytes - flashUsed) : 0;
+        stats.isMounted = true;
+    }
 #endif
     return stats;
 }
@@ -521,38 +837,61 @@ bool StorageHal::queueAsyncWrite(
     if (!path || !data || length == 0 || length > 512) {
         return false;
     }
-
-    for (size_t i = 0; i < ASYNC_WRITE_QUEUE_CAPACITY; ++i) {
-        if (!asyncQueue_[i].pending) {
-            strncpy(asyncQueue_[i].path, path, sizeof(asyncQueue_[i].path) - 1);
-            asyncQueue_[i].path[sizeof(asyncQueue_[i].path) - 1] = '\0';
-            std::memcpy(asyncQueue_[i].payload, data, length);
-            asyncQueue_[i].length = length;
-            asyncQueue_[i].appendCrc = appendCrc32Trailer;
-            asyncQueue_[i].pending = true;
-            return true;
+    const size_t pathLength = std::strlen(path);
+    if (pathLength >= sizeof(asyncQueue_[0].path)) {
+        return false;
+    }
+    ensureMutexes();
+    bool queued = false;
+    {
+        MutexGuard lock(queueMutex_);
+        for (size_t i = 0; i < ASYNC_WRITE_QUEUE_CAPACITY; ++i) {
+            if (!asyncQueue_[i].pending) {
+                std::memcpy(asyncQueue_[i].path, path, pathLength + 1);
+                std::memcpy(asyncQueue_[i].payload, data, length);
+                asyncQueue_[i].length = length;
+                asyncQueue_[i].appendCrc = appendCrc32Trailer;
+                asyncQueue_[i].pending = true;
+                queued = true;
+                break;
+            }
         }
     }
+    if (queued) {
+        return true;
+    }
 
-    // Queue full: execute synchronously as fallback to prevent data loss
+    // Queue full: execute synchronously outside queue lock
     return writeFileAtomic(path, data, length, appendCrc32Trailer);
 }
 
 void StorageHal::processAsyncWrites() noexcept {
-    for (size_t i = 0; i < ASYNC_WRITE_QUEUE_CAPACITY; ++i) {
-        if (asyncQueue_[i].pending) {
-            writeFileAtomic(
-                asyncQueue_[i].path,
-                asyncQueue_[i].payload,
-                asyncQueue_[i].length,
-                asyncQueue_[i].appendCrc
-            );
-            asyncQueue_[i].pending = false;
+    ensureMutexes();
+    AsyncWriteItem localBatch[ASYNC_WRITE_QUEUE_CAPACITY]{};
+    size_t count = 0;
+    {
+        MutexGuard lock(queueMutex_);
+        for (size_t i = 0; i < ASYNC_WRITE_QUEUE_CAPACITY; ++i) {
+            if (asyncQueue_[i].pending) {
+                localBatch[count++] = asyncQueue_[i];
+                asyncQueue_[i].pending = false;
+            }
         }
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        writeFileAtomic(
+            localBatch[i].path,
+            localBatch[i].payload,
+            localBatch[i].length,
+            localBatch[i].appendCrc
+        );
     }
 }
 
 size_t StorageHal::getPendingAsyncWriteCount() const noexcept {
+    ensureMutexes();
+    MutexGuard lock(queueMutex_);
     size_t count = 0;
     for (size_t i = 0; i < ASYNC_WRITE_QUEUE_CAPACITY; ++i) {
         if (asyncQueue_[i].pending) count++;

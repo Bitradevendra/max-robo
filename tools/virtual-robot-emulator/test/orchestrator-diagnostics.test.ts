@@ -140,10 +140,10 @@ describe("Phase 2 Orchestrator, Dual-Core FreeRTOS Tasks & Hardware Diagnostics 
     expect(uiH).toContain("durationMs{200}");
     expect(uiCpp).toContain("durationMs = 200");
 
-    // Two-page horizontal composition and glowing cyan seam
+    // Two-page horizontal composition and crisp monochrome B&W seam
     expect(uiCpp).toContain("fromPage->render(m_transitionCanvas)");
     expect(uiCpp).toContain("toPage->render(canvas)");
-    expect(uiCpp).toContain("drawFastVLine(seamX, 0, H, petbot::hal::colors::Cyan)");
+    expect(uiCpp).toContain("drawFastVLine(seamX, 0, H, petbot::hal::colors::White)");
 
     // Extensible dynamic widget slot APIs
     expect(uiCpp).toContain("registerWidgetPage");
@@ -156,8 +156,8 @@ describe("Phase 2 Orchestrator, Dual-Core FreeRTOS Tasks & Hardware Diagnostics 
   it("verifies Top HUD Toast and Telemetry Overlay implementation", () => {
     const uiCpp = fs.readFileSync(uiManagerCppPath, "utf-8");
 
-    // Top HUD Toast positioning (y = 7)
-    expect(uiCpp).toContain("TOAST_Y = 7");
+    // Top HUD Toast positioning (y = 6, centered on 160px landscape canvas)
+    expect(uiCpp).toContain("TOAST_Y = 6");
     expect(uiCpp).toContain("blendAlpha");
     expect(uiCpp).toContain("drawRoundRect");
 

@@ -81,11 +81,12 @@ describe("HarnessServer WebSocket Transport & Zero-Trust Handshake", () => {
     const serverHandshake = decodeControlPayload(HelloHandshakeSchema, receivedFrame.payload);
     expect(serverHandshake.deviceId).toBe(vault.getIdentity().deviceId);
     expect(serverHandshake.ed25519PublicKeyHex).toBe(vault.getIdentity().ed25519PublicKeyHex);
+    expect(serverHandshake.authChallengeNonce).toHaveLength(64);
 
     ws.close();
   });
 
-  it("authenticates paired robot and triggers MODE_TRANSITION to AGENTIC_CONNECTED in <50ms", async () => {
+  it("authenticates paired robot via challenge-response and triggers MODE_TRANSITION in <50ms", async () => {
     const robotDeviceId = "petbot-esp32-livingroom";
     const robotSecretHex = crypto.randomBytes(32).toString("hex");
     const robotPubKeyHex = crypto.randomBytes(32).toString("hex");
@@ -112,7 +113,17 @@ describe("HarnessServer WebSocket Transport & Zero-Trust Handshake", () => {
         framesReceived.push(frame);
 
         if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
-          // Send Robot's HELLO_HANDSHAKE response back to server
+          const serverHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          const nonce = serverHello.authChallengeNonce!;
+          const authSignatureHex = vault.computeHandshakeHmacHex(
+            robotSecretHex,
+            serverHello.deviceId,
+            nonce,
+            robotDeviceId,
+            robotPubKeyHex
+          );
+
+          // Send Robot's signed HELLO_HANDSHAKE response back to server
           const robotHandshake: HelloHandshake = {
             deviceId: robotDeviceId,
             firmwareVersion: "1.0.0",
@@ -121,6 +132,8 @@ describe("HarnessServer WebSocket Transport & Zero-Trust Handshake", () => {
             sdCardFreeBytes: 28000000000,
             ed25519PublicKeyHex: robotPubKeyHex,
             capabilities: ["audio_pcm", "screen_128x160", "sd_vault", "widgets", "touch_2fa"],
+            authChallengeNonce: nonce,
+            authSignatureHex,
           };
           const payload = encodeControlPayload(HelloHandshakeSchema, robotHandshake);
           const responseFrame = encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1);
@@ -150,6 +163,52 @@ describe("HarnessServer WebSocket Transport & Zero-Trust Handshake", () => {
     expect(activeRobot?.device?.deviceId).toBe(robotDeviceId);
 
     ws.close();
+  });
+
+  it("rejects paired-device impersonation lacking valid challenge signature with 4401", async () => {
+    const robotDeviceId = "petbot-esp32-victim";
+    const robotSecretHex = crypto.randomBytes(32).toString("hex");
+    const robotPubKeyHex = crypto.randomBytes(32).toString("hex");
+    vault.registerPairedDevice({
+      deviceId: robotDeviceId,
+      deviceName: "Victim Robot",
+      role: "ROBOT",
+      ed25519PublicKeyHex: robotPubKeyHex,
+      sharedHmacSecretHex: robotSecretHex,
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${TEST_PORT}`);
+    const parser = new FrameStreamParser();
+
+    const closeCode = await new Promise<number>((resolve) => {
+      ws.on("message", (data: Buffer) => parser.push(new Uint8Array(data)));
+      parser.onFrame((frame) => {
+        if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+          const fakeHandshake: HelloHandshake = {
+            deviceId: robotDeviceId,
+            firmwareVersion: "1.0.0",
+            psramFreeBytes: 0,
+            sdCardCapacityBytes: 0,
+            sdCardFreeBytes: 0,
+            ed25519PublicKeyHex: robotPubKeyHex,
+            capabilities: ["touch_2fa"],
+            // Forged/invalid signature
+            authSignatureHex: "aa".repeat(32),
+          };
+          ws.send(
+            encodeFrame(
+              FrameType.HELLO_HANDSHAKE,
+              encodeControlPayload(HelloHandshakeSchema, fakeHandshake),
+              1
+            )
+          );
+        }
+      });
+      ws.on("close", (code) => resolve(code));
+    });
+
+    expect(closeCode).toBe(4401);
+    expect(server.getActiveRobotSession()).toBeNull();
   });
 
   it("rejects unauthenticated peer frames and closes socket if not paired", async () => {
@@ -208,6 +267,16 @@ describe("HarnessServer WebSocket Transport & Zero-Trust Handshake", () => {
       ws.on("message", (data: Buffer) => parser.push(new Uint8Array(data)));
       parser.onFrame((frame) => {
         if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+          const serverHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          const nonce = serverHello.authChallengeNonce!;
+          const authSignatureHex = vault.computeHandshakeHmacHex(
+            robotSecretHex,
+            serverHello.deviceId,
+            nonce,
+            robotDeviceId,
+            robotPubKeyHex
+          );
+
           const robotHandshake: HelloHandshake = {
             deviceId: robotDeviceId,
             firmwareVersion: "1.0.0",
@@ -216,6 +285,8 @@ describe("HarnessServer WebSocket Transport & Zero-Trust Handshake", () => {
             sdCardFreeBytes: 28000000000,
             ed25519PublicKeyHex: robotPubKeyHex,
             capabilities: ["screen_128x160", "touch_2fa"],
+            authChallengeNonce: nonce,
+            authSignatureHex,
           };
           const payload = encodeControlPayload(HelloHandshakeSchema, robotHandshake);
           ws.send(encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1));
@@ -285,6 +356,16 @@ describe("HarnessServer WebSocket Transport & Zero-Trust Handshake", () => {
       ws.on("message", (data: Buffer) => parser.push(new Uint8Array(data)));
       parser.onFrame((frame) => {
         if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+          const serverHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          const nonce = serverHello.authChallengeNonce!;
+          const authSignatureHex = vault.computeHandshakeHmacHex(
+            robotSecretHex,
+            serverHello.deviceId,
+            nonce,
+            robotDeviceId,
+            robotPubKeyHex
+          );
+
           const robotHandshake: HelloHandshake = {
             deviceId: robotDeviceId,
             firmwareVersion: "1.0.0",
@@ -293,6 +374,8 @@ describe("HarnessServer WebSocket Transport & Zero-Trust Handshake", () => {
             sdCardFreeBytes: 28000000000,
             ed25519PublicKeyHex: robotPubKeyHex,
             capabilities: ["screen_128x160", "touch_2fa"],
+            authChallengeNonce: nonce,
+            authSignatureHex,
           };
           ws.send(
             encodeFrame(

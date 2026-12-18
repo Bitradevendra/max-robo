@@ -6,6 +6,7 @@ namespace petbot::firmware::audio {
 
 SoundManager::SoundManager() {
     m_soundQueue = xQueueCreate(8, sizeof(SoundEffect));
+    m_hookMutex = xSemaphoreCreateMutex();
 }
 
 SoundManager::~SoundManager() {
@@ -13,15 +14,24 @@ SoundManager::~SoundManager() {
         vQueueDelete(m_soundQueue);
         m_soundQueue = nullptr;
     }
+    if (m_hookMutex != nullptr) {
+        vSemaphoreDelete(m_hookMutex);
+        m_hookMutex = nullptr;
+    }
 }
 
 void SoundManager::init() {
     if (m_soundQueue == nullptr) {
         m_soundQueue = xQueueCreate(8, sizeof(SoundEffect));
     }
+    if (m_hookMutex == nullptr) {
+        m_hookMutex = xSemaphoreCreateMutex();
+    }
     // Initialize Audio HAL driver
-    petbot::hal::AudioHal::instance().init();
-    Serial.println("[SoundManager] Audio subsystem initialized for Core 1 sound playback.");
+    if (!petbot::hal::AudioHal::instance().init()) {
+        Serial.println("[SoundManager] Warning: AudioHal initialization returned false.");
+    }
+    Serial.println("[SoundManager] Audio subsystem initialized for Core 0 queued sound playback.");
 }
 
 void SoundManager::triggerSound(SoundEffect effect) {
@@ -65,8 +75,15 @@ void SoundManager::processQueuedSounds() {
                 break;
         }
 
-        if (m_hook) {
-            m_hook(effect);
+        SoundDispatchHook hookCopy;
+        if (m_hookMutex != nullptr && xSemaphoreTake(m_hookMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            hookCopy = m_hook;
+            xSemaphoreGive(m_hookMutex);
+        } else if (m_hookMutex == nullptr) {
+            hookCopy = m_hook;
+        }
+        if (hookCopy) {
+            hookCopy(effect);
         }
     }
 }

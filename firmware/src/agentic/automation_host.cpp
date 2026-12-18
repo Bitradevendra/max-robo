@@ -17,6 +17,27 @@ namespace petbot::firmware::agentic {
 namespace colors = petbot::hal::colors;
 namespace hal = ::petbot::hal;
 
+namespace {
+#ifdef ESP32
+struct AutoHostLock {
+    SemaphoreHandle_t m;
+    bool locked{false};
+    explicit AutoHostLock(SemaphoreHandle_t mtx) noexcept : m(mtx) {
+        if (m) locked = (xSemaphoreTakeRecursive(m, pdMS_TO_TICKS(100)) == pdTRUE);
+    }
+    ~AutoHostLock() {
+        if (locked && m) xSemaphoreGiveRecursive(m);
+    }
+};
+#else
+struct AutoHostLock {
+    std::recursive_mutex& m;
+    explicit AutoHostLock(std::recursive_mutex& mtx) : m(mtx) { m.lock(); }
+    ~AutoHostLock() { m.unlock(); }
+};
+#endif
+} // namespace
+
 AutomationHost& AutomationHost::instance() noexcept {
     static AutomationHost s_instance;
     return s_instance;
@@ -24,11 +45,12 @@ AutomationHost& AutomationHost::instance() noexcept {
 
 AutomationHost::AutomationHost() {
 #ifdef ESP32
-    m_mutex = xSemaphoreCreateMutex();
+    m_mutex = xSemaphoreCreateRecursiveMutex();
 #endif
 }
 
 bool AutomationHost::init() {
+    AutoHostLock lock(m_mutex);
     if (m_initialized) {
         return true;
     }
@@ -84,11 +106,9 @@ bool AutomationHost::init() {
 }
 
 bool AutomationHost::registerAutomation(HostedAutomationRecord record) {
-#ifdef ESP32
-    if (m_mutex && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(50)) == pdTRUE)
-#endif
+    bool modified = false;
     {
-        // Check if automation already exists, replace if so
+        AutoHostLock lock(m_mutex);
         auto it = std::find_if(m_automations.begin(), m_automations.end(),
                                [&](const HostedAutomationRecord& a) { return a.id == record.id; });
 
@@ -99,41 +119,44 @@ bool AutomationHost::registerAutomation(HostedAutomationRecord record) {
             m_automations.push_back(std::move(record));
             Serial.printf("[AutomationHost] Registered new automation: %s\n", m_automations.back().id.c_str());
         }
-
-#ifdef ESP32
-        if (m_mutex) xSemaphoreGive(m_mutex);
-#endif
-        saveToStorage();
-        return true;
+        modified = true;
     }
-    return false;
+    if (modified) {
+        saveToStorage();
+    }
+    return modified;
 }
 
 bool AutomationHost::unregisterAutomation(std::string_view id) {
-#ifdef ESP32
-    if (m_mutex && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(50)) == pdTRUE)
-#endif
+    bool removed = false;
     {
+        AutoHostLock lock(m_mutex);
         auto it = std::find_if(m_automations.begin(), m_automations.end(),
                                [&](const HostedAutomationRecord& a) { return a.id == id; });
 
         if (it != m_automations.end()) {
             m_automations.erase(it);
-#ifdef ESP32
-            if (m_mutex) xSemaphoreGive(m_mutex);
-#endif
-            saveToStorage();
-            return true;
+            removed = true;
         }
-
-#ifdef ESP32
-        if (m_mutex) xSemaphoreGive(m_mutex);
-#endif
     }
-    return false;
+    if (removed) {
+        saveToStorage();
+    }
+    return removed;
+}
+
+std::vector<HostedAutomationRecord> AutomationHost::getAutomations() const {
+    AutoHostLock lock(m_mutex);
+    return m_automations;
+}
+
+size_t AutomationHost::getCount() const noexcept {
+    AutoHostLock lock(m_mutex);
+    return m_automations.size();
 }
 
 const HostedAutomationRecord* AutomationHost::findById(std::string_view id) const {
+    AutoHostLock lock(m_mutex);
     for (const auto& a : m_automations) {
         if (a.id == id) {
             return &a;
@@ -150,6 +173,7 @@ bool AutomationHost::handleTouchGesture(TouchGesture gesture) {
         return false;
     }
 
+    AutoHostLock lock(m_mutex);
     for (auto& a : m_automations) {
         if (a.triggerType == AutomationTriggerType::RobotTouchGesture &&
             a.touchGesture == gesture) {
@@ -164,6 +188,7 @@ bool AutomationHost::handleTouchGesture(TouchGesture gesture) {
 
 bool AutomationHost::checkRtcSchedule(uint8_t hour, uint8_t minute, uint8_t dayOfWeek) {
     bool executedAny = false;
+    AutoHostLock lock(m_mutex);
 
     for (auto& a : m_automations) {
         if (a.triggerType == AutomationTriggerType::ScheduleCron && a.runOfflineOnRtc) {
@@ -184,14 +209,27 @@ bool AutomationHost::checkRtcSchedule(uint8_t hour, uint8_t minute, uint8_t dayO
 }
 
 AutomationExecutionResult AutomationHost::executeAutomation(std::string_view id) {
-    auto* rec = const_cast<HostedAutomationRecord*>(findById(id));
-    if (!rec) {
-        AutomationExecutionResult res;
-        res.success = false;
-        std::snprintf(res.message, sizeof(res.message), "Automation not found");
-        return res;
+    HostedAutomationRecord recCopy{};
+    bool found = false;
+    {
+        AutoHostLock lock(m_mutex);
+        for (auto& a : m_automations) {
+            if (a.id == id) {
+                a.lastTriggeredMs = millis();
+                a.executionCount++;
+                recCopy = a;
+                found = true;
+                break;
+            }
+        }
     }
-    return executeAutomation(*rec);
+    if (found) {
+        return executeAutomation(recCopy);
+    }
+    AutomationExecutionResult res;
+    res.success = false;
+    std::snprintf(res.message, sizeof(res.message), "Automation not found");
+    return res;
 }
 
 AutomationExecutionResult AutomationHost::executeAutomation(HostedAutomationRecord& record) {
@@ -206,6 +244,9 @@ AutomationExecutionResult AutomationHost::executeAutomation(HostedAutomationReco
         Serial.printf("[AutomationHost] Online mode: Forwarding automation %s to Harness RPC...\n", record.id.c_str());
 
         JsonDocument doc;
+        char callIdBuf[48];
+        std::snprintf(callIdBuf, sizeof(callIdBuf), "autohost_%lu", static_cast<unsigned long>(millis()));
+        doc["callId"] = callIdBuf;
         doc["method"] = "trigger_automation";
         JsonObject params = doc["params"].to<JsonObject>();
         params["automationId"] = record.id;
@@ -242,10 +283,8 @@ AutomationExecutionResult AutomationHost::executeAutomation(HostedAutomationReco
         Serial.println("[AutomationHost] Requires physical 2FA touch confirmation.");
     }
 
-    // Render 128x160 Card on ST7735S display
-    auto& canvas = hal::DisplayHal::instance().getCanvas();
-    renderAutomationCard(canvas, record);
-    hal::DisplayHal::instance().swapAndFlushDMA();
+    // Queue safe Core-1 toast overlay instead of unsafely mutating DisplayHal backbuffer across cores
+    ui::UIManager::instance().showToast(record.cardTitle.c_str(), 1800);
 
     // Procedural sound
     hal::AudioHal::instance().playProceduralSound(record.soundId);
@@ -305,6 +344,7 @@ bool AutomationHost::saveToStorage() {
         return false;
     }
 
+    AutoHostLock lock(m_mutex);
     JsonDocument doc;
     JsonArray arr = doc["automations"].to<JsonArray>();
 
@@ -330,14 +370,18 @@ bool AutomationHost::saveToStorage() {
         obj["offlineVaultPath"] = a.offlineVaultPath;
     }
 
-    char jsonBuf[2048];
-    const size_t len = serializeJson(doc, jsonBuf, sizeof(jsonBuf));
+    if (doc.overflowed()) {
+        return false;
+    }
+
+    std::string jsonStr;
+    const size_t len = serializeJson(doc, jsonStr);
     if (len == 0) return false;
 
     hal::StorageHal::instance().mkdir("/sd/vault/automations");
     return hal::StorageHal::instance().writeFileAtomic(
         "/sd/vault/automations/registry.json",
-        reinterpret_cast<const uint8_t*>(jsonBuf),
+        reinterpret_cast<const uint8_t*>(jsonStr.data()),
         len,
         false
     );

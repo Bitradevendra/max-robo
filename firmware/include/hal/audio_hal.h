@@ -55,7 +55,7 @@ inline constexpr size_t   I2S_DMA_BUF_LEN       = AUDIO_FRAME_SAMPLES; // 320 sa
 inline constexpr size_t   DOWNLINK_RING_SAMPLES = 128000;
 
 // Voice Activity Detection default AC RMS threshold (after DC removal)
-inline constexpr uint16_t DEFAULT_VAD_THRESHOLD = 1000;
+inline constexpr uint16_t DEFAULT_VAD_THRESHOLD = 520;
 
 // ============================================================================
 // Procedural Sound Identifiers
@@ -137,25 +137,25 @@ public:
      * Set master speaker playback volume percentage (0 - 100%).
      */
     void setVolumePct(uint8_t volumePct) noexcept;
-    [[nodiscard]] uint8_t getVolumePct() const noexcept { return volumePct_; }
+    [[nodiscard]] uint8_t getVolumePct() const noexcept { return volumePct_.load(std::memory_order_relaxed); }
 
     /**
      * Set or mute speaker amplifier shutdown pin (PIN_SPK_SD_MODE).
      */
     void setSpeakerMute(bool mute) noexcept;
-    [[nodiscard]] bool isSpeakerMuted() const noexcept { return isMuted_; }
+    [[nodiscard]] bool isSpeakerMuted() const noexcept { return isMuted_.load(std::memory_order_relaxed); }
 
     /**
      * Set Voice Activity Detection RMS sensitivity threshold.
      */
-    void setVadThreshold(uint16_t threshold) noexcept { vadThreshold_ = threshold; }
-    [[nodiscard]] uint16_t getVadThreshold() const noexcept { return vadThreshold_; }
-    [[nodiscard]] uint16_t getNoiseFloorRms() const noexcept { return static_cast<uint16_t>(noiseFloorRms_); }
-    [[nodiscard]] uint16_t getLastMicRms() const noexcept { return lastMicRms_; }
-    [[nodiscard]] uint32_t getMicFramesOk() const noexcept { return micFramesOk_; }
-    [[nodiscard]] uint32_t getMicFramesFail() const noexcept { return micFramesFail_; }
-    [[nodiscard]] uint32_t getSpkFramesWritten() const noexcept { return spkFramesWritten_; }
-    [[nodiscard]] uint32_t getSpkI2sErrors() const noexcept { return spkI2sErrors_; }
+    void setVadThreshold(uint16_t threshold) noexcept { vadThreshold_.store(threshold, std::memory_order_relaxed); }
+    [[nodiscard]] uint16_t getVadThreshold() const noexcept { return vadThreshold_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint16_t getNoiseFloorRms() const noexcept { return static_cast<uint16_t>(noiseFloorRms_.load(std::memory_order_relaxed)); }
+    [[nodiscard]] uint16_t getLastMicRms() const noexcept { return lastMicRms_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t getMicFramesOk() const noexcept { return micFramesOk_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t getMicFramesFail() const noexcept { return micFramesFail_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t getSpkFramesWritten() const noexcept { return spkFramesWritten_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t getSpkI2sErrors() const noexcept { return spkI2sErrors_.load(std::memory_order_relaxed); }
 
     /**
      * Check if a procedural sound or downlink voice stream is currently rendering.
@@ -166,6 +166,27 @@ public:
      * Stop active procedural sound playback immediately.
      */
     void stopProceduralSound() noexcept;
+
+    /**
+     * Immediately clear any buffered downlink TTS audio and active procedural effects
+     * for ultra-fast (<5ms) barge-in interruption.
+     */
+    void stopDownlinkPlayback() noexcept;
+
+    /**
+     * Filter (1-pole DC blocker) + adaptive AGC + soft-limiter for INMP441 32-bit I2S frames.
+     * Boosts off-axis / room-distance speech cleanly into int16_t without clipping near-field speech.
+     */
+    static void processMicFrame(
+        const int32_t* rawIn,
+        size_t sampleCount,
+        float& hpPrevIn,
+        float& hpPrevOut,
+        float& agcGain,
+        int16_t* outSamples,
+        uint16_t& outRms,
+        float* rawNoiseFloor = nullptr
+    ) noexcept;
 
     // Direct synthesizer simulation helper (used for host unit tests & DSP verification)
     static void renderProceduralSamples(
@@ -210,21 +231,25 @@ private:
         size_t tail_{0};
         size_t count_{0};
 #ifdef ESP32
-        portMUX_TYPE spinlock_ = portMUX_INITIALIZER_UNLOCKED;
+        mutable portMUX_TYPE spinlock_ = portMUX_INITIALIZER_UNLOCKED;
 #endif
     };
 
-    bool isInitialized_{false};
-    uint8_t volumePct_{100};
-    bool isMuted_{false};
-    uint16_t vadThreshold_{DEFAULT_VAD_THRESHOLD};
-    float noiseFloorRms_{180.0f};
+    std::atomic<bool> isInitialized_{false};
+    std::atomic<uint8_t> volumePct_{100};
+    std::atomic<bool> isMuted_{false};
+    std::atomic<uint16_t> vadThreshold_{DEFAULT_VAD_THRESHOLD};
+    std::atomic<float> noiseFloorRms_{180.0f};
+    float micRawNoiseFloor_{110.0f};
+    float micHpPrevIn_{0.0f};
+    float micHpPrevOut_{0.0f};
+    float micAgcGain_{2.2f};
     uint32_t micWarmupFrames_{0};
-    uint16_t lastMicRms_{0};
-    uint32_t micFramesOk_{0};
-    uint32_t micFramesFail_{0};
-    uint32_t spkFramesWritten_{0};
-    uint32_t spkI2sErrors_{0};
+    std::atomic<uint16_t> lastMicRms_{0};
+    std::atomic<uint32_t> micFramesOk_{0};
+    std::atomic<uint32_t> micFramesFail_{0};
+    std::atomic<uint32_t> spkFramesWritten_{0};
+    std::atomic<uint32_t> spkI2sErrors_{0};
     int32_t micRawBuffer_[AUDIO_FRAME_SAMPLES]{};
     int16_t spkMixBuffer_[AUDIO_FRAME_SAMPLES]{};
     int16_t spkStereoBuffer_[AUDIO_FRAME_SAMPLES * 2]{};
@@ -235,10 +260,17 @@ private:
     std::atomic<SoundId> activeSound_{SoundId::None};
     std::atomic<size_t>  soundSampleIndex_{0};
     std::atomic<size_t>  soundTotalSamples_{0};
+    std::atomic<bool>    stopRequested_{false};
+
+    // MAX98357A Class-D auto-shutdown gating state (thread-safe across Core 0/1)
+    std::atomic<uint32_t> silentFrameStreak_{0};
+    std::atomic<bool>     prevHadAudio_{false};
+    std::atomic<bool>     ampShutdownActive_{false};
 
 #ifdef ESP32
-    QueueHandle_t soundQueue_{nullptr};
-    TaskHandle_t  audioTaskHandle_{nullptr};
+    QueueHandle_t     soundQueue_{nullptr};
+    TaskHandle_t      audioTaskHandle_{nullptr};
+    SemaphoreHandle_t spkGateMutex_{nullptr};
 #endif
 };
 

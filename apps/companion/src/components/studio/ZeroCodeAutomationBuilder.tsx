@@ -23,7 +23,6 @@ import {
   ListChecks,
   SlidersHorizontal,
   Monitor,
-  Wand2,
 } from "lucide-react";
 
 type AutomationDrawer = "STEPS" | "TWEAKS" | "PREVIEW" | null;
@@ -219,7 +218,7 @@ export const ZeroCodeAutomationBuilder: React.FC = () => {
       {/* Compact Prompt + Filter Preset Bar */}
       <div className="bg-white border border-zinc-200 rounded-2xl p-3.5 space-y-2.5">
         <form onSubmit={handleCompilePrompt} className="flex items-center space-x-2">
-          <Wand2 className="w-4 h-4 text-zinc-500 shrink-0" />
+          <SlidersHorizontal className="w-4 h-4 text-zinc-500 shrink-0" />
           <input
             type="text"
             value={promptInput}

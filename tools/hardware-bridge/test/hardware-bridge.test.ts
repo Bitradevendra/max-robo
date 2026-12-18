@@ -63,11 +63,12 @@ describe("Hardware Bridge Suite: ESP32-S3 Physical Circuit Integration", () => {
   });
 
   describe("Cryptographic Pairing Keys & NVS Vault Integration", () => {
-    it("generates and persists Ed25519 and 32-byte shared HMAC pairing secrets", () => {
-      const keys = getOrCreatePairingKeys(tempBaseDir);
+    it("generates and persists Ed25519 and 32-byte shared HMAC pairing secrets with MAC-derived ID", () => {
+      const keys = getOrCreatePairingKeys(tempBaseDir, "c4:9e:7e:13:ab:14");
       expect(keys.sharedHmacSecretHex).toHaveLength(64); // 32 bytes in hex
       expect(keys.ed25519PublicKeyHex).toHaveLength(64); // 32 bytes in hex
       expect(keys.deviceId).toMatch(/^harness-/);
+      expect(keys.robotId).toBe("petbot-c49e7e13ab14");
 
       // Verify files persisted to disk
       const keysPath = path.join(tempBaseDir, "harness-keys.json");
@@ -76,8 +77,8 @@ describe("Hardware Bridge Suite: ESP32-S3 Physical Circuit Integration", () => {
       expect(fs.existsSync(pairedPath)).toBe(true);
 
       const pairedData = JSON.parse(fs.readFileSync(pairedPath, "utf-8"));
-      expect(pairedData.devices["petbot-esp32s3-physical"]).toBeDefined();
-      expect(pairedData.devices["petbot-esp32s3-physical"].sharedHmacSecretHex).toBe(keys.sharedHmacSecretHex);
+      expect(pairedData.devices["petbot-c49e7e13ab14"]).toBeDefined();
+      expect(pairedData.devices["petbot-c49e7e13ab14"].sharedHmacSecretHex).toBe(keys.sharedHmacSecretHex);
     });
 
     it("re-uses existing pairing keys on subsequent runs", () => {

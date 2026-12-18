@@ -343,4 +343,16 @@ describe("OtaUpdateClient - Hardware Transport Mocking", () => {
     );
     expect(client.getProgress().phase).toBe("ERROR");
   });
+
+  it("aborts waitForAck immediately when cancelUpdate() is triggered during silent transport", async () => {
+    const firmware = new Uint8Array(16384);
+    vi.spyOn(connection, "sendRawFrame").mockResolvedValue(true);
+
+    const flashPromise = client.flashFirmware(firmware, "v2.0.4-abort", "ab".repeat(64));
+    setTimeout(() => {
+      client.cancelUpdate();
+    }, 30);
+
+    await expect(flashPromise).rejects.toThrow("aborted");
+  });
 });

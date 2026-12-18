@@ -5,18 +5,29 @@ import { ShieldAlert, Check, X, Lock } from "lucide-react";
 export const Touch2FaModal: React.FC = () => {
   const { active2FaChallenge, respondTo2Fa } = usePetBotStore();
   const [secondsRemaining, setSecondsRemaining] = useState(25);
+  const [showDetails, setShowDetails] = useState(false);
 
   useEffect(() => {
     if (!active2FaChallenge) {
       setSecondsRemaining(25);
+      setShowDetails(false);
       return;
     }
+
+    const initialSec = Math.max(1, Math.ceil((active2FaChallenge.expiresInMs || 25000) / 1000));
+    setSecondsRemaining(initialSec);
+    let timedOut = false;
 
     const interval = setInterval(() => {
       setSecondsRemaining((prev) => {
         if (prev <= 1) {
-          clearInterval(interval);
-          void respondTo2Fa(false);
+          if (!timedOut) {
+            timedOut = true;
+            clearInterval(interval);
+            setTimeout(() => {
+              void respondTo2Fa(false);
+            }, 0);
+          }
           return 0;
         }
         return prev - 1;
@@ -55,7 +66,20 @@ export const Touch2FaModal: React.FC = () => {
         <div className="flex flex-col items-center justify-center p-4 rounded-xl bg-zinc-50 border border-zinc-200 space-y-2 text-center">
           <Lock className="w-6 h-6 text-zinc-800" strokeWidth={1.75} />
           <div className="text-xs font-mono text-zinc-800">Right Ear: Approve · Left Ear: Deny</div>
-          <div className="text-[11px] font-mono text-zinc-500">Side Button: More Details</div>
+          <button
+            type="button"
+            onClick={() => setShowDetails((d) => !d)}
+            className="text-[11px] font-mono text-zinc-600 underline hover:text-zinc-950"
+          >
+            {showDetails ? "Hide Details" : "More Details"}
+          </button>
+          {showDetails && (
+            <div className="w-full mt-2 p-2.5 rounded-lg bg-white border border-zinc-200 text-left text-[11px] font-mono text-zinc-700 space-y-1">
+              <div>Challenge: {active2FaChallenge.challengeId}</div>
+              <div>Risk Tier: {active2FaChallenge.riskTier}</div>
+              <div className="truncate">Nonce: {active2FaChallenge.nonce}</div>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-2 gap-3">

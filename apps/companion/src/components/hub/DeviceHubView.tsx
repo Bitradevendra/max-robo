@@ -57,7 +57,9 @@ export const DeviceHubView: React.FC = () => {
     studioState,
     setDraftWidget,
     setActiveTab,
+    setStudioTab,
     setMode,
+    robotFirmwareVersion: liveRobotFirmwareVersion,
     quickNotes,
     setQuickNotes,
     habits,
@@ -73,7 +75,8 @@ export const DeviceHubView: React.FC = () => {
   const [newHabitName, setNewHabitName] = useState("");
   const [isSyncing, setIsSyncing] = useState(false);
   const [isOtaModalOpen, setIsOtaModalOpen] = useState(false);
-  const [robotFirmwareVersion, setRobotFirmwareVersion] = useState("v2.0.0");
+  const [otaFirmwareOverride, setOtaFirmwareOverride] = useState<string | null>(null);
+  const robotFirmwareVersion = otaFirmwareOverride ?? liveRobotFirmwareVersion ?? "v2.0.0";
 
   const activeWidget =
     installedWidgets.find((w) => w.manifest.id === activeWidgetId) || installedWidgets[0]!;
@@ -118,6 +121,7 @@ export const DeviceHubView: React.FC = () => {
 
   const handleEditInStudio = (widget: WidgetPackage) => {
     setDraftWidget(widget);
+    setStudioTab("WIDGETS");
     setActiveTab("STUDIO");
     webAudioSynth.play("TICK");
   };
@@ -163,6 +167,7 @@ export const DeviceHubView: React.FC = () => {
               widget={activeWidget}
               stateSlots={studioState.simulatorSlots}
               petEmotion={previewEmotion}
+              onNavigatePage={(pageId) => void setActiveWidget(pageId)}
               initialScale={1.32}
             />
           </div>
@@ -606,7 +611,7 @@ export const DeviceHubView: React.FC = () => {
         onClose={() => setIsOtaModalOpen(false)}
         currentVersion={robotFirmwareVersion}
         onUpdateCompleted={(newVer) => {
-          setRobotFirmwareVersion(newVer);
+          setOtaFirmwareOverride(newVer);
           showToast(`Firmware updated to ${newVer}`);
         }}
       />

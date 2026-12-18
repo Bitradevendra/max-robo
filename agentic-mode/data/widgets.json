@@ -1,0 +1,57 @@
+[
+  {
+    "id": "widget-clock",
+    "type": "clock",
+    "title": "DIGITAL CLOCK",
+    "metric": "AUTO_TIME",
+    "icon": "clock",
+    "color": "#00f0ff",
+    "intervalMs": 1000,
+    "enabled": true,
+    "order": 0
+  },
+  {
+    "id": "widget-habits",
+    "type": "habits",
+    "title": "DAILY HABITS",
+    "metric": "3 / 4 COMPLETED",
+    "icon": "check",
+    "color": "#10b981",
+    "intervalMs": 5000,
+    "enabled": true,
+    "order": 1
+  },
+  {
+    "id": "widget-notes",
+    "type": "notes",
+    "title": "QUICK NOTE",
+    "metric": "LOBO Agentic Mode Active",
+    "icon": "document",
+    "color": "#f59e0b",
+    "intervalMs": 5000,
+    "enabled": true,
+    "order": 2
+  },
+  {
+    "id": "widget-stats",
+    "type": "stats",
+    "title": "SYSTEM MONITOR",
+    "metric": "CPU 12% | RAM 4.2GB",
+    "icon": "zap",
+    "color": "#8b5cf6",
+    "intervalMs": 2000,
+    "enabled": true,
+    "order": 3
+  },
+  {
+    "id": "widget-custom",
+    "type": "custom",
+    "title": "SPRINT GOALS",
+    "metric": "8 / 10 TASKS DONE",
+    "icon": "star",
+    "color": "#f43f5e",
+    "intervalMs": 10000,
+    "enabled": true,
+    "order": 4
+  }
+]

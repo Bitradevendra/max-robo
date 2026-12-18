@@ -327,6 +327,14 @@ export const HelloHandshakeSchema = z.object({
   sdCardFreeBytes: z.number().nonnegative(),
   ed25519PublicKeyHex: z.string().length(64),
   capabilities: z.array(z.string()),
+  wifiConnected: z.boolean().optional(),
+  wifiIp: z.string().max(64).optional(),
+  wsPort: z.number().int().min(1).max(65535).optional(),
+  batteryPercent: z.number().int().min(0).max(100).optional(),
+  isCharging: z.boolean().optional(),
+  otaConfigured: z.boolean().optional(),
+  authChallengeNonce: z.string().min(16).max(128).optional(),
+  authSignatureHex: z.string().regex(/^[0-9a-fA-F]{64}([0-9a-fA-F]{64})?$/).optional(),
 });
 export type HelloHandshake = z.infer<typeof HelloHandshakeSchema>;
 
@@ -365,10 +373,13 @@ export const SdVaultListReqSchema = z.object({
 export type SdVaultListReq = z.infer<typeof SdVaultListReqSchema>;
 
 export const SdVaultEntrySchema = z.object({
+  fileId: z.string().max(64).optional(),
   name: z.string().min(1).max(64),
   isDirectory: z.boolean(),
   sizeBytes: z.number().int().nonnegative(),
   modifiedTimestamp: z.number().int().nonnegative(),
+  sha256Hex: z.string().max(64).optional(),
+  storageMedium: z.enum(["SD", "FLASH"]).optional(),
 });
 export type SdVaultEntry = z.infer<typeof SdVaultEntrySchema>;
 

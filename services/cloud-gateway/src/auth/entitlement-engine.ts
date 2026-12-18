@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { SignJWT, jwtVerify, type JWTPayload } from "jose";
 import {
   FrameType,
@@ -136,11 +136,28 @@ export class EntitlementEngine {
   private readonly userDevices = new Map<string, Set<string>>(); // userId -> Set<deviceId>
 
   constructor(options?: EntitlementEngineOptions) {
-    const rawSecret =
+    const configuredSecret =
       options?.jwtSecret ??
       process.env["JWT_SECRET"] ??
-      "petbot-production-default-secure-hmac-sha256-signing-key-32chars";
-    this.jwtSecretBytes = new TextEncoder().encode(rawSecret);
+      process.env["PETBOT_JWT_SECRET"];
+
+    if (process.env["NODE_ENV"] === "production") {
+      if (!configuredSecret || configuredSecret.length < 32) {
+        throw new Error(
+          "FATAL: JWT_SECRET (minimum 32 characters) must be configured in production."
+        );
+      }
+      this.jwtSecretBytes = new TextEncoder().encode(configuredSecret);
+    } else if (configuredSecret && configuredSecret.length > 0) {
+      if (configuredSecret.length < 32) {
+        throw new Error("JWT secret must be at least 32 characters long.");
+      }
+      this.jwtSecretBytes = new TextEncoder().encode(configuredSecret);
+    } else {
+      // Ephemeral CSPRNG key in non-production environments (never a hardcoded static fallback)
+      this.jwtSecretBytes = randomBytes(32);
+    }
+
     this.tokenTtlSeconds = options?.tokenTtlSeconds ?? 30 * 24 * 60 * 60; // 30 days
     this.issuer = options?.issuer ?? "petbot-cloud-gateway";
     this.audience = options?.audience ?? "petbot-ecosystem";
@@ -267,6 +284,9 @@ export class EntitlementEngine {
 
     const existing = this.devices.get(deviceId);
     if (existing) {
+      if (existing.ownerUserId !== userId) {
+        throw new Error(`Device "${deviceId}" is already registered to another owner`);
+      }
       if (devicePublicKeyHex && existing.devicePublicKeyHex !== devicePublicKeyHex) {
         existing.devicePublicKeyHex = devicePublicKeyHex;
       }
@@ -404,11 +424,11 @@ export class EntitlementEngine {
     jwtToken: string
   ): string {
     const device = this.devices.get(deviceId);
-    const secretHex = device
-      ? device.deviceSharedSecretHex
-      : "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    if (!device) {
+      throw new Error(`Cannot compute device HMAC for unregistered device "${deviceId}"`);
+    }
 
-    const hmac = createHmac("sha256", Buffer.from(secretHex, "hex"));
+    const hmac = createHmac("sha256", Buffer.from(device.deviceSharedSecretHex, "hex"));
     hmac.update(`${deviceId}:${tier}:${expiresAt}:${voiceAiEnabled ? 1 : 0}:${jwtToken}`);
     return hmac.digest("hex");
   }
@@ -429,10 +449,12 @@ export class EntitlementEngine {
       user = this.registerUser(userId);
     }
 
-    // Auto-register device if not already paired
+    // Auto-register device if not already paired, or enforce existing owner
     let device = this.devices.get(deviceId);
     if (!device) {
       device = this.registerDevice(userId, deviceId);
+    } else if (device.ownerUserId !== userId) {
+      throw new Error(`Device "${deviceId}" belongs to another user`);
     }
 
     const capabilities = this.getCapabilities(tier);
@@ -510,6 +532,7 @@ export class EntitlementEngine {
     const { payload } = await jwtVerify(jwt, this.jwtSecretBytes, {
       issuer: this.issuer,
       audience: this.audience,
+      algorithms: ["HS256"],
     });
 
     return payload as unknown as EntitlementJwtClaims;
@@ -526,32 +549,28 @@ export class EntitlementEngine {
     jwtToken: string,
     providedSignatureHex: string
   ): boolean {
-    const expected = this.computeDeviceHmac(
+    if (!this.devices.has(deviceId)) {
+      return false;
+    }
+
+    const normalized = providedSignatureHex.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(normalized)) {
+      return false;
+    }
+
+    const expectedHex = this.computeDeviceHmac(
       deviceId,
       tier,
       expiresAt,
       voiceAiEnabled,
       jwtToken
     );
-    if (expected.toLowerCase() === providedSignatureHex.toLowerCase()) {
-      return true;
+    const expectedBuf = Buffer.from(expectedHex, "hex");
+    const providedBuf = Buffer.from(normalized, "hex");
+    if (expectedBuf.length !== providedBuf.length) {
+      return false;
     }
 
-    const device = this.devices.get(deviceId);
-    if (device) {
-      const placeholderToken = `${device.ownerUserId}.${deviceId}.${tier}.${expiresAt}`;
-      const expectedPlaceholder = this.computeDeviceHmac(
-        deviceId,
-        tier,
-        expiresAt,
-        voiceAiEnabled,
-        placeholderToken
-      );
-      if (expectedPlaceholder.toLowerCase() === providedSignatureHex.toLowerCase()) {
-        return true;
-      }
-    }
-
-    return false;
+    return timingSafeEqual(expectedBuf, providedBuf);
   }
 }

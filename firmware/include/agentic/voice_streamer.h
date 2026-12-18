@@ -12,6 +12,11 @@
 #include "hal/audio_hal.h"
 #include "ui/expression_engine.h"
 
+#ifdef ESP32
+#include <WiFiUdp.h>
+#endif
+#include "agentic/udp_audio_protocol.h"
+
 namespace petbot::firmware::agentic {
 
 using petbot::protocol::PetBotFrameHeader;
@@ -85,7 +90,7 @@ public:
 
     /**
      * Feeds 16kHz audio samples into the on-chip ESP-SR WakeNet detection engine.
-     * @return true if wake-word ("Hi ESP" / "Hey Lobo") is recognized.
+     * @return true if wake-word ("Hey Lobo") is recognized.
      */
     bool checkWakeWord(const int16_t* samples, size_t sampleCount);
 
@@ -101,12 +106,41 @@ public:
      * Core 0 / Audio loop update: reads mic samples, evaluates VAD, transmits uplink frames.
      */
     void update(uint32_t nowMs);
+    [[nodiscard]] bool didLastUpdateSampleMic() const noexcept { return m_lastUpdateSampledMic; }
 
     /**
      * Protocol Frame Handlers
      */
     void handleSubscriptionSync(const uint8_t* payload, size_t len);
     void handleAudioDownlink(const PetBotFrameHeader& header, const uint8_t* payload, size_t len);
+
+    /**
+     * Immediately interrupt active TTS/procedural playback (barge-in from Desktop or Mobile).
+     */
+    void interruptPlayback(bool enterListening = true);
+
+    /**
+     * Set or refresh the LAN UDP host target (Desktop PC / Mobile IP + port) for live mic streaming.
+     */
+    void setUdpTarget(uint32_t ipv4Addr, uint16_t port = UDP_AUDIO_UPLINK_PORT, bool lockHost = false);
+    [[nodiscard]] bool isAuthorizedUdpSender(uint32_t senderIp, uint32_t nowMs) const noexcept;
+    bool handleUdpControlPacket(const uint8_t* data, size_t len, uint32_t senderIp, uint32_t nowMs);
+    [[nodiscard]] uint32_t getDownlinkDropCount() const noexcept { return m_downlinkDropCount; }
+    [[nodiscard]] uint32_t getDownlinkDupOrStaleCount() const noexcept { return m_downlinkDupOrStaleCount; }
+    void resetDownlinkSeqState() noexcept {
+        m_downlinkSeqActive = false;
+        m_lastDownlinkSeq = 0;
+        m_lastDownlinkSample = 0;
+        m_downlinkDropCount = 0;
+        m_downlinkDupOrStaleCount = 0;
+    }
+    void setRemoteWakeMode(bool enabled) noexcept { m_remoteWakeMode = enabled; }
+    [[nodiscard]] bool isRemoteWakeMode() const noexcept { return m_remoteWakeMode; }
+    void setRemoteVoiceState(const char* state, const char* detail = nullptr);
+    void startCommandListening(uint16_t silenceGapMs = 2000, bool navigate = true, bool useHostMic = false);
+    [[nodiscard]] bool isCommandListeningMode() const noexcept { return m_commandListeningMode; }
+    [[nodiscard]] uint16_t getCommandSilenceGapMs() const noexcept { return m_commandSilenceGapMs; }
+    [[nodiscard]] bool isCommandUsingHostMic() const noexcept { return m_commandUseHostMic; }
 
     /**
      * Checks if the upsell promotion prompt is currently visible.
@@ -139,32 +173,75 @@ private:
     uint32_t m_vadHangoverEndMs{0};
     uint32_t m_echoBlankUntilMs{0};
     uint32_t m_thinkingStartMs{0};
-    bool m_isThinking{false};
-    bool m_wasSpeaking{false};
+    std::atomic<bool> m_isThinking{false};
+    std::atomic<bool> m_wasSpeaking{false};
+    uint16_t m_commandSilenceGapMs{2000};
+    std::atomic<bool> m_commandListeningMode{false};
+    uint32_t m_commandListenStartMs{0};
+    uint32_t m_commandListenDeadlineMs{0};
 
     // Upsell Prompt State
-    bool m_upsellPromptActive{false};
+    std::atomic<bool> m_upsellPromptActive{false};
     uint32_t m_upsellStartTimeMs{0};
 
     // Downlink Audio active tracking
     uint32_t m_lastDownlinkPacketMs{0};
-    bool m_isReceivingDownlink{false};
+    std::atomic<bool> m_isReceivingDownlink{false};
+    bool m_downlinkSeqActive{false};
+    uint16_t m_lastDownlinkSeq{0};
+    int16_t m_lastDownlinkSample{0};
+    uint32_t m_downlinkDropCount{0};
+    uint32_t m_downlinkDupOrStaleCount{0};
 
     // Dynamic Widget Return after Voice Conversation
     char m_previousWidgetPageId[32]{0};
-    bool m_hasSavedWidgetReturn{false};
+    std::atomic<bool> m_hasSavedWidgetReturn{false};
     uint32_t m_lastVoiceActivityMs{0};
     bool m_hasEnteredSleepState{false};
+    bool m_commandUseHostMic{false};
     uint32_t m_silenceReturnMs{15000};
-    bool m_wakeWordEnabled{true};
+    std::atomic<bool> m_wakeWordEnabled{true};
+    std::atomic<bool> m_remoteWakeMode{false};
+    std::atomic<bool> m_lastUpdateSampledMic{false};
 
-    // Built-in ESP32-S3 WakeNet Engine
-    char m_wakeWordPhrase[32]{"Hi ESP"};
+    // Fast UDP LAN audio streaming (ESP32 -> Desktop / Mobile wake-word + STT) & control/interrupt
+    uint32_t m_udpSeq{0};
+    uint32_t m_udpTargetIpRaw{0};
+    uint16_t m_udpTargetPort{UDP_AUDIO_UPLINK_PORT};
+    uint32_t m_udpTargetLastSeenMs{0};
+    bool m_udpHostLocked{false};
+    uint32_t m_udpHostLockExpiryMs{0};
+    uint32_t m_lastPeerCheckMs{0};
+    bool m_udpSocketsBound{false};
+    uint8_t m_udpTxBuf[UDP_UPLINK_HEADER_BYTES + UPLINK_FRAME_BYTES]{};
+#ifdef ESP32
+    int m_udpTxSock{-1};
+    WiFiUDP m_udpAudioTx{};
+    WiFiUDP m_udpCtrlRx{};
+    WiFiUDP m_udpDiscRx{};
+#endif
+
+    void pollUdpControl(uint32_t nowMs);
+    void pollUdpDiscovery();
+    void streamUdpMicFrame(const int16_t* samples, uint16_t rmsEnergy, bool localVad, uint32_t nowMs);
+    void applyDownlinkSamples(
+        const int16_t* samples,
+        size_t sampleCount,
+        uint8_t visemeMouthOpen,
+        uint8_t emotionId,
+        uint32_t nowMs,
+        bool hasSeq = false,
+        uint16_t seq = 0
+    );
+
+    // Built-in ESP32-S3 WakeNet Engine (strictly locked to "Hey Lobo")
+    char m_wakeWordPhrase[32]{"Hey Lobo"};
     bool m_wakeNetInitialized{false};
     uint32_t m_lastWakeTriggerMs{0};
     uint32_t m_wakeWindowStartMs{0};
     uint16_t m_wakeConsecutiveHits{0};
     uint32_t m_updateTicks{0};
+    bool m_initialized{false};
     // Preallocated scratch buffers (keeps FreeRTOS task stack small and fragmentation zero)
     int16_t m_micSamples[UPLINK_FRAME_SAMPLES]{};
     uint8_t m_uplinkTxBuffer[sizeof(AudioUplinkHeader) + UPLINK_FRAME_BYTES]{};

@@ -13,6 +13,9 @@ import {
 import type { OSAutomationAdapter } from "../os/os-adapters.js";
 import type { HarnessServer } from "../transport/harness-server.js";
 import { AuditLogger, type AuditStatus } from "./audit-logger.js";
+import { validatePathSafety } from "./path-safety.js";
+
+export { validatePathSafety };
 
 /**
  * Zod schema for capability definitions.
@@ -100,84 +103,6 @@ export const DEFAULT_APPROVED_WORKFLOWS = [
   "organizeDownloadsFolder",
   "clipboard_summarize",
 ];
-
-/**
- * Validates path security against directory traversal, system roots, and sensitive dotfiles.
- */
-export function validatePathSafety(candidatePath: string): { safe: boolean; reason?: string } {
-  if (typeof candidatePath !== "string") {
-    return { safe: false, reason: "Path must be a string" };
-  }
-
-  // 1. Check for null bytes or illegal control characters
-  if (/[\0\r\n]/.test(candidatePath)) {
-    return { safe: false, reason: "Path contains illegal null bytes or line breaks" };
-  }
-
-  // 2. Reject parent directory traversal sequences: '..'
-  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(candidatePath) || candidatePath.includes("..")) {
-    return { safe: false, reason: "Path traversal sequence '..' detected" };
-  }
-
-  const normalized = path.normalize(candidatePath);
-
-  // 3. Reject system root directories
-  const lowerNorm = normalized.toLowerCase().replace(/\\/g, "/");
-  const dangerousRoots = [
-    "/",
-    "c:/",
-    "c:",
-    "c:/windows",
-    "c:/program files",
-    "c:/program files (x86)",
-    "c:/system volume information",
-    "/etc",
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/var",
-    "/root",
-    "/boot",
-    "/dev",
-    "/system",
-    "/library",
-  ];
-
-  for (const root of dangerousRoots) {
-    if (lowerNorm === root || lowerNorm === `${root}/`) {
-      return {
-        safe: false,
-        reason: `Direct access to system root directory "${candidatePath}" is prohibited`,
-      };
-    }
-  }
-
-  // 4. Reject sensitive dotfiles and credential directories in user home or paths
-  const sensitivePatterns = [
-    /\.ssh(?:\/|\\|$)/i,
-    /\.petbot(?:\/|\\|$)/i,
-    /\.aws(?:\/|\\|$)/i,
-    /\.gnupg(?:\/|\\|$)/i,
-    /\.config(?:\/|\\|$)/i,
-    /\.bashrc/i,
-    /\.zshrc/i,
-    /\.profile/i,
-    /\.env/i,
-    /id_rsa/i,
-    /id_ed25519/i,
-  ];
-
-  for (const pattern of sensitivePatterns) {
-    if (pattern.test(candidatePath)) {
-      return {
-        safe: false,
-        reason: `Access to sensitive credential or configuration path "${candidatePath}" is prohibited`,
-      };
-    }
-  }
-
-  return { safe: true };
-}
 
 /**
  * Capability-Based Action Sandbox, Risk-Tier Policy Gate, Physical Touch 2FA Interceptor,
@@ -352,6 +277,88 @@ export class CapabilitySandbox extends EventEmitter {
 
     this.emit("emergencyKillSwitch", result);
     return result;
+  }
+
+  /**
+   * Validates path safety and Tier-3 Touch 2FA for HeadlessPartnerToolBus calls.
+   */
+  public async validateToolCall(
+    toolName: string,
+    params: Record<string, any> | undefined,
+    riskTier: RiskTier,
+    callerDeviceId: string,
+    options?: { skipTouch2Fa?: boolean; timeoutMs?: number; callId?: string }
+  ): Promise<{ ok: boolean; error?: string; riskTier: RiskTier; callId: string }> {
+    const callId =
+      options?.callId ?? `tool_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    const pathViolation = this.detectPathViolations(params);
+    if (pathViolation) {
+      this.auditLogger.log({
+        id: callId,
+        sourceDeviceId: callerDeviceId,
+        actionId: toolName,
+        riskTier,
+        status: "BLOCKED_UNAUTHORIZED",
+        humanSummary: `Blocked path security violation in tool '${toolName}': ${pathViolation}`,
+        details: { violation: pathViolation, params },
+      });
+      return {
+        ok: false,
+        error: `PATH_TRAVERSAL_DETECTED: ${pathViolation}`,
+        riskTier,
+        callId,
+      };
+    }
+
+    if (riskTier === RiskTier.TIER_3_2FA_REQUIRED && !options?.skipTouch2Fa) {
+      const humanPrompt = `Approve high-privilege tool '${toolName}'`;
+      this.auditLogger.log({
+        id: callId,
+        sourceDeviceId: callerDeviceId,
+        actionId: toolName,
+        riskTier,
+        status: "AWAITING_ROBOT_2FA",
+        humanSummary: `Awaiting Robot Touch 2FA for tool: ${toolName}`,
+        details: { toolName, callerDeviceId },
+      });
+
+      if (!this.server) {
+        this.auditLogger.updateStatus(callId, "DENIED_BY_TOUCH", {
+          humanSummary: `Blocked ${toolName}: No active WebSocket server to request 2FA`,
+        });
+        return {
+          ok: false,
+          error: "HARDWARE_2FA_DENIED",
+          riskTier,
+          callId,
+        };
+      }
+
+      const timeoutMs = options?.timeoutMs ?? 15000;
+      const isApproved = await this.server.requestHardwareTouch2FA(
+        humanPrompt,
+        RiskTier.TIER_3_2FA_REQUIRED,
+        timeoutMs
+      );
+      if (!isApproved) {
+        this.auditLogger.updateStatus(callId, "DENIED_BY_TOUCH", {
+          humanSummary: `Blocked ${toolName}: Denied on Robot Touch Sensor or timed out`,
+        });
+        return {
+          ok: false,
+          error: "HARDWARE_2FA_DENIED",
+          riskTier,
+          callId,
+        };
+      }
+
+      this.auditLogger.updateStatus(callId, "APPROVED_BY_TOUCH", {
+        humanSummary: `Approved tool ${toolName} via Robot Physical Touch`,
+      });
+    }
+
+    return { ok: true, riskTier, callId };
   }
 
   /**
@@ -588,15 +595,44 @@ export class CapabilitySandbox extends EventEmitter {
     }
   }
 
-  private detectPathViolations(params?: Record<string, any>): string | null {
+  public detectPathViolations(params?: Record<string, any>): string | null {
     if (!params || typeof params !== "object") {
       return null;
     }
 
-    const checkValue = (val: unknown): string | null => {
+    const nonPathTextKeys = new Set([
+      "content",
+      "code",
+      "script",
+      "description",
+      "commitMessage",
+      "explanation",
+      "title",
+      "body",
+      "message",
+      "query",
+      "replacement",
+      "searchPattern",
+      "pattern",
+      "text",
+    ]);
+
+    const checkValue = (val: unknown, keyName?: string): string | null => {
       if (typeof val === "string") {
-        // Only run path checks if string looks like a path or argument containing separators
-        if (val.includes("/") || val.includes("\\") || val.includes("..") || val.startsWith(".")) {
+        if (keyName && nonPathTextKeys.has(keyName)) {
+          return null;
+        }
+        if ((keyName === "url" || keyName === "cdpUrl") && /^[a-zA-Z]+:\/\//.test(val) && !val.includes("..")) {
+          return null;
+        }
+        // Run path checks on path-like separators, dots, relative specs, and Windows drive-relative paths (e.g. C:secret.txt)
+        if (
+          val.includes("/") ||
+          val.includes("\\") ||
+          val.includes("..") ||
+          val.startsWith(".") ||
+          /^[A-Za-z]:/.test(val)
+        ) {
           const res = validatePathSafety(val);
           if (!res.safe) {
             return res.reason ?? "Invalid path";
@@ -604,12 +640,12 @@ export class CapabilitySandbox extends EventEmitter {
         }
       } else if (Array.isArray(val)) {
         for (const item of val) {
-          const res = checkValue(item);
+          const res = checkValue(item, keyName);
           if (res) return res;
         }
       } else if (typeof val === "object" && val !== null) {
-        for (const child of Object.values(val)) {
-          const res = checkValue(child);
+        for (const [childKey, childVal] of Object.entries(val)) {
+          const res = checkValue(childVal, childKey);
           if (res) return res;
         }
       }

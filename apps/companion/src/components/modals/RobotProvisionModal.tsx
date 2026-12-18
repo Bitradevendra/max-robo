@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { usePetBotStore } from "../../store/usePetBotStore.js";
 import { robotConnection } from "../../services/robot-connection.js";
 import { webAudioSynth } from "../../services/web-audio-synth.js";
@@ -32,6 +32,23 @@ export const RobotProvisionModal: React.FC = () => {
   const [showAdvancedHost, setShowAdvancedHost] = useState(false);
   const [stage, setStage] = useState<"IDLE" | "SENDING" | "DONE">("IDLE");
   const [connectStatus, setConnectStatus] = useState<string | null>(null);
+  const [isLinking, setIsLinking] = useState(false);
+
+  useEffect(() => {
+    if (isProvisionModalOpen) {
+      setSsid(wifiProvisionConfig.ssid);
+      setHarnessHost(wifiProvisionConfig.harnessHost);
+      setHarnessPort(String(wifiProvisionConfig.harnessPort));
+      setStage("IDLE");
+      setConnectStatus(null);
+      setIsLinking(false);
+    }
+  }, [
+    isProvisionModalOpen,
+    wifiProvisionConfig.ssid,
+    wifiProvisionConfig.harnessHost,
+    wifiProvisionConfig.harnessPort,
+  ]);
 
   if (!isProvisionModalOpen) return null;
 
@@ -64,17 +81,22 @@ export const RobotProvisionModal: React.FC = () => {
 
   const handlePairBle = async () => {
     webAudioSynth.play("TICK");
+    setIsLinking(true);
     setConnectStatus("Scanning nearby Bluetooth devices...");
-    const ok = await connectBle();
-    if (ok || usePetBotStore.getState().connectionState === "AGENTIC_ONLINE") {
-      webAudioSynth.play("SUCCESS");
-      setConnectStatus("Connected to Lobo over Bluetooth LE.");
-    } else {
-      webAudioSynth.play("WARNING");
-      setConnectStatus(
-        robotConnection.getLastConnectionError() ||
-          "No nearby Lobo responded. Power on Lobo and enable Bluetooth."
-      );
+    try {
+      const ok = await connectBle();
+      if (ok || usePetBotStore.getState().connectionState === "AGENTIC_ONLINE") {
+        webAudioSynth.play("SUCCESS");
+        setConnectStatus("Connected to Lobo over Bluetooth LE.");
+      } else {
+        webAudioSynth.play("WARNING");
+        setConnectStatus(
+          robotConnection.getLastConnectionError() ||
+            "No nearby Lobo responded. Power on Lobo and enable Bluetooth."
+        );
+      }
+    } finally {
+      setIsLinking(false);
     }
   };
 
@@ -82,13 +104,18 @@ export const RobotProvisionModal: React.FC = () => {
     webAudioSynth.play("TICK");
     const host = harnessHost.trim() || "petbot.local";
     const port = parseInt(harnessPort, 10) || 8443;
+    setIsLinking(true);
     setConnectStatus(`Connecting to ${host}:${port}...`);
-    const ok = await connectToHost(host, port);
-    setConnectStatus(
-      ok
-        ? `Connected to ${host}:${port}`
-        : `No response at ${host}:${port}. Check Wi-Fi and robot power.`
-    );
+    try {
+      const ok = await connectToHost(host, port);
+      setConnectStatus(
+        ok
+          ? `Connected to ${host}:${port}`
+          : `No response at ${host}:${port}. Check Wi-Fi and robot power.`
+      );
+    } finally {
+      setIsLinking(false);
+    }
   };
 
   const handleClose = () => {
@@ -134,15 +161,17 @@ export const RobotProvisionModal: React.FC = () => {
             <div className="flex items-center space-x-1.5">
               <button
                 type="button"
+                disabled={isLinking || stage === "SENDING"}
                 onClick={() => void handleDirectConnect()}
-                className="px-3 py-1.5 rounded-lg bg-white hover:bg-zinc-100 border border-zinc-300 text-xs font-medium text-zinc-900"
+                className="px-3 py-1.5 rounded-lg bg-white hover:bg-zinc-100 border border-zinc-300 text-xs font-medium text-zinc-900 disabled:opacity-50"
               >
                 Connect Host
               </button>
               <button
                 type="button"
+                disabled={isLinking || stage === "SENDING"}
                 onClick={() => void handlePairBle()}
-                className="px-3 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 text-xs font-medium text-white"
+                className="px-3 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 text-xs font-medium text-white disabled:opacity-50"
               >
                 Scan BLE
               </button>
@@ -223,14 +252,15 @@ export const RobotProvisionModal: React.FC = () => {
                   <div className="col-span-2 space-y-1.5">
                     <label className="flex items-center space-x-1 text-xs font-medium text-zinc-700">
                       <Server className="w-3.5 h-3.5 text-zinc-600" />
-                      <span>Robot / Host Address</span>
+                      <span>Desktop / PC IP (Optional)</span>
                     </label>
                     <input
                       type="text"
                       value={harnessHost}
                       onChange={(e) => setHarnessHost(e.target.value)}
-                      placeholder="petbot.local"
-                      className="w-full px-3 py-2.5 rounded-xl bg-zinc-50 border border-zinc-300 focus:border-zinc-950 text-xs font-mono text-zinc-950 outline-none"
+                      disabled={stage === "SENDING"}
+                      placeholder="192.168.1.50 (leave empty for phone-only)"
+                      className="w-full px-3 py-2.5 rounded-xl bg-zinc-50 border border-zinc-300 focus:border-zinc-950 text-xs font-mono text-zinc-950 outline-none disabled:opacity-60"
                     />
                   </div>
 
@@ -240,8 +270,9 @@ export const RobotProvisionModal: React.FC = () => {
                       type="number"
                       value={harnessPort}
                       onChange={(e) => setHarnessPort(e.target.value)}
+                      disabled={stage === "SENDING"}
                       placeholder="8443"
-                      className="w-full px-3 py-2.5 rounded-xl bg-zinc-50 border border-zinc-300 focus:border-zinc-950 text-xs font-mono text-zinc-950 outline-none"
+                      className="w-full px-3 py-2.5 rounded-xl bg-zinc-50 border border-zinc-300 focus:border-zinc-950 text-xs font-mono text-zinc-950 outline-none disabled:opacity-60"
                     />
                   </div>
                 </div>

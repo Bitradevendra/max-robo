@@ -13,6 +13,7 @@
     "codegen:headers": "turbo run codegen:headers",
     "build": "turbo run codegen:headers build",
     "test": "turbo run test --concurrency=1",
+    "test:firmware": "node tools/run-firmware-tests.mjs",
     "test:e2e": "pnpm --filter @petbot/e2e-tests test",
     "dev:ecosystem": "tsx tools/dev-orchestrator.ts",
     "hw:flash": "pnpm --filter @petbot/hardware-bridge hw:flash",

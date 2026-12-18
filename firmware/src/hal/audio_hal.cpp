@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <new>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -115,7 +116,14 @@ size_t AudioHal::DownlinkRingBuffer::read(int16_t* dest, size_t count) noexcept 
 }
 
 size_t AudioHal::DownlinkRingBuffer::available() const noexcept {
-    return count_;
+#ifdef ESP32
+    portENTER_CRITICAL(&spinlock_);
+#endif
+    const size_t n = count_;
+#ifdef ESP32
+    portEXIT_CRITICAL(&spinlock_);
+#endif
+    return n;
 }
 
 void AudioHal::DownlinkRingBuffer::clear() noexcept {
@@ -151,6 +159,10 @@ AudioHal::~AudioHal() noexcept {
         vQueueDelete(soundQueue_);
         soundQueue_ = nullptr;
     }
+    if (spkGateMutex_) {
+        vSemaphoreDelete(spkGateMutex_);
+        spkGateMutex_ = nullptr;
+    }
 #endif
     downlinkBuffer_.free();
 }
@@ -164,7 +176,16 @@ bool AudioHal::init() noexcept {
 
 #ifdef ESP32
     soundQueue_ = xQueueCreate(16, sizeof(SoundId));
-    if (!soundQueue_) {
+    spkGateMutex_ = xSemaphoreCreateMutex();
+    if (!soundQueue_ || !spkGateMutex_) {
+        if (soundQueue_) {
+            vQueueDelete(soundQueue_);
+            soundQueue_ = nullptr;
+        }
+        if (spkGateMutex_) {
+            vSemaphoreDelete(spkGateMutex_);
+            spkGateMutex_ = nullptr;
+        }
         downlinkBuffer_.free();
         return false;
     }
@@ -173,6 +194,8 @@ bool AudioHal::init() noexcept {
         downlinkBuffer_.free();
         vQueueDelete(soundQueue_);
         soundQueue_ = nullptr;
+        vSemaphoreDelete(spkGateMutex_);
+        spkGateMutex_ = nullptr;
         return false;
     }
 
@@ -187,9 +210,13 @@ bool AudioHal::init() noexcept {
     );
 
     if (taskCreated != pdPASS) {
+        i2s_driver_uninstall(I2S_NUM_0);
+        i2s_driver_uninstall(I2S_NUM_1);
         downlinkBuffer_.free();
         vQueueDelete(soundQueue_);
         soundQueue_ = nullptr;
+        vSemaphoreDelete(spkGateMutex_);
+        spkGateMutex_ = nullptr;
         return false;
     }
 #endif
@@ -231,18 +258,22 @@ bool AudioHal::initSpeakerI2S() noexcept {
     const esp_err_t pinErr = i2s_set_pin(I2S_NUM_1, &pinSpkConfig);
     if (pinErr != ESP_OK) {
         Serial.printf("[AudioHal] ERROR: i2s_set_pin(I2S_NUM_1) failed: 0x%x\n", pinErr);
+        i2s_driver_uninstall(I2S_NUM_1);
         return false;
     }
     i2s_zero_dma_buffer(I2S_NUM_1);
 
-    // Reset & cleanly drive speaker SD_MODE HIGH (INPUT_OUTPUT allows pin readback verification)
+    // Reset & cleanly configure speaker SD_MODE LOW (hardware shutdown until active audio arrives)
     if (petbot::firmware::hal::PIN_SPK_SD_MODE >= 0) {
         const auto sdPin = static_cast<gpio_num_t>(petbot::firmware::hal::PIN_SPK_SD_MODE);
         gpio_reset_pin(sdPin);
         gpio_set_direction(sdPin, GPIO_MODE_INPUT_OUTPUT);
-        gpio_set_level(sdPin, 1);
+        gpio_set_level(sdPin, 0);
     }
-    isMuted_ = false;
+    isMuted_.store(false, std::memory_order_relaxed);
+    silentFrameStreak_.store(0, std::memory_order_relaxed);
+    prevHadAudio_.store(false, std::memory_order_relaxed);
+    ampShutdownActive_.store(true, std::memory_order_relaxed);
     Serial.printf("[AudioHal] Speaker MAX98357A I2S Stereo Active (BCLK=%d, LRCK=%d, DOUT=%d, SD=%d)\n",
                   petbot::firmware::hal::PIN_SPK_BCLK,
                   petbot::firmware::hal::PIN_SPK_LRCK,
@@ -277,9 +308,12 @@ bool AudioHal::initMicI2S() noexcept {
     };
 
     if (i2s_driver_install(I2S_NUM_0, &i2sMicConfig, 0, nullptr) != ESP_OK) {
+        i2s_driver_uninstall(I2S_NUM_1);
         return false;
     }
     if (i2s_set_pin(I2S_NUM_0, &pinMicConfig) != ESP_OK) {
+        i2s_driver_uninstall(I2S_NUM_0);
+        i2s_driver_uninstall(I2S_NUM_1);
         return false;
     }
 #endif
@@ -304,11 +338,114 @@ bool AudioHal::playProceduralSound(SoundId id) noexcept {
 }
 
 bool AudioHal::playProceduralSound(petbot::widget::bytecode::SoundId id) noexcept {
-    return playProceduralSound(static_cast<SoundId>(id));
+    SoundId mapped = SoundId::None;
+    switch (id) {
+        case petbot::widget::bytecode::SoundId::Chirp:   mapped = SoundId::Chirp; break;
+        case petbot::widget::bytecode::SoundId::Purr:    mapped = SoundId::Purr; break;
+        case petbot::widget::bytecode::SoundId::Success: mapped = SoundId::HappyTrill; break;
+        case petbot::widget::bytecode::SoundId::Warning: mapped = SoundId::CuriousBeep; break;
+        case petbot::widget::bytecode::SoundId::Tick:    mapped = SoundId::Tick; break;
+        case petbot::widget::bytecode::SoundId::Beep:    mapped = SoundId::CuriousBeep; break;
+        default:                                         mapped = SoundId::None; break;
+    }
+    return playProceduralSound(mapped);
 }
 
 size_t AudioHal::pushPcmDownlinkFrame(const int16_t* samples, size_t count) noexcept {
+#ifdef ESP32
+    // Purge stale queued UI ticks so they never chirp after real voice speech finishes.
+    if (samples != nullptr && count > 0 && soundQueue_ && uxQueueMessagesWaiting(soundQueue_) > 0) {
+        xQueueReset(soundQueue_);
+    }
+#endif
     return downlinkBuffer_.write(samples, count);
+}
+
+void AudioHal::processMicFrame(
+    const int32_t* rawIn,
+    size_t sampleCount,
+    float& hpPrevIn,
+    float& hpPrevOut,
+    float& agcGain,
+    int16_t* outSamples,
+    uint16_t& outRms,
+    float* rawNoiseFloor
+) noexcept {
+    if (!rawIn || !outSamples || sampleCount == 0) {
+        outRms = 0;
+        return;
+    }
+
+    // Pass 1: measure HPF-filtered RMS and peak without mutating persistent filter state yet
+    float scanIn = hpPrevIn;
+    float scanOut = hpPrevOut;
+    float maxAbs = 0.0f;
+    double rawSq = 0.0;
+    for (size_t i = 0; i < sampleCount; ++i) {
+        const float x = static_cast<float>(rawIn[i] >> 13);
+        const float y = (x - scanIn) + 0.992f * scanOut;
+        scanIn = x;
+        scanOut = y;
+        const float a = std::fabs(y);
+        if (a > maxAbs) maxAbs = a;
+        rawSq += static_cast<double>(y) * static_cast<double>(y);
+    }
+
+    const float rawRms = static_cast<float>(std::sqrt(rawSq / static_cast<double>(sampleCount)));
+    float localFloor = 110.0f;
+    float& noiseBase = rawNoiseFloor ? *rawNoiseFloor : localFloor;
+    noiseBase = std::clamp(noiseBase, 45.0f, 950.0f);
+
+    // Track ambient room noise slowly on quiet/steady background so HVAC/fan turning on never permanently latches VAD
+    if (rawRms < noiseBase) {
+        noiseBase = noiseBase + 0.06f * (rawRms - noiseBase);
+    } else if (rawRms < noiseBase * 1.45f) {
+        noiseBase = noiseBase + 0.004f * (rawRms - noiseBase);
+    } else if (rawRms < noiseBase * 4.5f) {
+        noiseBase = noiseBase + 0.0012f * (rawRms - noiseBase);
+    }
+    noiseBase = std::clamp(noiseBase, 45.0f, 1100.0f);
+
+    // Noise-aware speech AGC: boosts clean/soft voice above room floor up to 9.5x without inflating ambient hiss
+    constexpr float kMinGain = 1.0f;
+    constexpr float kIdleGain = 1.85f;
+    constexpr float kMaxGain = 9.5f;
+    constexpr float kTargetRms = 4200.0f;
+    const float speechTriggerRms = std::max(115.0f, noiseBase * 2.15f);
+    const bool speechPresent = (rawRms >= speechTriggerRms) || (maxAbs >= noiseBase * 3.8f && maxAbs >= 380.0f);
+
+    if (maxAbs * agcGain > 26500.0f && maxAbs > 1.0f) {
+        const float safeGain = 26500.0f / maxAbs;
+        agcGain = std::max(kMinGain, agcGain * 0.65f + safeGain * 0.35f);
+    } else if (speechPresent && rawRms > 1.0f) {
+        const float desiredGain = std::clamp(kTargetRms / rawRms, kMinGain, kMaxGain);
+        const float alpha = (desiredGain > agcGain) ? 0.35f : 0.08f;
+        agcGain = agcGain + alpha * (desiredGain - agcGain);
+    } else {
+        agcGain = agcGain + 0.05f * (kIdleGain - agcGain);
+    }
+
+    // Pass 2: apply stateful HPF + AGC + soft limiter into int16 PCM output
+    uint64_t sumSquares = 0;
+    for (size_t i = 0; i < sampleCount; ++i) {
+        const float x = static_cast<float>(rawIn[i] >> 13);
+        const float y = (x - hpPrevIn) + 0.992f * hpPrevOut;
+        hpPrevIn = x;
+        hpPrevOut = y;
+
+        float scaled = y * agcGain;
+        // Soft knee above 25000 prevents harsh digital clipping on close shouts
+        if (scaled > 25000.0f) {
+            scaled = 25000.0f + (scaled - 25000.0f) * 0.25f;
+        } else if (scaled < -25000.0f) {
+            scaled = -25000.0f + (scaled + 25000.0f) * 0.25f;
+        }
+        const int32_t clamped = std::clamp<int32_t>(static_cast<int32_t>(scaled), -32767, 32767);
+        outSamples[i] = static_cast<int16_t>(clamped);
+        sumSquares += static_cast<uint64_t>(static_cast<int64_t>(clamped) * static_cast<int64_t>(clamped));
+    }
+
+    outRms = static_cast<uint16_t>(std::sqrt(static_cast<double>(sumSquares) / static_cast<double>(sampleCount)));
 }
 
 bool AudioHal::readMicUplinkFrame(int16_t* outSamples, uint16_t& outRms, bool& outVad) noexcept {
@@ -325,50 +462,44 @@ bool AudioHal::readMicUplinkFrame(int16_t* outSamples, uint16_t& outRms, bool& o
     );
 
     if (err != ESP_OK || bytesRead < sizeof(micRawBuffer_)) {
-        micFramesFail_++;
+        micFramesFail_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    micFramesOk_++;
+    micFramesOk_.fetch_add(1, std::memory_order_relaxed);
 
-    int64_t meanSum = 0;
-    for (size_t i = 0; i < AUDIO_FRAME_SAMPLES; ++i) {
-        // INMP441 24-bit I2S shifted cleanly into int16 range (in-place to save task stack)
-        const int32_t s = micRawBuffer_[i] >> 15;
-        micRawBuffer_[i] = s;
-        meanSum += s;
-    }
+    processMicFrame(
+        micRawBuffer_,
+        AUDIO_FRAME_SAMPLES,
+        micHpPrevIn_,
+        micHpPrevOut_,
+        micAgcGain_,
+        outSamples,
+        outRms,
+        &micRawNoiseFloor_
+    );
+    lastMicRms_.store(outRms, std::memory_order_relaxed);
 
-    // Subtract frame DC offset so constant MEMS/electrical bias never triggers false VAD
-    const int32_t dcMean = static_cast<int32_t>(meanSum / static_cast<int64_t>(AUDIO_FRAME_SAMPLES));
-    uint64_t sumSquares = 0;
-    for (size_t i = 0; i < AUDIO_FRAME_SAMPLES; ++i) {
-        const int32_t ac = std::clamp<int32_t>(micRawBuffer_[i] - dcMean, -32767, 32767);
-        const int16_t s16 = static_cast<int16_t>(ac);
-        outSamples[i] = s16;
-        sumSquares += static_cast<uint64_t>(ac * ac);
-    }
-
-    outRms = static_cast<uint16_t>(std::sqrt(sumSquares / AUDIO_FRAME_SAMPLES));
-    lastMicRms_ = outRms;
-
-    // Adaptive ambient noise floor: rapid calibration on first ~2.5s (125 frames), slow track when quiet
-    if (micWarmupFrames_ < 125) {
-        noiseFloorRms_ = (micWarmupFrames_ == 0)
+    // Adaptive ambient noise floor: rapid calibration on first 0.5s (25 frames), slow track when quiet
+    float nf = noiseFloorRms_.load(std::memory_order_relaxed);
+    if (micWarmupFrames_ < 25) {
+        nf = (micWarmupFrames_ == 0)
             ? static_cast<float>(outRms)
-            : (noiseFloorRms_ * 0.85f + static_cast<float>(outRms) * 0.15f);
+            : (nf * 0.80f + static_cast<float>(outRms) * 0.20f);
+        noiseFloorRms_.store(nf, std::memory_order_relaxed);
         micWarmupFrames_++;
         outVad = false;
         return true;
     }
 
-    if (static_cast<float>(outRms) < (noiseFloorRms_ * 2.2f + 250.0f)) {
-        noiseFloorRms_ = noiseFloorRms_ * 0.985f + static_cast<float>(outRms) * 0.015f;
+    if (static_cast<float>(outRms) < (nf * 2.2f + 220.0f)) {
+        nf = nf * 0.985f + static_cast<float>(outRms) * 0.015f;
+        noiseFloorRms_.store(nf, std::memory_order_relaxed);
     }
 
     const uint16_t dynamicThreshold = static_cast<uint16_t>(
-        std::min<float>(12000.0f, noiseFloorRms_ * 2.8f + 380.0f)
+        std::min<float>(7500.0f, nf * 1.75f + 220.0f)
     );
-    const uint16_t effectiveThreshold = std::max<uint16_t>(vadThreshold_, dynamicThreshold);
+    const uint16_t effectiveThreshold = std::max<uint16_t>(vadThreshold_.load(std::memory_order_relaxed), dynamicThreshold);
     outVad = (outRms >= effectiveThreshold);
     return true;
 #else
@@ -380,17 +511,34 @@ bool AudioHal::readMicUplinkFrame(int16_t* outSamples, uint16_t& outRms, bool& o
 }
 
 void AudioHal::setVolumePct(uint8_t volumePct) noexcept {
-    (void)volumePct;
-    volumePct_ = 100; // Always keep speaker volume at maximum
+    volumePct_ = std::min<uint8_t>(100, volumePct);
 }
 
 void AudioHal::setSpeakerMute(bool mute) noexcept {
-    isMuted_ = mute;
 #ifdef ESP32
-    gpio_set_level(
-        static_cast<gpio_num_t>(petbot::firmware::hal::PIN_SPK_SD_MODE),
-        mute ? 0 : 1
-    );
+    if (spkGateMutex_) xSemaphoreTake(spkGateMutex_, portMAX_DELAY);
+#endif
+    isMuted_.store(mute, std::memory_order_release);
+    if (mute) {
+        prevHadAudio_.store(false, std::memory_order_release);
+        silentFrameStreak_.store(0, std::memory_order_release);
+        ampShutdownActive_.store(true, std::memory_order_release);
+#ifdef ESP32
+        if (petbot::firmware::hal::PIN_SPK_SD_MODE >= 0) {
+            gpio_set_level(
+                static_cast<gpio_num_t>(petbot::firmware::hal::PIN_SPK_SD_MODE),
+                0
+            );
+        }
+        if (isInitialized_.load(std::memory_order_acquire)) {
+            i2s_zero_dma_buffer(I2S_NUM_1);
+        }
+#endif
+    } else {
+        silentFrameStreak_.store(0, std::memory_order_release);
+    }
+#ifdef ESP32
+    if (spkGateMutex_) xSemaphoreGive(spkGateMutex_);
 #endif
 }
 
@@ -402,6 +550,17 @@ void AudioHal::stopProceduralSound() noexcept {
     activeSound_.store(SoundId::None);
     soundSampleIndex_.store(0);
     soundTotalSamples_.store(0);
+}
+
+void AudioHal::stopDownlinkPlayback() noexcept {
+    stopProceduralSound();
+#ifdef ESP32
+    if (soundQueue_) {
+        xQueueReset(soundQueue_);
+    }
+#endif
+    downlinkBuffer_.clear();
+    stopRequested_.store(true);
 }
 
 // ============================================================================
@@ -419,23 +578,30 @@ void AudioHal::audioEngineTask(void* param) noexcept {
 void AudioHal::runAudioEngine() noexcept {
 #ifdef ESP32
     while (true) {
-        // Check for new procedural sound requests in queue
-        SoundId queuedId;
-        if (xQueueReceive(soundQueue_, &queuedId, 0) == pdTRUE) {
-            activeSound_.store(queuedId);
-            soundSampleIndex_.store(0);
-            soundTotalSamples_.store(getProceduralSoundLength(queuedId));
+        if (stopRequested_.exchange(false)) {
+            i2s_zero_dma_buffer(I2S_NUM_1);
+        }
+
+        // Drain next queued sound effect ONLY once the active sound has finished
+        if (activeSound_.load() == SoundId::None) {
+            SoundId queuedId;
+            if (xQueueReceive(soundQueue_, &queuedId, 0) == pdTRUE) {
+                activeSound_.store(queuedId);
+                soundSampleIndex_.store(0);
+                soundTotalSamples_.store(getProceduralSoundLength(queuedId));
+            }
         }
 
         std::memset(spkMixBuffer_, 0, sizeof(spkMixBuffer_));
 
         const SoundId currentSound = activeSound_.load();
+        int16_t chimeBuf[AUDIO_FRAME_SAMPLES]{0};
         if (currentSound != SoundId::None) {
             bool finished = false;
             renderProceduralSamples(
                 currentSound,
                 soundSampleIndex_.load(),
-                spkMixBuffer_,
+                chimeBuf,
                 AUDIO_FRAME_SAMPLES,
                 finished
             );
@@ -444,14 +610,45 @@ void AudioHal::runAudioEngine() noexcept {
             if (finished || soundSampleIndex_.load() >= soundTotalSamples_.load()) {
                 activeSound_.store(SoundId::None);
             }
-        } else if (downlinkBuffer_.available() > 0) {
-            // Mix downlink voice stream if no procedural sound active
+        }
+
+        const bool hasVoice = downlinkBuffer_.available() > 0;
+        if (hasVoice) {
             downlinkBuffer_.read(spkMixBuffer_, AUDIO_FRAME_SAMPLES);
         }
 
-        // Apply full maximum speaker gain and mirror mono frame onto both Left & Right I2S slots
-        const bool isVoiceDownlink = (currentSound == SoundId::None);
-        const float gain = isVoiceDownlink ? 1.5f : 1.15f;
+        if (currentSound != SoundId::None) {
+            for (size_t i = 0; i < AUDIO_FRAME_SAMPLES; ++i) {
+                const int32_t mixed = static_cast<int32_t>(spkMixBuffer_[i]) + static_cast<int32_t>(chimeBuf[i]);
+                spkMixBuffer_[i] = static_cast<int16_t>(std::clamp<int32_t>(mixed, -32767, 32767));
+            }
+        }
+
+        const bool hasActiveAudio = hasVoice || (currentSound != SoundId::None);
+        bool mutedNow = isMuted_.load(std::memory_order_acquire);
+
+        if (!mutedNow && hasActiveAudio) {
+            if (spkGateMutex_) xSemaphoreTake(spkGateMutex_, portMAX_DELAY);
+            mutedNow = isMuted_.load(std::memory_order_acquire);
+            if (!mutedNow) {
+                if (petbot::firmware::hal::PIN_SPK_SD_MODE >= 0 &&
+                    ampShutdownActive_.load(std::memory_order_acquire)) {
+                    gpio_set_level(
+                        static_cast<gpio_num_t>(petbot::firmware::hal::PIN_SPK_SD_MODE),
+                        1
+                    );
+                }
+                ampShutdownActive_.store(false, std::memory_order_release);
+                silentFrameStreak_.store(0, std::memory_order_release);
+                prevHadAudio_.store(true, std::memory_order_release);
+            }
+            if (spkGateMutex_) xSemaphoreGive(spkGateMutex_);
+        }
+
+        // Apply speaker volume scaling + soft headroom boost and mirror onto L/R I2S slots
+        const float volScale = mutedNow ? 0.0f : (static_cast<float>(volumePct_.load(std::memory_order_relaxed)) / 100.0f);
+        const float baseGain = hasVoice ? 1.5f : 1.15f;
+        const float gain = baseGain * volScale;
         for (size_t i = 0; i < AUDIO_FRAME_SAMPLES; ++i) {
             const int32_t scaled = static_cast<int32_t>(static_cast<float>(spkMixBuffer_[i]) * gain);
             const int16_t s = static_cast<int16_t>(std::clamp<int32_t>(scaled, -32767, 32767));
@@ -469,9 +666,28 @@ void AudioHal::runAudioEngine() noexcept {
             portMAX_DELAY
         );
         if (writeErr == ESP_OK && bytesWritten > 0) {
-            spkFramesWritten_++;
+            spkFramesWritten_.fetch_add(1, std::memory_order_relaxed);
         } else {
-            spkI2sErrors_++;
+            spkI2sErrors_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        if (!hasActiveAudio) {
+            if (spkGateMutex_) xSemaphoreTake(spkGateMutex_, portMAX_DELAY);
+            if (prevHadAudio_.load(std::memory_order_acquire) || !ampShutdownActive_.load(std::memory_order_acquire)) {
+                const uint32_t streak = silentFrameStreak_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (streak == 6) {
+                    i2s_zero_dma_buffer(I2S_NUM_1);
+                    if (petbot::firmware::hal::PIN_SPK_SD_MODE >= 0) {
+                        gpio_set_level(
+                            static_cast<gpio_num_t>(petbot::firmware::hal::PIN_SPK_SD_MODE),
+                            0
+                        );
+                    }
+                    ampShutdownActive_.store(true, std::memory_order_release);
+                    prevHadAudio_.store(false, std::memory_order_release);
+                }
+            }
+            if (spkGateMutex_) xSemaphoreGive(spkGateMutex_);
         }
     }
 #endif

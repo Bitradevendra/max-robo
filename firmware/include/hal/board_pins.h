@@ -90,7 +90,7 @@ inline int PIN_SPK_SD_MODE = DEFAULT_PIN_SPK_SD_MODE;
 inline int PIN_TOUCH_LEFT   = DEFAULT_PIN_TOUCH_LEFT;
 inline int PIN_TOUCH_RIGHT  = DEFAULT_PIN_TOUCH_RIGHT;
 inline int PIN_TOUCH_SIDE   = DEFAULT_PIN_TOUCH_SIDE;
-inline int PIN_TOUCH_SENSOR = 1;
+inline int& PIN_TOUCH_SENSOR = PIN_TOUCH_LEFT;
 
 // ============================================================================
 // NVS Pin Persistence & Management Functions (Namespace: "pins")
@@ -103,7 +103,7 @@ inline int PIN_TOUCH_SENSOR = 1;
 inline void loadPinOverrides() {
 #ifdef ESP32
     Preferences prefs;
-    if (prefs.begin("pins", true)) { // Read-only
+    if (prefs.begin("pins", false)) { // Create namespace cleanly on first boot without NOT_FOUND log
         PIN_TFT_MOSI = prefs.getInt("tft_mosi", DEFAULT_PIN_TFT_MOSI);
         PIN_TFT_SCLK = prefs.getInt("tft_sclk", DEFAULT_PIN_TFT_SCLK);
         PIN_TFT_CS   = prefs.getInt("tft_cs", DEFAULT_PIN_TFT_CS);
@@ -139,7 +139,19 @@ inline void loadPinOverrides() {
  * @param gpio Target GPIO number (0 - 48)
  * @return true if pin name was recognized and override stored
  */
-inline bool setPinOverride(const char* name, int gpio) {
+inline bool isValidUserGpio(int gpio, bool allowDisabled = false) {
+    if (allowDisabled && gpio == -1) return true;
+    if (gpio < 0 || gpio > 48) return false;
+    // ESP32-S3 Octal PSRAM & internal Flash SPI pins (GPIO 26-37) must never be repurposed
+    if (gpio >= 26 && gpio <= 37) return false;
+    return true;
+}
+
+inline bool resolvePinOverrideTarget(
+    const char* name,
+    const char** outNvsKey,
+    int** outTargetVar
+) {
     if (!name || *name == '\0') return false;
 
     char key[32]{0};
@@ -199,6 +211,33 @@ inline bool setPinOverride(const char* name, int gpio) {
         return false;
     }
 
+    if (outNvsKey != nullptr) *outNvsKey = nvsKey;
+    if (outTargetVar != nullptr) *outTargetVar = targetVar;
+    return true;
+}
+
+inline bool getPinOverride(const char* name, int* outGpio) {
+    int* targetVar = nullptr;
+    if (!resolvePinOverrideTarget(name, nullptr, &targetVar) || targetVar == nullptr) {
+        return false;
+    }
+    if (outGpio != nullptr) {
+        *outGpio = *targetVar;
+    }
+    return true;
+}
+
+inline bool setPinOverride(const char* name, int gpio) {
+    const char* nvsKey = nullptr;
+    int* targetVar = nullptr;
+    if (!resolvePinOverrideTarget(name, &nvsKey, &targetVar) || targetVar == nullptr) {
+        return false;
+    }
+
+    if (!isValidUserGpio(gpio, targetVar == &PIN_TOUCH_SIDE)) {
+        return false;
+    }
+
     *targetVar = gpio;
 
 #ifdef ESP32
@@ -207,6 +246,8 @@ inline bool setPinOverride(const char* name, int gpio) {
         prefs.putInt(nvsKey, gpio);
         prefs.end();
     }
+#else
+    (void)nvsKey;
 #endif
     return true;
 }

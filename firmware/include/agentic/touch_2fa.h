@@ -23,11 +23,11 @@ using petbot::hal::Canvas128x160;
  * Active Touch 2FA Challenge State
  */
 struct ActiveChallenge {
-    char challengeId[64]{0};
-    char actionTitle[64]{0};
+    char challengeId[65]{0};
+    char actionTitle[65]{0};
     char riskTier[32]{"TIER_2_WORKFLOW"};
     uint32_t expiresInMs{15000};
-    char nonce[128]{0};
+    char nonce[129]{0};
     uint32_t startMs{0};
     bool active{false};
 };
@@ -66,6 +66,11 @@ public:
      * Set and persist the 32-byte hardware device secret used for HMAC-SHA256 signature generation.
      */
     bool setDeviceSecret(const uint8_t* secret, size_t len);
+
+    /**
+     * Copy the active 32-byte hardware device secret if loaded.
+     */
+    [[nodiscard]] bool getDeviceSecret(uint8_t outSecret[32]) const noexcept;
 
     /**
      * Protocol Frame Handler for incoming Desktop Harness 2FA challenges.
@@ -113,11 +118,15 @@ private:
 
     uint8_t m_deviceSecret[32]{0};
     bool m_secretLoaded{false};
+    bool m_initialized{false};
 
     ActiveChallenge m_challenge{};
     ModalResolution m_resolution{ModalResolution::None};
     uint32_t m_resolutionStartMs{0};
     bool m_inspectDetails{false};
+#ifdef ESP32
+    mutable SemaphoreHandle_t m_mutex{nullptr};
+#endif
 };
 
 } // namespace petbot::firmware::agentic

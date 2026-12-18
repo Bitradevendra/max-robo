@@ -130,6 +130,18 @@ public:
     [[nodiscard]] const VaultFileEntry* getFileByIndex(size_t index) const noexcept;
     [[nodiscard]] const VaultFileEntry* findFileById(const char* fileId) const noexcept;
     bool deleteFile(const char* fileId);
+    bool handleVaultDelete(const char* fileId, const char* filename = nullptr);
+
+    /**
+     * Strictly validate and copy a single filename or fileId segment,
+     * rejecting path traversal ("..", "/", "\\", ":", control chars, leading '.', or oversize).
+     */
+    [[nodiscard]] static bool sanitizePathSegment(
+        const char* input,
+        char* outBuf,
+        size_t outBufSize,
+        size_t maxLen = 0
+    ) noexcept;
 
     /**
      * Live Transfer Queries & Preemption Overlay
@@ -160,17 +172,20 @@ private:
     void sendAck(uint32_t transferId, uint32_t nextExpectedChunk, SdVaultStatus status);
 
     // 128KB PSRAM write-combining cache buffer
+    bool m_initialized{false};
     uint8_t* m_writeBuffer{nullptr};
+    bool m_writeBufferInPsram{false};
     size_t m_writeBufferOffset{0};
 
     // Live 64x80 RGB565 thumbnail buffer (10,240 bytes)
     uint16_t* m_liveThumbBuffer{nullptr};
+    bool m_thumbBufferInPsram{false};
 
     ActiveTransferState m_transfer{};
     std::vector<VaultFileEntry> m_files;
 
     // Internal SHA-256 Context Storage (opaque to keep header clean)
-    uint8_t m_shaCtx[128]{0};
+    uint8_t m_shaCtx[256]{0};
 };
 
 /**

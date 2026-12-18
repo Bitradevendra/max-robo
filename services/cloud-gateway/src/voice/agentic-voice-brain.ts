@@ -287,7 +287,7 @@ export const AGENTIC_TOOL_DEFINITIONS = [
   {
     name: "trigger_mobile_partner_action",
     description:
-      "Controls the user's paired Android smartphone via Mobile Partner Bridge: set alarms/timers, toggle flashlight, set ringer silent/vibrate/normal, control phone media, inspect/click UI screens, start Maps navigation, check/reply WhatsApp notifications, or dial calls.",
+      "Controls the user's paired Android smartphone via Mobile Partner Bridge: set alarms/timers, open installed apps, toggle flashlight, set ringer silent/vibrate/normal, control phone media, start Maps navigation, create calendar events, or dial calls.",
     parameters: {
       type: "object",
       properties: {
@@ -302,17 +302,14 @@ export const AGENTIC_TOOL_DEFINITIONS = [
             "TORCH",
             "RINGER",
             "MEDIA",
-            "WHATSAPP_CHECK",
-            "WHATSAPP_REPLY",
-            "INSPECT_SCREEN",
-            "CLICK_UI",
+            "OPEN_APP",
           ],
           description: "Mobile smartphone capability to execute.",
         },
         params: {
           type: "object",
           description:
-            "Action parameters (e.g. { hour: 7, minutes: 30, message: 'Wake up' }, { enabled: true }, { mode: 'SILENT' }, { destination: 'Home' }, { textMatch: 'Send' }).",
+            "Action parameters (e.g. { hour: 7, minutes: 30, message: 'Wake up' }, { appName: 'Spotify' }, { enabled: true }, { mode: 'SILENT' }, { destination: 'Home' }, { phoneNumber: '+15551234567' }).",
         },
       },
       required: ["action"],
@@ -423,24 +420,52 @@ export const AGENTIC_TOOL_DEFINITIONS = [
 // Agentic Voice Brain Implementation
 // ============================================================================
 
+const FREE_TIER_GEMINI_MODEL_PRIORITY = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
+  "gemini-2.0-flash-lite",
+] as const;
+
+function rankDiscoveredGeminiModel(modelId: string): number {
+  const m = modelId.toLowerCase();
+  if (
+    !m.startsWith("gemini-") ||
+    m.includes("embedding") ||
+    m.includes("imagen") ||
+    m.includes("veo") ||
+    m.includes("lyria") ||
+    m.includes("tts") ||
+    m.includes("live") ||
+    m.includes("robotics") ||
+    m.includes("decision") ||
+    m.includes("deep-research") ||
+    m.includes("vision")
+  ) {
+    return 9999;
+  }
+  if (m.includes("flash-lite")) return 10;
+  if (m.includes("hydrogen")) return 20;
+  if (m.includes("flash")) return 30;
+  if (m.includes("lite")) return 40;
+  if (m.includes("pro")) return 80;
+  return 60;
+}
+
 export class AgenticVoiceBrain {
   private persona: PetPersonaId;
   private readonly geminiApiKey: string | undefined;
   private readonly openaiApiKey: string | undefined;
   private readonly ollamaBaseUrl: string | undefined;
   private readonly customSystemPrompt: string | undefined;
+  private cachedGeminiModel: string | null = null;
 
   private rollingSequenceId = 1;
   private ecosystemState: RobotEcosystemState;
 
   constructor(options?: AgenticVoiceBrainOptions) {
     this.persona = options?.persona ?? "Nova";
-    this.geminiApiKey =
-      options?.geminiApiKey ??
-      process.env["GEMINI_API_KEY"] ??
-      (process.env["NODE_ENV"] !== "test"
-        ? "AQ.Ab8RN6LhcxCquEosrka8RsfjhHaAdGCqAaOXO-BCZRh2E9Wbkw"
-        : undefined);
+    this.geminiApiKey = options?.geminiApiKey ?? process.env["GEMINI_API_KEY"];
     this.openaiApiKey = options?.openaiApiKey ?? process.env["OPENAI_API_KEY"];
     this.ollamaBaseUrl = options?.ollamaBaseUrl ?? process.env["OLLAMA_BASE_URL"];
     this.customSystemPrompt = options?.customSystemPrompt;
@@ -577,7 +602,7 @@ Cross-Widget Routing Rules (IMPORTANT):
 2. Marking tasks/habits finished ("I drank water", "finished workout", "mark reading done", "tick deep work"): Match against CURRENT HABITS below and call manage_robot_habit(action="complete", title="<matched title>").
 3. One-time facts, passwords, phone numbers, reminders, ideas ("write down wifi code", "save note buy milk"): Use save_quick_note_to_robot(action="add").
 4. Screen requests ("open habits", "show timer", "go home", "analog clock"): Use navigate_robot_widget.
-5. Smartphone control (connected=${this.ecosystemState.mobileConnected}): Use trigger_mobile_partner_action for alarms, calls, flashlight, silent ringer, WhatsApp replies, Maps navigation, or UI automation.
+5. Smartphone control (connected=${this.ecosystemState.mobileConnected}): Use trigger_mobile_partner_action for opening apps, alarms, timers, calendar events, calls, flashlight, ringer mode (silent/vibrate/normal), media playback, or Maps navigation.
 6. Desktop PC control (connected=${this.ecosystemState.desktopConnected}): Use trigger_desktop_harness_action for mic mute, lock screen, organize Downloads, DND, media, volume, or launching apps.
 7. Complex routines ("Morning Briefing", "Focus Mode", "Privacy Lock"): Run multi-step workflows via run_cross_device_automation OR combine multiple tool calls in one turn!
 
@@ -854,8 +879,23 @@ ${autoSummary}`;
       }
 
       case "trigger_mobile_partner_action": {
-        const action = String(toolCall.arguments["action"] ?? "TORCH");
+        const action = String(toolCall.arguments["action"] ?? "TORCH").toUpperCase();
         const params = (toolCall.arguments["params"] as Record<string, unknown>) ?? {};
+
+        const disabledActions = new Set([
+          "WHATSAPP_CHECK",
+          "WHATSAPP_REPLY",
+          "INSPECT_SCREEN",
+          "CLICK_UI",
+        ]);
+        if (disabledActions.has(action)) {
+          return {
+            toolCallId: toolCall.id,
+            toolName: toolCall.name,
+            success: false,
+            resultMessage: `Mobile action '${action}' is disabled on Android (NotificationListenerService/AccessibilityService are disabled).`,
+          };
+        }
 
         const methodMap: Record<string, string> = {
           ALARM: "mobile_set_alarm",
@@ -866,12 +906,17 @@ ${autoSummary}`;
           TORCH: "mobile_toggle_flashlight",
           RINGER: "mobile_set_ringer",
           MEDIA: "mobile_media_playback",
-          WHATSAPP_CHECK: "mobile_get_unread_notifications",
-          WHATSAPP_REPLY: "mobile_reply_notification",
-          INSPECT_SCREEN: "mobile_inspect_screen",
-          CLICK_UI: "mobile_click_element",
+          OPEN_APP: "mobile_open_app",
         };
-        const rpcMethod = methodMap[action] ?? `mobile_${action.toLowerCase()}`;
+        const rpcMethod = methodMap[action];
+        if (!rpcMethod) {
+          return {
+            toolCallId: toolCall.id,
+            toolName: toolCall.name,
+            success: false,
+            resultMessage: `Unsupported mobile partner action '${action}'.`,
+          };
+        }
         const frame = this.buildRpcFrame(rpcMethod, { ...params, action, source: "VOICE_AI" }, seq, "mob");
 
         return {
@@ -1512,7 +1557,6 @@ ${autoSummary}`;
       },
     };
 
-    const models = ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.5-flash"];
     type GeminiResponse = {
       candidates?: Array<{
         content?: {
@@ -1523,30 +1567,55 @@ ${autoSummary}`;
         };
       }>;
     };
+
+    const tried = new Set<string>();
+    const initialCandidates = this.cachedGeminiModel
+      ? [this.cachedGeminiModel, ...FREE_TIER_GEMINI_MODEL_PRIORITY]
+      : [...FREE_TIER_GEMINI_MODEL_PRIORITY];
+
     let lastError: Error | null = null;
     let data: GeminiResponse | null = null;
 
-    for (const model of models) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${this.geminiApiKey}`;
-        const response = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
+    const tryModel = async (model: string): Promise<GeminiResponse | null> => {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": this.geminiApiKey!,
+        },
+        body: JSON.stringify(payload),
+      });
 
-        if (response.ok) {
-          data = (await response.json()) as GeminiResponse;
-          break;
-        } else {
-          lastError = new Error(`Gemini ${model} error: ${response.status} ${response.statusText}`);
-          if (response.status !== 404) {
-            break;
-          }
-        }
-      } catch (err: any) {
-        lastError = err;
-        break;
+      if (response.ok) {
+        this.cachedGeminiModel = model;
+        return (await response.json()) as GeminiResponse;
+      }
+
+      if (this.cachedGeminiModel === model) {
+        this.cachedGeminiModel = null;
+      }
+      lastError = new Error(`Gemini ${model} error: ${response.status} ${response.statusText}`);
+      if (response.status === 401 || response.status === 403) {
+        throw lastError;
+      }
+      return null;
+    };
+
+    for (const model of initialCandidates) {
+      if (tried.has(model)) continue;
+      tried.add(model);
+      data = await tryModel(model);
+      if (data) break;
+    }
+
+    if (!data) {
+      const discovered = await this.discoverAvailableFreeGeminiModels(this.geminiApiKey!);
+      for (const model of discovered) {
+        if (tried.has(model)) continue;
+        tried.add(model);
+        data = await tryModel(model);
+        if (data) break;
       }
     }
 
@@ -1595,6 +1664,33 @@ ${autoSummary}`;
       framesToSend,
       persona: this.persona,
     };
+  }
+
+  private async discoverAvailableFreeGeminiModels(apiKey: string): Promise<string[]> {
+    try {
+      const response = await fetch(
+        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+        {
+          method: "GET",
+          headers: {
+            "x-goog-api-key": apiKey,
+          },
+        }
+      );
+      if (!response.ok) {
+        return [];
+      }
+      const data = (await response.json()) as {
+        models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+      };
+      return (data.models ?? [])
+        .filter((m) => m.supportedGenerationMethods?.includes("generateContent"))
+        .map((m) => (m.name ?? "").replace(/^models\//, ""))
+        .filter((id) => rankDiscoveredGeminiModel(id) < 9000)
+        .sort((a, b) => rankDiscoveredGeminiModel(a) - rankDiscoveredGeminiModel(b));
+    } catch {
+      return [];
+    }
   }
 
   private async callOpenAiAgent(input: string): Promise<BrainVoiceTurnResult> {

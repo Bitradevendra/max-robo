@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { createHmac } from "node:crypto";
 import {
   EntitlementEngine,
   createCloudGatewayServer,
@@ -9,6 +10,12 @@ import {
   type CloudGatewayServerInstance,
 } from "../src/index.js";
 import WebSocket from "ws";
+
+function signStripeTestPayload(payloadStr: string, secret: string): string {
+  const ts = Math.floor(Date.now() / 1000);
+  const v1 = createHmac("sha256", secret).update(`${ts}.${payloadStr}`).digest("hex");
+  return `t=${ts},v1=${v1}`;
+}
 
 describe("EdDSA / JWT Subscription Entitlement Engine & Device Registry", () => {
   let engine: EntitlementEngine;
@@ -149,11 +156,17 @@ describe("EdDSA / JWT Subscription Entitlement Engine & Device Registry", () => 
 describe("Subscription & Webhook API Routes", () => {
   let server: CloudGatewayServerInstance;
   let baseUrl: string;
+  const TEST_STRIPE_SECRET = "whsec_entitlements_test_secret_32b";
+  const TEST_RC_SECRET = "rc_entitlements_test_secret_32b";
+  const TEST_ADMIN_KEY = "admin_entitlements_test_key_32bytes";
 
   beforeEach(async () => {
     server = await createCloudGatewayServer({
       port: 0, // Random ephemeral port
       jwtSecret: "test-secret-32-chars-minimum-length-for-hmac",
+      stripeWebhookSecret: TEST_STRIPE_SECRET,
+      revenueCatWebhookSecret: TEST_RC_SECRET,
+      adminApiKey: TEST_ADMIN_KEY,
       logger: false,
     });
     baseUrl = await server.start(0);
@@ -163,10 +176,23 @@ describe("Subscription & Webhook API Routes", () => {
     await server.stop();
   });
 
-  it("POST /api/v1/auth/register-device pairs device and returns initial FREE tokens", async () => {
-    const res = await fetch(`${baseUrl}/api/v1/auth/register-device`, {
+  it("POST /api/v1/auth/register-device pairs device with credentials and returns initial FREE tokens", async () => {
+    const unauthRes = await fetch(`${baseUrl}/api/v1/auth/register-device`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        userId: "user-123",
+        deviceId: "esp32-test-01",
+      }),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const res = await fetch(`${baseUrl}/api/v1/auth/register-device`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-petbot-admin-key": TEST_ADMIN_KEY,
+      },
       body: JSON.stringify({
         userId: "user-123",
         deviceId: "esp32-test-01",
@@ -190,11 +216,14 @@ describe("Subscription & Webhook API Routes", () => {
     expect(frame.header.frameType).toBe(FrameType.SUBSCRIPTION_ENTITLEMENT_SYNC);
   });
 
-  it("POST /api/v1/billing/webhook handles Stripe checkout.session.completed", async () => {
+  it("POST /api/v1/billing/webhook handles signed Stripe checkout.session.completed and rejects unsigned payloads", async () => {
     // First register device
     await fetch(`${baseUrl}/api/v1/auth/register-device`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-petbot-admin-key": TEST_ADMIN_KEY,
+      },
       body: JSON.stringify({
         userId: "stripe-user-01",
         deviceId: "esp32-stripe-dev",
@@ -203,7 +232,7 @@ describe("Subscription & Webhook API Routes", () => {
     });
 
     // Simulate Stripe checkout.session.completed webhook
-    const stripeWebhook = {
+    const stripeWebhook = JSON.stringify({
       type: "checkout.session.completed",
       data: {
         object: {
@@ -212,12 +241,25 @@ describe("Subscription & Webhook API Routes", () => {
           subscription: "sub_stripe_67890",
         },
       },
-    };
+    });
+
+    const badWebhookRes = await fetch(`${baseUrl}/api/v1/billing/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "stripe-signature": "t=1,v1=deadbeef",
+      },
+      body: stripeWebhook,
+    });
+    expect(badWebhookRes.status).toBe(401);
 
     const webhookRes = await fetch(`${baseUrl}/api/v1/billing/webhook`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(stripeWebhook),
+      headers: {
+        "Content-Type": "application/json",
+        "stripe-signature": signStripeTestPayload(stripeWebhook, TEST_STRIPE_SECRET),
+      },
+      body: stripeWebhook,
     });
 
     expect(webhookRes.status).toBe(200);
@@ -232,7 +274,7 @@ describe("Subscription & Webhook API Routes", () => {
     expect(user?.stripeCustomerId).toBe("cus_stripe_12345");
   });
 
-  it("POST /api/v1/billing/webhook handles Stripe customer.subscription.deleted", async () => {
+  it("POST /api/v1/billing/webhook handles signed Stripe customer.subscription.deleted", async () => {
     // Setup PRO user
     server.engine.registerUser("user-canceler", "cancel@example.com");
     server.engine.updateUserTier("user-canceler", "PRO", {
@@ -240,7 +282,7 @@ describe("Subscription & Webhook API Routes", () => {
       subscriptionId: "sub_cancel_888",
     });
 
-    const cancelWebhook = {
+    const cancelWebhook = JSON.stringify({
       type: "customer.subscription.deleted",
       data: {
         object: {
@@ -249,12 +291,15 @@ describe("Subscription & Webhook API Routes", () => {
           status: "canceled",
         },
       },
-    };
+    });
 
     const res = await fetch(`${baseUrl}/api/v1/billing/webhook`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(cancelWebhook),
+      headers: {
+        "Content-Type": "application/json",
+        "stripe-signature": signStripeTestPayload(cancelWebhook, TEST_STRIPE_SECRET),
+      },
+      body: cancelWebhook,
     });
 
     expect(res.status).toBe(200);
@@ -265,7 +310,7 @@ describe("Subscription & Webhook API Routes", () => {
     expect(user?.tier).toBe("FREE");
   });
 
-  it("POST /api/v1/billing/webhook handles RevenueCat INITIAL_PURCHASE and EXPIRATION", async () => {
+  it("POST /api/v1/billing/webhook handles authorized RevenueCat INITIAL_PURCHASE and EXPIRATION", async () => {
     server.engine.registerUser("rc-user-01", "rc@example.com");
 
     // Purchase
@@ -277,9 +322,19 @@ describe("Subscription & Webhook API Routes", () => {
       },
     };
 
-    const purchaseRes = await fetch(`${baseUrl}/api/v1/billing/webhook`, {
+    const unauthRc = await fetch(`${baseUrl}/api/v1/billing/webhook`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(rcPurchase),
+    });
+    expect(unauthRc.status).toBe(401);
+
+    const purchaseRes = await fetch(`${baseUrl}/api/v1/billing/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${TEST_RC_SECRET}`,
+      },
       body: JSON.stringify(rcPurchase),
     });
     expect(purchaseRes.status).toBe(200);
@@ -296,7 +351,10 @@ describe("Subscription & Webhook API Routes", () => {
 
     const expireRes = await fetch(`${baseUrl}/api/v1/billing/webhook`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${TEST_RC_SECRET}`,
+      },
       body: JSON.stringify(rcExpire),
     });
     expect(expireRes.status).toBe(200);
@@ -304,13 +362,27 @@ describe("Subscription & Webhook API Routes", () => {
     expect(server.engine.getUser("rc-user-01")?.tier).toBe("FREE");
   });
 
-  it("POST /api/v1/billing/dev-activate-pro enables 1-click Pro for companion", async () => {
+  it("POST /api/v1/billing/dev-activate-pro requires admin credentials and is blocked in production", async () => {
     server.engine.registerUser("dev-user", "dev@example.com");
     server.engine.registerDevice("dev-user", "esp32-dev-robot");
 
-    const res = await fetch(`${baseUrl}/api/v1/billing/dev-activate-pro`, {
+    const unauthRes = await fetch(`${baseUrl}/api/v1/billing/dev-activate-pro`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        userId: "dev-user",
+        deviceId: "esp32-dev-robot",
+        persona: "Nova",
+      }),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const res = await fetch(`${baseUrl}/api/v1/billing/dev-activate-pro`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-petbot-admin-key": TEST_ADMIN_KEY,
+      },
       body: JSON.stringify({
         userId: "dev-user",
         deviceId: "esp32-dev-robot",
@@ -334,11 +406,18 @@ describe("Subscription & Webhook API Routes", () => {
     expect(claims.activePersona).toBe("Nova");
   });
 
-  it("GET /api/v1/entitlements/status verifies Bearer JWT and returns quota & robot sync packet", async () => {
+  it("GET /api/v1/entitlements/status rejects unauthenticated userId query and verifies Bearer JWT", async () => {
+    // Unauthenticated userId impersonation must fail
+    const spoofRes = await fetch(`${baseUrl}/api/v1/entitlements/status?userId=status-user`);
+    expect(spoofRes.status).toBe(401);
+
     // 1. Register device and get token
     const regRes = await fetch(`${baseUrl}/api/v1/auth/register-device`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-petbot-admin-key": TEST_ADMIN_KEY,
+      },
       body: JSON.stringify({
         userId: "status-user",
         deviceId: "esp32-status-dev",
@@ -372,15 +451,29 @@ describe("Subscription & Webhook API Routes", () => {
     expect(frame.header.frameType).toBe(FrameType.SUBSCRIPTION_ENTITLEMENT_SYNC);
   });
 
-  it("pushes live SUBSCRIPTION_ENTITLEMENT_SYNC frame over active WebSocket session on tier upgrade", async () => {
+  it("pushes live SUBSCRIPTION_ENTITLEMENT_SYNC frame over authenticated WebSocket session and rejects unauthenticated WS", async () => {
     // 1. Setup user and device
     const userId = "ws-user-01";
     const deviceId = "esp32-ws-robot";
     server.engine.registerUser(userId, "ws@petbot.ai");
     server.engine.registerDevice(userId, deviceId);
+    const deviceJwt = (await server.engine.mintEntitlementToken(userId, deviceId, "FREE")).jwt;
 
-    // 2. Connect client WebSocket to gateway
-    const wsUrl = baseUrl.replace("http://", "ws://") + `/ws/device/${deviceId}`;
+    // Unauthenticated WebSocket upgrade must be rejected
+    const unauthWsUrl = baseUrl.replace("http://", "ws://") + `/ws/device/${deviceId}`;
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const badWs = new WebSocket(unauthWsUrl);
+        badWs.on("open", () => {
+          badWs.close();
+          resolve();
+        });
+        badWs.on("error", (err) => reject(err));
+      })
+    ).rejects.toThrow();
+
+    // 2. Connect authenticated client WebSocket to gateway
+    const wsUrl = baseUrl.replace("http://", "ws://") + `/ws/device/${deviceId}?token=${deviceJwt}`;
     const ws = new WebSocket(wsUrl);
 
     await new Promise<void>((resolve, reject) => {
@@ -403,7 +496,10 @@ describe("Subscription & Webhook API Routes", () => {
     // 4. Trigger dev-activate-pro which immediately pushes frame
     const activateRes = await fetch(`${baseUrl}/api/v1/billing/dev-activate-pro`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-petbot-admin-key": TEST_ADMIN_KEY,
+      },
       body: JSON.stringify({
         userId,
         deviceId,
@@ -427,5 +523,28 @@ describe("Subscription & Webhook API Routes", () => {
     expect(payload.enabledPersonas).toContain("Atlas");
 
     ws.close();
+  });
+
+  it("blocks CORS origin reflection from untrusted origins and throws if production JWT_SECRET is missing", async () => {
+    const evilCors = await fetch(`${baseUrl}/health`, {
+      headers: { Origin: "https://evil-attacker.example" },
+    });
+    expect(evilCors.headers.get("access-control-allow-origin")).toBeNull();
+
+    const okCors = await fetch(`${baseUrl}/health`, {
+      headers: { Origin: "http://localhost:5173" },
+    });
+    expect(okCors.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+
+    const origEnv = process.env["NODE_ENV"];
+    const origJwt = process.env["JWT_SECRET"];
+    try {
+      process.env["NODE_ENV"] = "production";
+      delete process.env["JWT_SECRET"];
+      expect(() => new EntitlementEngine()).toThrow(/JWT_SECRET/);
+    } finally {
+      process.env["NODE_ENV"] = origEnv;
+      if (origJwt !== undefined) process.env["JWT_SECRET"] = origJwt;
+    }
   });
 });

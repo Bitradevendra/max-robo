@@ -65,9 +65,10 @@ export const MagicStudioView: React.FC = () => {
     redoDraft,
     deployWidget,
     updateSimulatorSlot,
+    studioTab,
+    setStudioTab,
   } = usePetBotStore();
 
-  const [studioTab, setStudioTab] = useState<"AUTOMATIONS" | "WIDGETS">("AUTOMATIONS");
   const [inputText, setInputText] = useState("");
   const [openDrawer, setOpenDrawer] = useState<StudioDrawer>("TEMPLATES");
   const [templateFilter, setTemplateFilter] = useState<TemplateFilter>("ALL");

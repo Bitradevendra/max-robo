@@ -109,8 +109,9 @@ export const SdPocketVaultView: React.FC = () => {
       if (!f) continue;
       const ok = await uploadFileToVault(f);
       if (ok) {
-        await sdVaultClient.sendFileToRobotVault(f);
         uploadedCount++;
+      } else {
+        showStatus(`Failed to upload ${f.name}`, true);
       }
     }
 
@@ -166,23 +167,15 @@ export const SdPocketVaultView: React.FC = () => {
     try {
       await sdVaultClient.collectFileFromRobotVault(item.id);
       showStatus(`Saved ${item.name} to device`);
-    } catch {
-      const dummy = new Uint8Array(Math.min(item.sizeBytes, 4096));
-      const blob = new Blob([dummy], { type: "application/octet-stream" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = item.name;
-      a.click();
-      URL.revokeObjectURL(url);
-      showStatus(`Saved ${item.name}`);
+    } catch (err) {
+      webAudioSynth.play("WARNING");
+      showStatus(err instanceof Error ? err.message : `Failed to collect ${item.name}`, true);
     }
   };
 
   const handleDelete = async (item: VaultFileItem) => {
-    await sdVaultClient.deleteFile(item.id);
-    deleteVaultFile(item.id);
-    showStatus(`Removed ${item.name}`);
+    const ok = await deleteVaultFile(item.id);
+    showStatus(ok ? `Removed ${item.name}` : `Failed to remove ${item.name}`, !ok);
   };
 
   const getFileIcon = (type: VaultFileType) => {

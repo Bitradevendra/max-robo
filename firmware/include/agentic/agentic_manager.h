@@ -133,7 +133,7 @@ public:
     /**
      * Dispatch FrameType::HarnessRpcReq incoming telemetry packets from Desktop Harness.
      */
-    void handleHarnessRpcReq(const uint8_t* payload, size_t len);
+    void handleHarnessRpcReq(const uint8_t* payload, size_t len, uint16_t reqSeqId = 0);
 
     /**
      * Thread-safe query of current Desktop Telemetry snapshot.
@@ -178,6 +178,10 @@ private:
     std::shared_ptr<PcTelemetryHudPage> m_hudPage{nullptr};
     bool m_wasMeetingActive{false};
     SideDoubleTapAction m_sideDoubleTapAction{SideDoubleTapAction::AiBriefing};
+    uint32_t m_lastClockUnixSec{0};
+    int32_t m_clockTzOffsetSec{0};
+    uint32_t m_lastClockSyncMs{0};
+    uint32_t m_lastRtcCheckMs{0};
 };
 
 /**

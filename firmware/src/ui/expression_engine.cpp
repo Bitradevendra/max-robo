@@ -28,12 +28,49 @@ namespace petbot::firmware::ui {
 namespace {
 
 inline void stepSpring(float& pos, float& vel, float target, float dt, float omega = 22.0f, float zeta = 1.0f) noexcept {
+    if (!std::isfinite(target)) return;
+    if (!std::isfinite(pos) || !std::isfinite(vel)) {
+        pos = target;
+        vel = 0.0f;
+    }
     if (dt > 0.05f) dt = 0.05f;
     if (dt <= 0.0001f) return;
-    const float diff = pos - target;
-    const float force = -omega * omega * diff - 2.0f * zeta * omega * vel;
-    vel += force * dt;
-    pos += vel * dt;
+
+    constexpr float kMaxSubDt = 0.004f;
+    const int steps = std::max(1, static_cast<int>(std::ceil(dt / kMaxSubDt)));
+    const float subDt = dt / static_cast<float>(steps);
+
+    for (int i = 0; i < steps; ++i) {
+        const float diff = pos - target;
+        const float force = -omega * omega * diff - 2.0f * zeta * omega * vel;
+        vel += force * subDt;
+        pos += vel * subDt;
+    }
+
+    if (!std::isfinite(pos) || !std::isfinite(vel)) {
+        pos = target;
+        vel = 0.0f;
+    }
+}
+
+inline bool isEyeRigFinite(const EyeRigParams& eye) noexcept {
+    return std::isfinite(eye.centerX) &&
+           std::isfinite(eye.centerY) &&
+           std::isfinite(eye.width) &&
+           std::isfinite(eye.height) &&
+           std::isfinite(eye.cornerRadius) &&
+           std::isfinite(eye.pupilOffsetX) &&
+           std::isfinite(eye.pupilOffsetY) &&
+           std::isfinite(eye.upperLidCrop) &&
+           std::isfinite(eye.lowerLidCrop) &&
+           std::isfinite(eye.tiltAngleDeg);
+}
+
+inline bool isMouthRigFinite(const MouthRigParams& mouth) noexcept {
+    return std::isfinite(mouth.mouthY) &&
+           std::isfinite(mouth.mouthWidth) &&
+           std::isfinite(mouth.mouthOpenness) &&
+           std::isfinite(mouth.curveSmile);
 }
 
 inline uint16_t lerpColor565(uint16_t c1, uint16_t c2, float t) noexcept {
@@ -68,7 +105,7 @@ ExpressionEngine& ExpressionEngine::instance() noexcept {
 
 ExpressionEngine::ExpressionEngine() noexcept {
 #ifdef ESP32
-    mutex_ = xSemaphoreCreateMutex();
+    mutex_ = xSemaphoreCreateRecursiveMutex();
 #endif
     currentRig_ = getPresetPosture(EmotionId::Idle);
     targetRig_ = currentRig_;
@@ -79,7 +116,7 @@ ExpressionEngine::ExpressionEngine() noexcept {
 void ExpressionEngine::init() noexcept {
 #ifdef ESP32
     if (mutex_ == nullptr) {
-        mutex_ = xSemaphoreCreateMutex();
+        mutex_ = xSemaphoreCreateRecursiveMutex();
     }
 #endif
 
@@ -451,10 +488,21 @@ FaceRigParams ExpressionEngine::getPresetPosture(EmotionId emotion) noexcept {
 
 void ExpressionEngine::setEmotion(EmotionId emotion, bool forceInstant) noexcept {
 #ifdef ESP32
-    if (mutex_ != nullptr) xSemaphoreTake(mutex_, portMAX_DELAY);
+    bool locked = false;
+    if (mutex_ != nullptr) {
+        locked = (xSemaphoreTakeRecursive(mutex_, portMAX_DELAY) == pdTRUE);
+    }
 #endif
 
     currentEmotion_ = emotion;
+    idleDurationMs_ = 0;
+    tempEmotionActive_ = false;
+    if (emotion != EmotionId::Happy) {
+        happyTimerMs_ = 0;
+    }
+    if (emotion != EmotionId::Curious) {
+        curiousTimerMs_ = 0;
+    }
     targetRig_ = getPresetPosture(emotion);
     targetRig_.copyOverlaysToFlat();
 
@@ -465,20 +513,54 @@ void ExpressionEngine::setEmotion(EmotionId emotion, bool forceInstant) noexcept
     }
 
 #ifdef ESP32
-    if (mutex_ != nullptr) xSemaphoreGive(mutex_);
+    if (locked) xSemaphoreGiveRecursive(mutex_);
 #endif
 }
 
 void ExpressionEngine::setTemporaryEmotion(EmotionId emotion, uint32_t durationMs) noexcept {
+#ifdef ESP32
+    bool locked = false;
+    if (mutex_ != nullptr) {
+        locked = (xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(20)) == pdTRUE);
+    }
+#endif
     if (!tempEmotionActive_) {
         prevEmotionBeforeTemp_ = currentEmotion_;
     }
+    const EmotionId savedPrev = prevEmotionBeforeTemp_;
+    setEmotion(emotion);
+    prevEmotionBeforeTemp_ = savedPrev;
     tempEmotionActive_ = true;
     tempEmotionExpiryMs_ = millis() + durationMs;
-    setEmotion(emotion);
+#ifdef ESP32
+    if (locked) xSemaphoreGiveRecursive(mutex_);
+#endif
+}
+
+void ExpressionEngine::updateVisemeMouth(uint8_t open) noexcept {
+#ifdef ESP32
+    bool locked = false;
+    if (mutex_ != nullptr) {
+        locked = (xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(10)) == pdTRUE);
+    }
+#endif
+    visemeOpenness_ = static_cast<float>(open) / 255.0f;
+    if (currentEmotion_ == EmotionId::Speaking) {
+        targetRig_.mouth.mouthOpenness = visemeOpenness_;
+        targetRig_.mouth.mouthWidth = 18.0f + 8.0f * visemeOpenness_;
+    }
+#ifdef ESP32
+    if (locked) xSemaphoreGiveRecursive(mutex_);
+#endif
 }
 
 void ExpressionEngine::setVisemeOpenness(uint8_t open, int8_t gazeX, int8_t gazeY) noexcept {
+#ifdef ESP32
+    bool locked = false;
+    if (mutex_ != nullptr) {
+        locked = (xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(10)) == pdTRUE);
+    }
+#endif
     visemeOpenness_ = static_cast<float>(open) / 255.0f;
     visemeGazeX_ = static_cast<float>(gazeX) * 0.05f;
     visemeGazeY_ = static_cast<float>(gazeY) * 0.04f;
@@ -491,17 +573,25 @@ void ExpressionEngine::setVisemeOpenness(uint8_t open, int8_t gazeX, int8_t gaze
         targetRig_.rightEye.pupilOffsetX = visemeGazeX_;
         targetRig_.rightEye.pupilOffsetY = visemeGazeY_;
     }
+#ifdef ESP32
+    if (locked) xSemaphoreGiveRecursive(mutex_);
+#endif
 }
 
 void ExpressionEngine::setLiveMicEnergy(uint16_t rms) noexcept {
     liveMicEnergy_ = rms;
 }
 
+void ExpressionEngine::setUserBrightnessPct(uint8_t pct) noexcept {
+    userBrightnessPct_ = std::clamp<uint8_t>(pct, 10, 100);
+}
+
 uint8_t ExpressionEngine::getTargetBacklightPct() const noexcept {
+    const uint8_t base = userBrightnessPct_;
     if (currentEmotion_ == EmotionId::Sleepy) {
-        return 30; // Dimmed backlight target during sleep
+        return std::max<uint8_t>(10, static_cast<uint8_t>((base * 30U) / 100U));
     }
-    return 100;
+    return base;
 }
 
 // ============================================================================
@@ -603,7 +693,11 @@ void ExpressionEngine::update(float dtSeconds, uint32_t nowMs) noexcept {
     const float dt = std::clamp(dtSeconds, 0.001f, 0.050f);
 
 #ifdef ESP32
-    if (mutex_ != nullptr) xSemaphoreTake(mutex_, 0);
+    bool locked = false;
+    if (mutex_ != nullptr) {
+        locked = (xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(5)) == pdTRUE);
+        if (!locked) return;
+    }
 #endif
 
     // Handle temporary emotion override expiration
@@ -685,7 +779,7 @@ void ExpressionEngine::update(float dtSeconds, uint32_t nowMs) noexcept {
     currentRig_.copyOverlaysToFlat();
 
 #ifdef ESP32
-    if (mutex_ != nullptr) xSemaphoreGive(mutex_);
+    if (locked) xSemaphoreGiveRecursive(mutex_);
 #endif
 }
 
@@ -749,7 +843,10 @@ void ExpressionEngine::updatePersonality(uint32_t nowMs, bool userInteracted, ui
     const bool isLateNight = (hourOfDay >= 23 || hourOfDay < 6);
     const bool isLongUntouched = (idleDurationMs_ >= 180000);
 
-    if (isLateNight || isLongUntouched) {
+    const bool busyVoice = (currentEmotion_ == EmotionId::Listening ||
+                            currentEmotion_ == EmotionId::Speaking ||
+                            currentEmotion_ == EmotionId::Focused);
+    if (!busyVoice && (isLateNight || isLongUntouched)) {
         if (currentEmotion_ != EmotionId::Sleepy) {
             setEmotion(EmotionId::Sleepy);
             AudioHal::instance().playProceduralSound(SoundId::SleepySigh);
@@ -763,7 +860,6 @@ void ExpressionEngine::updatePersonality(uint32_t nowMs, bool userInteracted, ui
             lastCuriosityTriggerMs_ = nowMs;
             curiousTimerMs_ = 3500; // Look around curiously for 3.5 seconds
             setEmotion(EmotionId::Curious);
-            AudioHal::instance().playProceduralSound(SoundId::CuriousBeep);
         }
     }
 }
@@ -803,6 +899,21 @@ void ExpressionEngine::onUserTouch(TouchGesture gesture) noexcept {
 void ExpressionEngine::render(Canvas128x160& canvas) noexcept {
     const uint32_t now = millis();
 
+#ifdef ESP32
+    bool locked = false;
+    if (mutex_ != nullptr) {
+        locked = (xSemaphoreTakeRecursive(mutex_, pdMS_TO_TICKS(5)) == pdTRUE);
+    }
+#endif
+
+    if (!isEyeRigFinite(currentRig_.leftEye) ||
+        !isEyeRigFinite(currentRig_.rightEye) ||
+        !isMouthRigFinite(currentRig_.mouth)) {
+        currentRig_ = getPresetPosture(currentEmotion_);
+        std::memset(&velocities_, 0, sizeof(velocities_));
+        currentRig_.copyOverlaysToFlat();
+    }
+
     // 1. Background Overlays (HUD brackets, radar rings)
     if (currentEmotion_ == EmotionId::Focused) {
         renderHudBrackets(canvas);
@@ -826,6 +937,10 @@ void ExpressionEngine::render(Canvas128x160& canvas) noexcept {
 
     // 5. Floating Overlays (Zzz, Sparkles, Question Mark, Sweat Drop)
     renderOverlays(canvas, now);
+
+#ifdef ESP32
+    if (locked) xSemaphoreGiveRecursive(mutex_);
+#endif
 }
 
 void ExpressionEngine::render(

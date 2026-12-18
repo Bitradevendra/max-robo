@@ -4,7 +4,7 @@ ESP32-S3 N16R8 HARDWARE WIRING & PINOUT GUIDE - DESKTOP PET ROBOT
 Target MCU  : ESP32-S3-WROOM-1 / ESP32-S3-DevKitC-1 N16R8
 Memory Specs: 16MB Quad SPI Flash, 8MB Octal PSRAM
 Source Ref  : firmware/include/hal/board_pins.h & hal/touch_hal.h
-Includes    : 5V Booster Power Architecture & Tri-Touch Sensor Configuration
+Includes    : 5V Booster Power Architecture & Dual-Ear Capacitive Touch Config
 ================================================================================
 
 ================================================================================
@@ -22,7 +22,7 @@ If using a 5V Step-Up / Booster Module (e.g. MT3608, SX1308, TP4056+Booster):
 - INMP441 MEMS Mic     (VDD)      -> 3.3V ONLY! (5V will permanently burn MEMS mic)
 - Left Touch (TTP223)  (VCC)      -> 3.3V ONLY! (5V causes 5V IO OUT which kills GPIO 1)
 - Right Touch (TTP223) (VCC)      -> 3.3V ONLY! (5V causes 5V IO OUT which kills GPIO 2)
-- Side Touch (TTP223)  (VCC)      -> 3.3V ONLY! (5V causes 5V IO OUT which kills GPIO 3)
+- Side Touch           (DISABLED) -> Disabled (-1 in default 2-sensor build; GPIO 3 free)
 
 [ SYSTEM COMMON GROUND ]
 All GND terminals (Booster GND, Battery GND, ESP32-S3 GND, and all modules) 
@@ -61,15 +61,13 @@ MAX98357A I2S Amp      VIN              5V Booster     5V        5V gives max 3.
                        SPK-             Speaker [-]    Analog    To 4-8 Ohm 3W Speaker (-)
                                                                  WARNING: NEVER GROUND SPK-!
 --------------------------------------------------------------------------------
-Tri-Touch Sensors      Left VCC         3.3V           3.3V      CRITICAL: 3.3V ONLY
-(3x TTP223 / Copper)   Left GND         GND            0V        System Common Ground
-                       Left SIG / OUT   GPIO 1         3.3V      Left Ear (Wink / Reject 2FA)
+Dual-Touch Sensors     Left VCC         3.3V           3.3V      CRITICAL: 3.3V ONLY
+(2x TTP223 / Copper)   Left GND         GND            0V        System Common Ground
+                       Left SIG / OUT   GPIO 1         3.3V      Left Ear (Wink / Prompt / Reject 2FA)
                        Right VCC        3.3V           3.3V      CRITICAL: 3.3V ONLY
                        Right GND        GND            0V        System Common Ground
                        Right SIG / OUT  GPIO 2         3.3V      Right Ear (Curious / Approve)
-                       Side VCC         3.3V           3.3V      CRITICAL: 3.3V ONLY
-                       Side GND         GND            0V        System Common Ground
-                       Side SIG / OUT   GPIO 3         3.3V      Right Flank (Details / PTT)
+                       Side Flank       Disabled (-1)  --        Not connected in default 2-sensor build (GPIO 3 free)
 --------------------------------------------------------------------------------
 MicroSD SPI Socket     VCC              5V or 3.3V     5V / 3.3V Check module regulator
 (Vault File Storage)   GND              GND            0V        System Common Ground
@@ -99,9 +97,8 @@ MicroSD SPI Socket     VCC              5V or 3.3V     5V / 3.3V Check module re
        ├───> ST7735 TFT Screen (VCC)       │                    │
        ├───> MicroSD Module (VCC)          │                    ├─> INMP441 Mic (VDD)
        │                                   │                    ├─> Left Touch TTP223 (VCC)
-       ▼                                   ▼                    ├─> Right Touch TTP223 (VCC)
- [ Stable 5V Rail ]                 [ COMMON GND BUS ]          └─> Side Touch TTP223 (VCC)
-                                                                  [ Safe 3.3V Rail ]
+       ▼                                   ▼                    └─> Right Touch TTP223 (VCC)
+ [ Stable 5V Rail ]                 [ COMMON GND BUS ]            [ Safe 3.3V Rail ]
 
 
 [ 2. 1.8" ST7735 SPI TFT DISPLAY ]
@@ -149,27 +146,25 @@ MicroSD SPI Socket     VCC              5V or 3.3V     5V / 3.3V Check module re
              +--- SPK- ---------> Speaker [-] (DO NOT CONNECT TO GROUND!)
 
 
-[ 5. TRI-TOUCH CAPACITIVE SENSORS (HEAD EARS + BODY FLANK) ]
-------------------------------------------------------------
+[ 5. DUAL-EAR CAPACITIVE SENSORS (LEFT & RIGHT EAR; SIDE DISABLED BY DEFAULT) ]
+--------------------------------------------------------------------------------
    Left Sensor (Top-Left Ear)      ESP32-S3 DevKit
    +-------------------+          +-------------------+
    | VCC               +--------->+ 3.3V (3.3V ONLY!) |
    | GND               +--------->+ GND               |
-   | I/O (Signal Out)  +--------->+ GPIO 1            | (Left Ear: Wink / Reject 2FA)
+   | I/O (Signal Out)  +--------->+ GPIO 1            | (Left Ear: Wink / Aha! Prompt / Reject 2FA)
    +-------------------+          +-------------------+
 
    Right Sensor (Top-Right Ear)    ESP32-S3 DevKit
    +-------------------+          +-------------------+
    | VCC               +--------->+ 3.3V (3.3V ONLY!) |
    | GND               +--------->+ GND               |
-   | I/O (Signal Out)  +--------->+ GPIO 2            | (Right Ear: Curious / Approve 2FA)
+   | I/O (Signal Out)  +--------->+ GPIO 2            | (Right Ear: Action / Focus / Approve 2FA)
    +-------------------+          +-------------------+
 
-   Side Sensor (Right Body Flank)  ESP32-S3 DevKit
+   Side Sensor (Optional / Unused) ESP32-S3 DevKit
    +-------------------+          +-------------------+
-   | VCC               +--------->+ 3.3V (3.3V ONLY!) |
-   | GND               +--------->+ GND               |
-   | I/O (Signal Out)  +--------->+ GPIO 3            | (Right Flank: Details / PTT / Select)
+   | DEFAULT           +--------->+ Disabled (-1)     | (GPIO 3 unassigned unless enabled via `setpin touch_side 3`)
    +-------------------+          +-------------------+
 
 
@@ -186,74 +181,40 @@ MicroSD SPI Socket     VCC              5V or 3.3V     5V / 3.3V Check module re
    +-------------------+          +-------------------+
 
 ================================================================================
-4. ERGONOMIC TRI-TOUCH GESTURE MATRIX (DESK COMPANION OPTIMIZED)
+4. ERGONOMIC DUAL-EAR TOUCH GESTURE MATRIX (2-SENSOR BUILD)
 ================================================================================
-With 3 touch sensors (Top-Left Ear, Top-Right Ear, Right Side Flank), the robot's
-interactions are mapped based on natural human desk ergonomics, hand grip, and 
-the most repeated everyday productivity habits:
+Default hardware uses 2 capacitive ear sensors (Top-Left Ear GPIO 1,
+Top-Right Ear GPIO 2; optional Side Flank is disabled at -1):
 
-- Grip / Thumb resting on Right Side Flank (GPIO 3): Natural walkie-talkie / PTT hold.
-- Top-Right Ear (GPIO 2): Forward / Action / 25-Min Deep Work Focus sprint.
-- Top-Left Ear (GPIO 1): Memory / Back / Voice Memo to SD Vault & Return Home.
+- Top-Right Ear (GPIO 2): Forward / Action / 25-Min Deep Work Focus / Approve 2FA.
+- Top-Left Ear (GPIO 1): Voice Prompt ("Aha!") / Home / Reject 2FA.
 
 --------------------------------------------------------------------------------
 GESTURE                        PHYSICAL MOTION              ACTION ON ROBOT
 --------------------------------------------------------------------------------
 [ HIGH-FREQUENCY EVERYDAY INTERACTIONS ]
-SideLongPress (>=650ms)        Hold Right Flank (Thumb)     PUSH-TO-TALK AI VOICE STREAMING
-                                                            (Hold while speaking like walkie-talkie,
-                                                            release to let AI reply)
+LeftLongPress (>=650ms)        Hold Left Ear (Top-L)        WAKE & LISTEN ("AHA!" + VOICE STREAM)
+                                                            (Plays /flash/aha.wav, streams mic WAV to AI)
 RightLongPress (>=650ms)       Hold Right Ear (Top-R)       25-MIN DEEP WORK FOCUS / POMODORO
-                                                            (Instantly starts focus timer, sets
-                                                            Focused HUD face & triggers PC focus mode)
-LeftLongPress (>=650ms)        Hold Left Ear (Top-L)        QUICK VOICE MEMO TO SD VAULT
-                                                            (Instantly records audio thought to
-                                                            /sd/vault/memos/ without breaking flow)
-SideDoubleTap                  Double-tap Right Flank       QUICK AI BRIEFING / SMART ASSIST
-                                                            (Triggers daily briefing, or configurable
-                                                            in App to Media Play/Pause / Next Widget;
-                                                            no manual mute needed thanks to Wake-Word!)
-LeftDoubleTap                  Double-tap Left Ear          UNIVERSAL HOME BUTTON
-                                                            (Instantly returns to Pet Face home page
-                                                            from any deep widget or setting)
+                                                            (Starts focus timer, Focused HUD face)
+LeftDoubleTap                  Double-tap Left Ear          UNIVERSAL HOME / TOGGLE MODE
+                                                            (Returns to Pet Face home page)
 RightDoubleTap                 Double-tap Right Ear         NEXT APP / CAROUSEL PAGE SWITCHER
                                                             (Slides 200ms cubicOut to next widget)
 
 [ SINGLE TAPS & CASUAL DESK INTERACTIONS ]
-LeftTap                        Tap Left Ear (GPIO 1)        Wink left eye / Previous item / Reject 2FA
-RightTap                       Tap Right Ear (GPIO 2)       Curious tilt / Next item / Approve 2FA
-SideTap                        Tap Right Flank (GPIO 3)     Universal Action / Play-Pause / 2FA Details
+LeftTap                        Tap Left Ear (GPIO 1)        Wink left eye / Previous / Reject 2FA
+RightTap                       Tap Right Ear (GPIO 2)       Curious / Select / Next / Approve 2FA
 LeftPetting                    Rapid scratch Left Ear       Happy left ear purr
 RightPetting                   Rapid scratch Right Ear      Happy right ear purr
-SidePetting                    Rapid scratch Right Flank    Flank tickle purr
 
-[ TWO-SENSOR CHORDS & PINCHES ]
-DualTap                        Top-L + Top-R tap            Head Pat! Affection Boost + Purr <3
+[ TWO-SENSOR CHORDS & SWIPES ]
+DualTap                        Top-L + Top-R tap            Head Pat! Affection Boost + Purr / Details
 DualLongPress (>=650ms)        Top-L + Top-R hold           AMBIENT NIGHT LIGHT / SLEEP DIMMER
                                                             (Dims screen to 15% backlight & Sleepy face;
                                                             hold again to wake to 100% Day Mode)
-RightPinchTap                  Top-R + Side-R pinch         Volume UP (+10%) / 2-Step Approval
-RightPinchLongPress            Top-R + Side-R hold          Tier-3 High-Security 2FA Confirmation
-CrossChordTap                  Top-L + Side-R tap           Volume DOWN (-10%)
-CrossChordLongPress            Top-L + Side-R hold          Quick Screen Capture snapshot to SD Card
-
-[ DIRECTIONAL SLIDING SWIPES ]
 SwipeLeftToRight               Slide Top-L -> Top-R         Next Page (200ms cubic slide right)
 SwipeRightToLeft               Slide Top-R -> Top-L         Previous Page (200ms cubic slide left)
-SwipeTopToSide                 Slide Top-R -> Side-R        Downward Scroll / Volume Down
-SwipeSideToTop                 Slide Side-R -> Top-R        Upward Scroll / Volume Up
-
-[ TRI-TOUCH COMBINATIONS (ALL 3 SENSORS) ]
-TripleTap                      Tap all 3 together           GLOBAL EMERGENCY STOP (E-STOP)!
-                                                            (Immediately halts active agent task)
-TripleLongPress                Hold all 3 for >= 650ms      System SoftAP Reset & Diagnostics
-FullBodyGrooming               Scratch head & flank         Ecstatic Grooming! (Stars & Purr)
-TripleRollClockwise            Top-L -> Top-R -> Side-R     Circular Carousel Spin Forward
-TripleRollCounterClockwise     Side-R -> Top-R -> Top-L     Circular Carousel Spin Backward
-
-[ SIDE SENSOR AS "SHIFT" / MODIFIER KEY ]
-Hold Side Flank + Tap Left     Thumb on Side, index on L    Step Backward / Undo
-Hold Side Flank + Tap Right    Thumb on Side, index on R    Step Forward / Redo / Fast Execute
 ================================================================================
 
 ================================================================================
@@ -274,9 +235,9 @@ Hold Side Flank + Tap Right    Thumb on Side, index on R    Step Forward / Redo 
    two dedicated terminals.
 
 4. MICROPHONE & TOUCH VOLTAGE:
-   The INMP441 MEMS mic and all 3x TTP223 capacitive touch sensors MUST be 
-   powered from 3.3V ONLY. If you power TTP223 from 5V, its output will send 
-   5V logic into GPIO 1, 2, and 3, permanently burning the ESP32-S3 pins!
+   The INMP441 MEMS mic and both TTP223 capacitive touch sensors MUST be
+   powered from 3.3V ONLY. If you power TTP223 from 5V, its output will send
+   5V logic into GPIO 1 and GPIO 2, permanently burning the ESP32-S3 pins!
 
 ================================================================================
 6. ON-THE-FLY PIN REMAPPING (ZERO-RECOMPILE CLI)
@@ -292,5 +253,5 @@ Connect the ESP32-S3 to your PC over USB Serial (115200 baud) and run:
 Examples:
     setpin touch_left 1         -> Remaps Left Ear Touch to GPIO 1
     setpin touch_right 2        -> Remaps Right Ear Touch to GPIO 2
-    setpin touch_side 3         -> Remaps Side Flank Touch to GPIO 3
+    setpin touch_side -1        -> Disables optional Side Touch (default)
 ================================================================================

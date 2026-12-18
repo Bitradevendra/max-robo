@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LOBO ESP32-S3 Virtual Hardware Simulator</title>
+  <style>
+    :root {
+      --bg: #0c0e14;
+      --panel: #151924;
+      --border: #252b3b;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #171c2b 0%, var(--bg) 70%);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px;
+      gap: 16px;
+    }
+    header {
+      width: 100%;
+      max-width: 780px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+    .brand { font-weight: 700; font-size: 1rem; letter-spacing: 0.04em; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      background: #1e293b;
+      border: 1px solid var(--border);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+    .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+
+    .chassis {
+      background: #10131c;
+      border: 2px solid #2b3245;
+      border-radius: 26px;
+      padding: 20px 24px 24px;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.06);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+      width: 100%;
+      max-width: 560px;
+    }
+
+    .ears-row {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .ear-btn {
+      flex: 1;
+      padding: 12px 14px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: #1a2030;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 0.85rem;
+      cursor: pointer;
+      transition: transform 0.08s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+    .ear-btn:active { transform: scale(0.97); }
+    .ear-left:hover { border-color: var(--red); background: #2a1820; }
+    .ear-right:hover { border-color: var(--green); background: #142920; }
+    .ear-btn.pulse-approve {
+      border-color: var(--green);
+      box-shadow: 0 0 16px rgba(34, 197, 94, 0.45);
+      background: #143524;
+    }
+    .ear-btn.pulse-deny {
+      border-color: var(--red);
+      box-shadow: 0 0 16px rgba(239, 68, 68, 0.45);
+      background: #36171c;
+    }
+
+    .bezel {
+      background: #050608;
+      padding: 14px;
+      border-radius: 16px;
+      border: 2px solid #222736;
+      box-shadow: inset 0 0 18px rgba(0,0,0,0.9);
+    }
+    canvas#tft {
+      display: block;
+      width: 480px;
+      height: 384px;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      border-radius: 4px;
+      background: #fff;
+    }
+    @media (max-width: 560px) {
+      canvas#tft { width: 320px; height: 256px; }
+    }
+
+    .controls {
+      width: 100%;
+      max-width: 780px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    input[type="text"] {
+      flex: 1;
+      min-width: 220px;
+      background: #0c1018;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      color: var(--text);
+      padding: 10px 14px;
+      font-size: 0.95rem;
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--accent); }
+    .btn {
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #1e293b;
+      color: var(--text);
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    .btn-ptt { background: #7c3aed; border-color: #a78bfa; color: #fff; }
+
+    .modal-2fa {
+      display: none;
+      width: 100%;
+      max-width: 780px;
+      background: #231418;
+      border: 2px solid var(--red);
+      border-radius: 12px;
+      padding: 14px 18px;
+      gap: 8px;
+      flex-direction: column;
+    }
+    .modal-2fa.visible { display: flex; }
+    .modal-2fa h3 { margin: 0; color: #fca5a5; font-size: 0.95rem; }
+    .modal-2fa p { margin: 0; font-size: 0.88rem; color: var(--text); }
+
+    .log {
+      width: 100%;
+      max-width: 780px;
+      background: #0b0d12;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      color: var(--muted);
+      height: 150px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">LOBO ESP32-S3 VIRTUAL HARDWARE (160×128 TFT)</div>
+    <div class="badge">
+      <span id="connDot" class="dot"></span>
+      <span id="connLabel">Disconnected</span>
+    </div>
+  </header>
+
+  <div id="modal2fa" class="modal-2fa">
+    <h3>⚠️ PHYSICAL 2FA CONSENT REQUIRED (TIER 3)</h3>
+    <p id="modal2faAction">Action pending...</p>
+    <p id="modal2faMeta" style="color:#cbd5e1;font-size:0.78rem;"></p>
+    <div class="row">
+      <button id="modalApproveBtn" class="btn" style="background:#15803d;border-color:#22c55e;color:#fff;">
+        Right Ear Touch (Approve)
+      </button>
+      <button id="modalDenyBtn" class="btn" style="background:#b91c1c;border-color:#ef4444;color:#fff;">
+        Left Ear Touch (Deny)
+      </button>
+    </div>
+  </div>
+
+  <div class="chassis">
+    <div class="ears-row">
+      <button id="leftEarBtn" class="ear-btn ear-left">
+        ◀ Left Ear Touch (Deny / Cancel)
+      </button>
+      <button id="rightEarBtn" class="ear-btn ear-right">
+        Right Ear Touch (Approve / Pet) ▶
+      </button>
+    </div>
+
+    <div class="bezel">
+      <canvas id="tft" width="160" height="128"></canvas>
+    </div>
+  </div>
+
+  <div class="controls">
+    <div class="row">
+      <input id="cmdInput" type="text" placeholder="Type command for Hermes Agent (e.g. list files or delete /tmp/test.txt)..." />
+      <button id="sendBtn" class="btn btn-primary">Send Command</button>
+      <button id="pttBtn" class="btn btn-ptt">🎙️ Push-to-Talk</button>
+    </div>
+    <div style="font-size:0.8rem; color:var(--muted);" id="stateSummary">
+      State: IDLE | Ready
+    </div>
+  </div>
+
+  <div id="eventLog" class="log"></div>
+
+  <script>
+    const canvas = document.getElementById("tft");
+    const ctx = canvas.getContext("2d");
+    const connDot = document.getElementById("connDot");
+    const connLabel = document.getElementById("connLabel");
+    const stateSummary = document.getElementById("stateSummary");
+    const eventLog = document.getElementById("eventLog");
+    const cmdInput = document.getElementById("cmdInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const pttBtn = document.getElementById("pttBtn");
+    const leftEarBtn = document.getElementById("leftEarBtn");
+    const rightEarBtn = document.getElementById("rightEarBtn");
+    const modal2fa = document.getElementById("modal2fa");
+    const modal2faAction = document.getElementById("modal2faAction");
+    const modal2faMeta = document.getElementById("modal2faMeta");
+    const modalApproveBtn = document.getElementById("modalApproveBtn");
+    const modalDenyBtn = document.getElementById("modalDenyBtn");
+
+    let ws = null;
+    let simState = {
+      state: "IDLE",
+      detail: "Connecting...",
+      media: { title: "", artist: "", pos: 0, dur: 0, playing: false },
+      activeChallenge: null,
+      challengeDeadlineMs: 0,
+      petHappyUntilMs: 0,
+      lastReply: "",
+      lastTranscript: "",
+    };
+
+    function appendLog(line) {
+      const ts = new Date().toLocaleTimeString();
+      eventLog.textContent += `[${ts}] ${line}\n`;
+      eventLog.scrollTop = eventLog.scrollHeight;
+    }
+
+    function connectWs() {
+      const host = location.hostname || "127.0.0.1";
+      const wsUrl = `ws://${host}:8765`;
+      ws = new WebSocket(wsUrl);
+
+      ws.onopen = () => {
+        connDot.classList.add("ok");
+        connLabel.textContent = `Connected (${wsUrl})`;
+        appendLog(`Connected to ${wsUrl}`);
+      };
+
+      ws.onclose = () => {
+        connDot.classList.remove("ok");
+        connLabel.textContent = "Reconnecting...";
+        appendLog("WebSocket disconnected; retrying in 1.5s...");
+        setTimeout(connectWs, 1500);
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          handleBusMessage(msg);
+        } catch (err) {
+          appendLog(`Parse error: ${err}`);
+        }
+      };
+    }
+
+    function handleBusMessage(msg) {
+      if (msg.type === "state") {
+        simState.state = msg.state || "IDLE";
+        simState.detail = msg.detail || "";
+        if (msg.media) simState.media = msg.media;
+        if (simState.state !== "WAITING_2FA") {
+          clear2faModal();
+        }
+        stateSummary.textContent = `State: ${simState.state} | ${simState.detail}`;
+      } else if (msg.type === "touch_2fa_challenge") {
+        const ch = msg.challenge || {};
+        simState.activeChallenge = ch;
+        simState.challengeDeadlineMs = performance.now() + (ch.expiresInMs || 15000);
+        simState.state = "WAITING_2FA";
+        modal2fa.classList.add("visible");
+        modal2faAction.textContent = ch.actionTitle || "Tier-3 Action";
+        modal2faMeta.textContent = `ID: ${ch.challengeId} | Tier: ${ch.riskTier} | Nonce: ${(ch.nonce || "").slice(0, 16)}...`;
+        rightEarBtn.classList.add("pulse-approve");
+        leftEarBtn.classList.add("pulse-deny");
+        appendLog(`2FA CHALLENGE: ${ch.actionTitle} (${ch.challengeId})`);
+      } else if (msg.type === "touch_2fa_resolved") {
+        appendLog(`2FA RESOLVED: ${msg.decision} (${msg.challengeId})`);
+        clear2faModal();
+      } else if (msg.type === "transcript") {
+        simState.lastTranscript = msg.text || "";
+        appendLog(`STT: "${simState.lastTranscript}"`);
+      } else if (msg.type === "reply") {
+        simState.lastReply = msg.text || "";
+        appendLog(`HERMES: ${simState.lastReply}`);
+      } else if (msg.type === "notice") {
+        appendLog(`TIER-2 NOTICE: ${msg.actionTitle || msg.event}`);
+      } else if (msg.type === "error") {
+        appendLog(`ERROR: ${msg.error}`);
+      }
+    }
+
+    function clear2faModal() {
+      simState.activeChallenge = null;
+      modal2fa.classList.remove("visible");
+      rightEarBtn.classList.remove("pulse-approve");
+      leftEarBtn.classList.remove("pulse-deny");
+    }
+
+    function sendJson(obj) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(obj));
+      } else {
+        appendLog("Not connected to Brain Bus.");
+      }
+    }
+
+    function triggerRightEar() {
+      if (simState.activeChallenge) {
+        sendJson({
+          type: "touch_2fa_response",
+          challengeId: simState.activeChallenge.challengeId,
+          decision: "APPROVED_RIGHT_TOUCH",
+          touchTimestampMs: Date.now(),
+          source: "virtual_esp32_ui",
+        });
+        appendLog("Sent APPROVED_RIGHT_TOUCH");
+        clear2faModal();
+      } else {
+        simState.petHappyUntilMs = performance.now() + 2500;
+        sendJson({ type: "pet", ear: "right" });
+        appendLog("Right Ear Petted");
+      }
+    }
+
+    function triggerLeftEar() {
+      if (simState.activeChallenge) {
+        sendJson({
+          type: "touch_2fa_response",
+          challengeId: simState.activeChallenge.challengeId,
+          decision: "DENIED_LEFT_TOUCH",
+          touchTimestampMs: Date.now(),
+          source: "virtual_esp32_ui",
+        });
+        appendLog("Sent DENIED_LEFT_TOUCH");
+        clear2faModal();
+      } else {
+        sendJson({ type: "pet", ear: "left" });
+        appendLog("Left Ear Touched");
+      }
+    }
+
+    function sendTextCommand() {
+      const text = cmdInput.value.trim();
+      if (!text) return;
+      cmdInput.value = "";
+      sendJson({ type: "text_command", text });
+      appendLog(`CMD -> "${text}"`);
+    }
+
+    rightEarBtn.addEventListener("click", triggerRightEar);
+    leftEarBtn.addEventListener("click", triggerLeftEar);
+    modalApproveBtn.addEventListener("click", triggerRightEar);
+    modalDenyBtn.addEventListener("click", triggerLeftEar);
+    sendBtn.addEventListener("click", sendTextCommand);
+    cmdInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendTextCommand();
+    });
+    pttBtn.addEventListener("click", () => {
+      sendJson({ type: "voice_trigger" });
+      appendLog("Triggered Push-to-Talk");
+    });
+
+    // --- 160x128 TFT Procedural Renderer (Matches ESP32-S3 ExpressionEngine & Touch2FA) ---
+    function drawRoundRect(x, y, w, h, r, fill, stroke) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+      if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+      if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke(); }
+    }
+
+    function render2faScreen(now) {
+      const ch = simState.activeChallenge;
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, 160, 128);
+
+      drawRoundRect(6, 4, 148, 16, 3, "#dc2626");
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 8px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("SECURITY APPROVAL", 80, 15);
+
+      drawRoundRect(8, 24, 144, 42, 4, "#1f2937", "#94a3b8");
+      const title = (ch.actionTitle || "System Action").slice(0, 42);
+      const l1 = title.slice(0, 21);
+      const l2 = title.slice(21, 42);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 9px monospace";
+      ctx.fillText(l1, 80, l2 ? 40 : 48);
+      if (l2) {
+        ctx.fillStyle = "#facc15";
+        ctx.fillText(l2, 80, 54);
+      }
+
+      const total = ch.expiresInMs || 15000;
+      const remMs = Math.max(0, simState.challengeDeadlineMs - now);
+      const pct = Math.max(0, Math.min(1, remMs / total));
+      ctx.strokeStyle = "#374151";
+      ctx.strokeRect(12, 71, 136, 5);
+      ctx.fillStyle = "#ef4444";
+      ctx.fillRect(13, 72, Math.floor(134 * pct), 3);
+
+      ctx.fillStyle = "#cbd5e1";
+      ctx.font = "8px monospace";
+      ctx.fillText(`Expires in ${Math.ceil(remMs / 1000)}s`, 80, 86);
+
+      drawRoundRect(8, 93, 68, 30, 4, "#7f1d1d", "#ef4444");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText("[LEFT]", 42, 105);
+      ctx.fillStyle = "#fca5a5";
+      ctx.fillText("REJECT", 42, 117);
+
+      drawRoundRect(84, 93, 68, 30, 4, "#14532d", "#22c55e");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText("[RIGHT]", 118, 105);
+      ctx.fillStyle = "#86efac";
+      ctx.fillText("APPROVE", 118, 117);
+      ctx.textAlign = "left";
+    }
+
+    function drawEye(cx, cy, w, h, r, mode, blinkFactor) {
+      if (mode === "HAPPY") {
+        ctx.strokeStyle = "#000000";
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(cx, cy + 4, w * 0.45, Math.PI * 1.15, Math.PI * 1.85);
+        ctx.stroke();
+        return;
+      }
+
+      const effH = Math.max(2, h * (1 - blinkFactor));
+      drawRoundRect(cx - w / 2, cy - effH / 2, w, effH, Math.min(r, effH / 2), "#000000");
+      if (effH > 10) {
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath();
+        ctx.arc(cx + 3, cy - 4, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(cx - 3.5, cy + 3.5, 1.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function renderFaceScreen(now) {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, 160, 128);
+
+      let mode = simState.state;
+      if (now < simState.petHappyUntilMs && mode === "IDLE") {
+        mode = "HAPPY";
+      }
+
+      // Top ticker bar (Agentic Mode status)
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(0, 0, 160, 13);
+      ctx.fillStyle = mode === "TOOL_CALL" ? "#f59e0b" : mode === "LISTENING" ? "#38bdf8" : "#22c55e";
+      ctx.fillRect(3, 4, 5, 5);
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "bold 7px monospace";
+      const ticker = `${mode}: ${simState.detail || "Ready"}`.slice(0, 26);
+      ctx.fillText(ticker, 11, 9);
+
+      // Blink every ~3.8s
+      const blinkCycle = now % 3800;
+      const blinkFactor = (blinkCycle < 140 && mode !== "ALERT")
+        ? Math.sin((blinkCycle / 140) * Math.PI)
+        : 0;
+      const bob = Math.sin(now * 0.003) * 1.4;
+
+      // Cheek blush
+      ctx.fillStyle = "rgba(255, 118, 168, 0.45)";
+      ctx.beginPath(); ctx.ellipse(24, 68 + bob, 9, 5, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(136, 68 + bob, 9, 5, 0, 0, Math.PI * 2); ctx.fill();
+
+      // Eyes matching EmotionId presets
+      let ew = 24, eh = 30, er = 10;
+      if (mode === "LISTENING") { ew = 26; eh = 32; er = 12; }
+      if (mode === "THINKING" || mode === "TOOL_CALL") { ew = 26; eh = 17; er = 5; }
+      if (mode === "ALERT") { ew = 28; eh = 33; er = 12; }
+
+      drawEye(52, 50 + bob, ew, eh, er, mode, blinkFactor);
+      drawEye(108, 50 + bob, ew, eh, er, mode, blinkFactor);
+
+      // Focused HUD brackets
+      if (mode === "THINKING" || mode === "TOOL_CALL") {
+        ctx.strokeStyle = "#334155";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(8, 25); ctx.lineTo(8, 17); ctx.lineTo(18, 17);
+        ctx.moveTo(142, 17); ctx.lineTo(152, 17); ctx.lineTo(152, 25);
+        ctx.stroke();
+      }
+
+      // Listening radar / audio bars
+      if (mode === "LISTENING" || mode === "SPEAKING") {
+        ctx.fillStyle = mode === "LISTENING" ? "#0284c7" : "#000000";
+        for (let i = -2; i <= 2; i++) {
+          const bh = 3 + Math.abs(Math.sin(now * 0.014 + i * 1.1)) * 9;
+          ctx.fillRect(79 + i * 6, 86 - bh / 2, 2, bh);
+        }
+      } else {
+        // Smile / mouth
+        ctx.strokeStyle = "#000000";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        if (mode === "THINKING" || mode === "TOOL_CALL") {
+          ctx.moveTo(72, 79 + bob);
+          ctx.lineTo(88, 79 + bob);
+        } else {
+          ctx.arc(80, 74 + bob, 9, 0.2 * Math.PI, 0.8 * Math.PI);
+        }
+        ctx.stroke();
+      }
+
+      // Live Spotify / Media Now-Playing card along bottom (y = 97..125)
+      const m = simState.media || {};
+      const hasMedia = Boolean(m.title);
+      drawRoundRect(4, 97, 152, 28, 4, "#0f172a", hasMedia ? "#22c55e" : "#334155");
+      ctx.fillStyle = hasMedia ? "#22c55e" : "#64748b";
+      ctx.font = "bold 7px monospace";
+      ctx.fillText(m.playing ? "▶ NOW PLAYING" : "❚❚ MEDIA", 9, 106);
+
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "7px monospace";
+      const trackStr = hasMedia ? `${m.title}${m.artist ? " · " + m.artist : ""}`.slice(0, 24) : "No active media";
+      ctx.fillText(trackStr, 9, 115);
+
+      const dur = Number(m.dur) || 0;
+      const pos = Number(m.pos) || 0;
+      const prog = dur > 0 ? Math.max(0, Math.min(1, pos / dur)) : 0;
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(9, 119, 142, 3);
+      ctx.fillStyle = m.playing ? "#22c55e" : "#38bdf8";
+      ctx.fillRect(9, 119, Math.floor(142 * prog), 3);
+    }
+
+    function loop(now) {
+      if (simState.activeChallenge) {
+        render2faScreen(now);
+      } else {
+        renderFaceScreen(now);
+      }
+      requestAnimationFrame(loop);
+    }
+
+    connectWs();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>

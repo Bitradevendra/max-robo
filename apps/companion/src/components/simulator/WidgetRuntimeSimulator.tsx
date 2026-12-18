@@ -285,20 +285,23 @@ export const WidgetRuntimeSimulator = forwardRef<
       [dispatchTouchEvent]
     );
 
-    // Execute ON_LOAD triggers once mounted / changed
-    useEffect(() => {
-      dispatchTouchEvent("ON_LOAD");
-    }, [widget.manifest.id, dispatchTouchEvent]);
+    const dispatchTouchEventRef = useRef<(event: EventType) => void>(() => {});
+    dispatchTouchEventRef.current = dispatchTouchEvent;
 
-    // Timer Tick interval
+    // Execute ON_LOAD triggers once per mounted widget (avoid re-triggering on state slot updates)
+    useEffect(() => {
+      dispatchTouchEventRef.current("ON_LOAD");
+    }, [widget.manifest.id]);
+
+    // Timer Tick interval (keeps stable interval across state slot mutations)
     useEffect(() => {
       const intervalMs = Math.max(16, widget.manifest.refreshIntervalMs || 1000);
       const timer = setInterval(() => {
-        dispatchTouchEvent("ON_TIMER_TICK");
+        dispatchTouchEventRef.current("ON_TIMER_TICK");
       }, intervalMs);
 
       return () => clearInterval(timer);
-    }, [widget.manifest.refreshIntervalMs, dispatchTouchEvent]);
+    }, [widget.manifest.id, widget.manifest.refreshIntervalMs]);
 
     // Recursive 2D Canvas Node Renderer
     const renderNode = useCallback(
@@ -390,8 +393,8 @@ export const WidgetRuntimeSimulator = forwardRef<
             const range = Math.max(1, node.max - node.min);
             const pct = Math.min(1, Math.max(0, (numVal - node.min) / range));
 
-            const bgColor = toRgbString(node.bgColor, "#1E2230");
-            const fgColor = toRgbString(node.fgColor, "#00F0FF");
+            const bgColor = toRgbString(node.bgColor, "#27272A");
+            const fgColor = toRgbString(node.fgColor, "#FFFFFF");
 
             // Background
             ctx.fillStyle = bgColor;
@@ -414,18 +417,30 @@ export const WidgetRuntimeSimulator = forwardRef<
           }
 
           case "PetExpression": {
-            expressionRigRef.current.render(ctx, { x: nx, y: ny, w: nw, h: nh });
+            // Only render expression eyes on the dedicated Pet Face home widget; render clean geometric glyph on widgets
+            if (widget.manifest.id === "widget-pet-face-00") {
+              expressionRigRef.current.render(ctx, { x: nx, y: ny, w: nw, h: nh });
+            } else {
+              const gx = nx + nw / 2;
+              const gy = ny + nh / 2;
+              const gr = Math.max(4, Math.min(nw, nh) * 0.28);
+              ctx.strokeStyle = "#A1A1AA";
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.arc(gx, gy, gr, 0, Math.PI * 2);
+              ctx.stroke();
+            }
             break;
           }
 
           case "Icon": {
-            const iconColor = toRgbString(node.color, "#00F0FF");
+            const iconColor = toRgbString(node.color, "#FFFFFF");
             drawVectorIcon(ctx, node.builtinIconId, nx, ny, nw, nh, iconColor);
             break;
           }
 
           case "Sparkline": {
-            const color = toRgbString(node.color, "#50FA7B");
+            const color = toRgbString(node.color, "#FFFFFF");
             const t = Date.now() / 1000;
             // Simulated live sensor wave if not explicitly bound
             const pts: number[] = [
@@ -456,7 +471,17 @@ export const WidgetRuntimeSimulator = forwardRef<
           }
 
           case "List": {
-            const rows = ["System Synced", "Audio Hal OK", "Agentic Ready"];
+            const rawBinding = node.itemsBinding
+              ? currentSlots[node.itemsBinding] ?? widget.state[node.itemsBinding]?.initialValue
+              : undefined;
+            const parsedItems =
+              typeof rawBinding === "string" && rawBinding.trim().length > 0
+                ? rawBinding
+                    .split(/\n|\\n/)
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                : ["Inbox Ready", "Vitals Good", "Wi-Fi Synced"];
+            const rows = parsedItems.slice(0, 6);
             const rowH = node.rowHeight || 18;
             ctx.font = "10px 'JetBrains Mono', monospace";
             ctx.textBaseline = "middle";
@@ -482,7 +507,7 @@ export const WidgetRuntimeSimulator = forwardRef<
               // Text
               ctx.fillStyle = "#18181B";
               ctx.textAlign = "left";
-              ctx.fillText(item, nx + 14, ry + rowH / 2);
+              ctx.fillText(item.slice(0, 22), nx + 14, ry + rowH / 2);
             });
             break;
           }
@@ -678,13 +703,12 @@ function drawVectorIcon(
       ctx.stroke();
       break;
 
-    default: // Petbot Default Badge
+    default: // Minimalist Geometric Square Badge (Zero robot eyes)
       ctx.beginPath();
-      ctx.roundRect(cx - s, cy - s * 0.8, s * 2, s * 1.6, [s * 0.4]);
+      ctx.roundRect(cx - s * 0.85, cy - s * 0.85, s * 1.7, s * 1.7, [s * 0.25]);
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(cx - s * 0.4, cy, s * 0.25, 0, Math.PI * 2);
-      ctx.arc(cx + s * 0.4, cy, s * 0.25, 0, Math.PI * 2);
+      ctx.roundRect(cx - s * 0.3, cy - s * 0.3, s * 0.6, s * 0.6, [s * 0.1]);
       ctx.fill();
       break;
   }

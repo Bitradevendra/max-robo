@@ -215,7 +215,7 @@ describe("AgenticVoiceBrain - Emotion Tag Parsing & Gemini Integration", () => {
     try {
       const geminiBrain = new AgenticVoiceBrain({
         persona: "Atlas",
-        geminiApiKey: "AQ.Ab8RN6LhcxCquEosrka8RsfjhHaAdGCqAaOXO-BCZRh2E9Wbkw",
+        geminiApiKey: "test-gemini-key",
       });
 
       const turn = await geminiBrain.processUserUtterance("Start a 15 min sprint");

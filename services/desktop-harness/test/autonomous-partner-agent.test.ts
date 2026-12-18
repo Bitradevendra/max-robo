@@ -73,6 +73,7 @@ describe("AutonomousPartnerAgent: Plan & Execution Loop", () => {
       enableTelemetryBroadcasting: false,
       auditLogFilePath: auditLogFile,
       workflowsFilePath: workflowsFile,
+      vaultOptions: { baseDir: tempDir },
       osOptions: { mock: true },
     });
     await daemon.start();
@@ -256,25 +257,42 @@ describe("AutonomousPartnerAgent: Plan & Execution Loop", () => {
       parser.push(new Uint8Array(data));
     });
 
-    await new Promise<void>((resolve, reject) => {
-      ws.once("open", () => {
-        // Authenticate companion client with valid handshake
-        const handshake: HelloHandshake = {
-          deviceId: "companion-voice-controller",
-          firmwareVersion: "1.0.0",
-          psramFreeBytes: 0,
-          sdCardCapacityBytes: 0,
-          sdCardFreeBytes: 0,
-          ed25519PublicKeyHex: crypto.randomBytes(32).toString("hex"),
-          capabilities: ["rpc_client"],
-        };
-        const handshakePayload = encodeControlPayload(HelloHandshakeSchema, handshake);
-        const initFrame = encodeFrame(FrameType.HELLO_HANDSHAKE, handshakePayload, 1);
-        ws.send(initFrame);
-      });
+    const clientKeyPair = crypto.generateKeyPairSync("ed25519");
+    const clientPubKeyHex = clientKeyPair.publicKey
+      .export({ type: "spki", format: "der" })
+      .subarray(-32)
+      .toString("hex");
 
+    await new Promise<void>((resolve, reject) => {
       parser.onFrame((frame) => {
         if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+          const serverHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          const nonce = serverHello.authChallengeNonce!;
+          const sigHex = crypto
+            .sign(
+              null,
+              Buffer.from(
+                `${serverHello.deviceId}|${nonce}|companion-voice-controller|${clientPubKeyHex}`,
+                "utf-8"
+              ),
+              clientKeyPair.privateKey
+            )
+            .toString("hex");
+
+          const handshake: HelloHandshake = {
+            deviceId: "companion-voice-controller",
+            firmwareVersion: "1.0.0",
+            psramFreeBytes: 0,
+            sdCardCapacityBytes: 0,
+            sdCardFreeBytes: 0,
+            ed25519PublicKeyHex: clientPubKeyHex,
+            capabilities: ["rpc_client"],
+            authChallengeNonce: nonce,
+            authSignatureHex: sigHex,
+          };
+          const handshakePayload = encodeControlPayload(HelloHandshakeSchema, handshake);
+          const initFrame = encodeFrame(FrameType.HELLO_HANDSHAKE, handshakePayload, 1);
+          ws.send(initFrame);
           resolve();
         }
       });
@@ -317,4 +335,194 @@ describe("AutonomousPartnerAgent: Plan & Execution Loop", () => {
 
     ws.close();
   }, 15000);
+
+  it("never lets Case 3 hijack compound mute prompts and enforces retries + fallback on { ok: false }", async () => {
+    const partnerAgent = daemon.getPartnerAgent();
+
+    // Compound request mentioning "mute" + unrelated scripting/file task must NOT hijack into Case 3 preset
+    const compoundPlan = await partnerAgent.generatePlan(
+      "Mute desktop audio and create a diagnostic report script in D:\\lobo\\storage"
+    );
+    expect(compoundPlan.intentType).not.toBe("DEEP_WORK_AND_SYSTEM_SHIELD");
+
+    // Step returning { ok: false } MUST trigger retry + fallbackTool instead of marking COMPLETED
+    const callOrder: string[] = [];
+    const origExec = daemon.toolBus.executeTool.bind(daemon.toolBus);
+    daemon.toolBus.executeTool = async (toolName: string, params: Record<string, unknown>) => {
+      callOrder.push(toolName);
+      if (toolName === "primary_flaky_tool") {
+        return { ok: false, error: "Transient primary tool failure" };
+      }
+      if (toolName === "fallback_recovery_tool") {
+        return { ok: true, recovered: true };
+      }
+      return await origExec(toolName, params);
+    };
+
+    try {
+      const recoveredPlan = {
+        planId: "plan_retry_fb",
+        goal: "Recover flaky tool",
+        intentType: "DYNAMIC_LLM_ACTION" as const,
+        requiresTouch2Fa: false,
+        explanation: "Retry then fallback",
+        steps: [
+          {
+            stepId: "s1",
+            title: "Run flaky primary",
+            toolName: "primary_flaky_tool",
+            category: "OS_DEEP_CONTROL" as const,
+            parameters: {},
+            explanation: "test retry",
+            status: "PENDING" as const,
+            riskTier: RiskTier.TIER_1_SAFE,
+            maxRetries: 1,
+            fallbackTool: {
+              toolName: "fallback_recovery_tool",
+              parameters: {},
+              explanation: "recover cleanly",
+            },
+          },
+        ],
+      };
+
+      const res = await partnerAgent.executePlan(recoveredPlan);
+      expect(res.success).toBe(true);
+      expect(callOrder).toEqual([
+        "primary_flaky_tool",
+        "primary_flaky_tool",
+        "fallback_recovery_tool",
+      ]);
+
+      // AutomationHostEngine.executeLive also honors maxRetries + fallbackTool on { ok: false }
+      const liveEngine = daemon.automationEngine;
+      const autoCallOrder: string[] = [];
+      daemon.toolBus.executeTool = async (toolName: string) => {
+        autoCallOrder.push(toolName);
+        if (toolName === "primary_flaky_tool") {
+          return { ok: false, error: "Boom" };
+        }
+        return { ok: true, fallbackOk: true };
+      };
+      await liveEngine.hostOnRobot({
+        id: "auto_retry_check",
+        version: "1.0.0",
+        name: "Auto Retry Check",
+        plainEnglishSummary: "Test retry and fallback",
+        triggers: [{ type: "VOICE_PHRASE", voiceShortcut: "retry", activationPhrases: ["retry"] }],
+        hostingTarget: "DESKTOP_HARNESS",
+        enabled: true,
+        robotCardPreview: {
+          headerBadge: "AUTO",
+          title: "Retry Check",
+          subtitle: "Test fallback",
+          accentColorRgb565: 0x07e0,
+          emotion: "HAPPY",
+          iconId: 1,
+        },
+        steps: [
+          {
+            stepId: "st1",
+            title: "Run flaky desktop step",
+            plainEnglishDescription: "Try primary then fallback",
+            requiresTouch2Fa: false,
+            failPolicy: "ABORT",
+            maxRetries: 1,
+            fallbackTool: "fallback_recovery_tool",
+            payload: {
+              type: "DESKTOP_TOOL",
+              toolName: "primary_flaky_tool",
+              parameters: {},
+              outputVariableKey: "stepOut",
+            },
+          },
+        ],
+        createdAt: Date.now(),
+      });
+      const execOut = await liveEngine.executeLive("auto_retry_check");
+      expect(execOut.success).toBe(true);
+      expect(autoCallOrder).toEqual([
+        "primary_flaky_tool",
+        "primary_flaky_tool",
+        "fallback_recovery_tool",
+      ]);
+      expect(execOut.outputVariables["stepOut"]).toEqual({ ok: true, fallbackOk: true });
+    } finally {
+      daemon.toolBus.executeTool = origExec;
+    }
+  });
+
+  it("never leaks fake notifications/files/audio in non-mock live mode, enforces path safety, and reports 0 moved honestly", async () => {
+    const liveTemp = fs.mkdtempSync(path.join(os.tmpdir(), "petbot_live_truth_"));
+    try {
+      const liveDaemon = await createDesktopHarnessInstance({
+        port: 0,
+        host: "127.0.0.1",
+        allowPairingMode: false,
+        bonjourEnabled: false,
+        enableTelemetryBroadcasting: false,
+        vaultOptions: { baseDir: path.join(liveTemp, "vault") },
+        osOptions: { mock: false },
+      });
+      try {
+        const liveAgent = liveDaemon.getPartnerAgent();
+
+        // 1. Live mode must not inject fake Manideep notifications or fake connected phone
+        const ctx = await liveAgent.gatherLiveContext();
+        expect(ctx.mobileContext.connected).toBe(false);
+        expect(ctx.mobileContext.unreadNotifications).toEqual([]);
+
+        // 2. Non-existent directory scan in live mode returns [] (never 3 fabricated files)
+        const missingFiles = (liveAgent as any).scanRecentFiles(path.join(liveTemp, "does_not_exist"));
+        expect(missingFiles).toEqual([]);
+
+        // 3. Synthetic audio beep frames are NOT generated in live mode
+        expect(liveAgent.generateSpokenAudioDownlinkFrames("hello", EmotionId.HAPPY)).toEqual([]);
+
+        // 4. executePlan validates paths via validatePathSafety
+        const unsafePlan = {
+          planId: "plan_unsafe_path",
+          goal: "Read drive-relative secret",
+          intentType: "GENERAL_PARTNER_ACTION" as const,
+          requiresTouch2Fa: false,
+          explanation: "Should block unsafe path",
+          steps: [
+            {
+              stepId: "s_unsafe",
+              title: "Read unsafe file",
+              toolName: "file_read",
+              category: "WORKSPACE_FILES" as const,
+              riskTier: RiskTier.TIER_1_SAFE,
+              parameters: { path: "C:secret.txt" },
+              explanation: "test path safety",
+              status: "PENDING" as const,
+            },
+          ],
+        };
+        const unsafeRes = await liveAgent.executePlan(unsafePlan, ctx);
+        expect(unsafeRes.success).toBe(false);
+        expect(unsafeRes.error || "").toContain("Security Sandbox Violation");
+
+        // 5. movedCount === 0 reports 0 honestly (never `0 || 2`)
+        const downloadsPlan = {
+          planId: "plan_zero_moved",
+          goal: "Organize downloads",
+          intentType: "DOWNLOADS_CLEANUP_AND_SD" as const,
+          requiresTouch2Fa: false,
+          explanation: "test zero moved",
+          steps: [],
+        };
+        const spoken = (liveAgent as any).generateSpokenConfirmation(downloadsPlan, [
+          { stepId: "s1", title: "scan", success: true, result: { matchesCount: 0 }, required2Fa: false, durationMs: 1 },
+          { stepId: "s2", title: "move", success: true, result: { movedCount: 0 }, required2Fa: false, durationMs: 1 },
+        ]);
+        expect(spoken.spokenConfirmation).toContain("0");
+        expect(spoken.spokenConfirmation).not.toContain("moving 2 PDFs");
+      } finally {
+        await liveDaemon.stop();
+      }
+    } finally {
+      fs.rmSync(liveTemp, { recursive: true, force: true });
+    }
+  });
 });

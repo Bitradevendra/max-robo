@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { z } from "zod";
 import { WidgetPackageSchema } from "@petbot/widget-schema";
+import type { EntitlementEngine } from "../auth/entitlement-engine.js";
 import {
   ZeroCodeCompilerService,
   type GenerateWidgetParams,
@@ -10,6 +11,7 @@ import {
 
 export interface StudioRoutesOptions {
   readonly compilerService?: ZeroCodeCompilerService | undefined;
+  readonly entitlementEngine?: EntitlementEngine | undefined;
 }
 
 // ============================================================================
@@ -23,9 +25,10 @@ const StudioGenerateRequestSchema = z.object({
     .array(
       z.object({
         role: z.enum(["user", "assistant"]),
-        text: z.string(),
+        text: z.string().max(2000),
       })
     )
+    .max(20)
     .optional(),
 });
 
@@ -40,11 +43,33 @@ export async function studioRoutes(
   options?: StudioRoutesOptions
 ): Promise<void> {
   const compilerService = options?.compilerService ?? new ZeroCodeCompilerService();
+  const entitlementEngine = options?.entitlementEngine;
 
   /**
    * Helper handler for generating or refining widgets
    */
   async function handleGenerate(request: FastifyRequest, reply: FastifyReply) {
+    if (process.env["NODE_ENV"] === "production" && entitlementEngine) {
+      const authHeader = request.headers.authorization;
+      if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
+        return reply.code(401).send({ error: "Unauthorized: Missing Bearer JWT" });
+      }
+      const token = authHeader.substring(7).trim();
+      try {
+        const claims = await entitlementEngine.verifyEntitlementJwt(token);
+        const quota = entitlementEngine.checkWidgetQuota(claims.sub);
+        if (!quota.allowed) {
+          return reply.code(429).send({
+            error: "Daily widget generation quota reached",
+            limit: quota.limit,
+          });
+        }
+        entitlementEngine.recordWidgetGeneration(claims.sub);
+      } catch {
+        return reply.code(401).send({ error: "Unauthorized: Invalid Bearer JWT" });
+      }
+    }
+
     const parseResult = StudioGenerateRequestSchema.safeParse(request.body);
     if (!parseResult.success) {
       return reply.code(400).send({

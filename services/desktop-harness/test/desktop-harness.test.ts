@@ -91,6 +91,16 @@ describe("DesktopHarness End-to-End Security & Functional Verification", () => {
       ws.on("message", (data: Buffer) => parser.push(new Uint8Array(data)));
       parser.onFrame((frame) => {
         if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+          const serverHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+          const nonce = serverHello.authChallengeNonce!;
+          const authSignatureHex = daemon.vault.computeHandshakeHmacHex(
+            robotSecretHex,
+            serverHello.deviceId,
+            nonce,
+            robotDeviceId,
+            robotPubKeyHex
+          );
+
           const robotHandshake: HelloHandshake = {
             deviceId: robotDeviceId,
             firmwareVersion: "2.1.0-esp32s3",
@@ -99,6 +109,8 @@ describe("DesktopHarness End-to-End Security & Functional Verification", () => {
             sdCardFreeBytes: 28000000000,
             ed25519PublicKeyHex: robotPubKeyHex,
             capabilities: ["audio_pcm", "screen_128x160", "sd_vault", "widgets", "touch_2fa"],
+            authChallengeNonce: nonce,
+            authSignatureHex,
           };
           const payload = encodeControlPayload(HelloHandshakeSchema, robotHandshake);
           ws.send(encodeFrame(FrameType.HELLO_HANDSHAKE, payload, 1));

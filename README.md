@@ -2,6 +2,8 @@
 
 LOBO is a full-stack AI companion and robotics ecosystem for an ESP32-S3 desktop robot. The repository combines a companion application, real-time firmware, shared protocol packages, cloud and desktop services, a virtual robot emulator, an agentic Python brain, Windows Dynamic Island UI, Android integrations, and hardware tooling.
 
+> **For reviewers:** Start with [`EVALUATION.md`](EVALUATION.md) for the Phase 2 requirement matrix, verified automated evidence, reproducible commands, and the exact live-demo evidence needed for practical scoring. It distinguishes implemented behavior from measurements that must be captured on target hardware.
+
 The repository contains the LOBO integration code. The upstream Hermes Agent clone is intentionally kept outside Git history because it is a third-party dependency and may contain its own private or generated files. The setup below clones it into the expected local path.
 
 ## What Is Included

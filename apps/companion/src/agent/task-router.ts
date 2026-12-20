@@ -96,7 +96,7 @@ const INTERACTIVE_PHONE_GOAL_RE =
 function normalizeGoalText(goal: string): string {
   return (goal || "")
     .trim()
-    .replace(/^(?:hey|hi|hello)\s+lobo\s*,?\s*/i, "")
+    .replace(/^(?:hey|hi|hello)\s+max\s*,?\s*/i, "")
     .replace(/^(?:please\s+)?(?:can|could|would|will)\s+you\s+(?:please\s+)?/i, "")
     .replace(/^(?:please\s+)/i, "")
     .replace(/[?.!]+$/g, "")

@@ -207,7 +207,9 @@ export const HostingTargetSchema = z.enum([
 export type HostingTarget = z.infer<typeof HostingTargetSchema>;
 
 export const HostedAutomationPackageSchema = z.object({
-  id: z.string().min(1),
+  id: z
+    .string()
+    .regex(/^[a-zA-Z0-9_-]{1,64}$/, "Automation id must be 1-64 alphanumeric, underscore, or hyphen characters"),
   name: z.string().min(1),
   description: z.string().default(""),
   icon: z.string().default("Zap"),

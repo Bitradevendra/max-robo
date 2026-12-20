@@ -31,6 +31,7 @@ const sources = [
   "firmware/src/hal/storage_hal.cpp",
   "firmware/src/hal/psram_allocator.cpp",
   "firmware/src/hal/audio_hal.cpp",
+  "firmware/src/apps/widget_studio_pages.cpp",
 ];
 const includes = [
   "firmware/include",

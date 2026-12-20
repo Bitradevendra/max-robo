@@ -107,7 +107,7 @@ void Task_TouchPoll(void* pvParameters) {
 
             if (Touch2FAManager::instance().isModalActive()) {
                 // Immediate preemption: physical touch sensors operate as hardware 2FA keys
-                // Left = REJECT, Right = APPROVE, Side = DETAILS, Dual Tap = INSPECT
+                // Left = APPROVE, Right = DENY, Side = DETAILS, Dual Tap = INSPECT
                 Touch2FAManager::instance().handleTouch(touchEv);
             } else {
                 AutomationHost::instance().handleTouchGesture(touchEv.gesture);
@@ -470,8 +470,12 @@ void executeCliCommand(const char* cmd) {
             provPrefs.end();
         }
 #endif
-        AgenticTransport::instance().connectWifi(config::DEFAULT_WIFI_SSID, config::DEFAULT_WIFI_PASS);
-        Serial.printf("[CLI] Cleared saved Wi-Fi; connecting to default SSID '%s'.\n", config::DEFAULT_WIFI_SSID);
+        if (config::DEFAULT_WIFI_SSID[0] != '\0') {
+            AgenticTransport::instance().connectWifi(config::DEFAULT_WIFI_SSID, config::DEFAULT_WIFI_PASS);
+            Serial.println("[CLI] Cleared saved Wi-Fi; connecting to local default SSID.");
+        } else {
+            Serial.println("[CLI] Cleared saved Wi-Fi; provision credentials via BLE or 'wifi <ssid> <pass>'.");
+        }
     } else if (strncmp(cmd, "wifi ", 5) == 0) {
         char ssid[33]{0};
         char pass[65]{0};
@@ -737,7 +741,34 @@ void executeCliCommand(const char* cmd) {
                 }
                 if (port > 0) provPrefs.putUShort("port", port);
                 if (strlen(secretHex) > 0) provPrefs.putString("secret", secretHex);
-                if (strlen(pairingKey) > 0) provPrefs.putString("pairingKey", pairingKey);
+                if (strlen(pairingKey) > 0) {
+                    String hostKeys = provPrefs.getString("hostKeys", "");
+                    if (hostKeys.length() == 0) {
+                        const String legacyKey = provPrefs.getString("pairingKey", "");
+                        if (legacyKey.length() == 64) hostKeys = legacyKey;
+                    }
+                    const String normPk = String(pairingKey);
+                    bool pkPresent = false;
+                    size_t ks = 0;
+                    while (ks < hostKeys.length()) {
+                        const int sep = hostKeys.indexOf(',', ks);
+                        const size_t ke = sep < 0 ? hostKeys.length() : static_cast<size_t>(sep);
+                        if (hostKeys.substring(ks, ke).equalsIgnoreCase(normPk)) {
+                            pkPresent = true;
+                            break;
+                        }
+                        if (sep < 0) break;
+                        ks = static_cast<size_t>(sep) + 1;
+                    }
+                    if (!pkPresent && normPk.length() == 64) {
+                        if (hostKeys.length() > 0) hostKeys += ",";
+                        hostKeys += normPk;
+                        if (hostKeys.length() <= 1900) provPrefs.putString("hostKeys", hostKeys);
+                    }
+                    if (!provPrefs.isKey("pairingKey")) {
+                        provPrefs.putString("pairingKey", pairingKey);
+                    }
+                }
                 provPrefs.end();
             }
 #endif
@@ -956,7 +987,7 @@ void setup() {
     transportConfig.mdnsHostname = "petbot";
     transportConfig.bleDeviceName = "PetBot-Agent";
     transportConfig.ringBufferBytes = 256 * 1024;
-    transportConfig.heartbeatIntervalMs = 3000;
+    transportConfig.heartbeatIntervalMs = config::HEARTBEAT_INTERVAL_MS;
     transportConfig.heartbeatTimeoutMs = config::HEARTBEAT_TIMEOUT_MS;
 
     if (!OtaUpdater::instance().init()) {
@@ -966,7 +997,7 @@ void setup() {
         Serial.println("[Boot] CRITICAL: AgenticManager init failed!");
     }
 
-    // Auto-connect saved NVS Wi-Fi ("petbot_prov") or fall back to default Wi-Fi ("Santosh" / "santosh666")
+    // Auto-connect saved NVS Wi-Fi ("petbot_prov") or fall back to default Wi-Fi ("ANU CAMPUS")
 #ifdef ESP32
     {
         String targetSsid;
@@ -975,7 +1006,7 @@ void setup() {
         uint16_t savedPort = DEFAULT_WS_PORT;
 
         Preferences provPrefs;
-        if (provPrefs.begin("petbot_prov", false)) {
+        if (provPrefs.begin("petbot_prov", true)) {
             targetSsid = provPrefs.getString("ssid", "");
             targetPass = provPrefs.getString("password", "");
             savedHost = provPrefs.getString("host", "");
@@ -983,15 +1014,16 @@ void setup() {
             provPrefs.end();
         }
 
-        if (targetSsid.length() == 0) {
+        if (targetSsid.length() == 0 && config::DEFAULT_WIFI_SSID[0] != '\0') {
             targetSsid = config::DEFAULT_WIFI_SSID;
             targetPass = config::DEFAULT_WIFI_PASS;
-            Serial.printf("[Boot] Auto-connecting to default Wi-Fi SSID '%s'...\n", targetSsid.c_str());
-        } else {
-            Serial.printf("[Boot] Auto-connecting to saved Wi-Fi SSID '%s'...\n", targetSsid.c_str());
         }
-
-        AgenticTransport::instance().connectWifi(targetSsid.c_str(), targetPass.c_str());
+        if (targetSsid.length() > 0) {
+            Serial.printf("[Boot] Auto-connecting to configured Wi-Fi SSID '%s'...\n", targetSsid.c_str());
+            AgenticTransport::instance().connectWifi(targetSsid.c_str(), targetPass.c_str());
+        } else {
+            Serial.println("[Boot] No Wi-Fi provisioned in NVS; waiting for BLE provisioning.");
+        }
         if (savedHost.length() > 0 && savedHost != "petbot.local") {
             Serial.printf("[Boot] Auto-connecting outbound to Desktop Harness ws://%s:%u/ws...\n", savedHost.c_str(), savedPort);
             AgenticTransport::instance().connectOutbound(savedHost.c_str(), savedPort, "/ws");

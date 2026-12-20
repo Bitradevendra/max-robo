@@ -89,6 +89,7 @@ class ToolBridgeContext:
     consent_gate: Optional[ConsentGate] = None
     loop: Optional[asyncio.AbstractEventLoop] = None
     harness_http_url: str = DEFAULT_HARNESS_HTTP_URL
+    harness_http_token: str = ""
     allow_native_fallback: bool = True
     scripts_dir: str = str(REPO_ROOT / "storage" / "scripts")
     learnings_path: str = str(REPO_ROOT / "storage" / "agent_learnings.json")
@@ -97,6 +98,132 @@ class ToolBridgeContext:
     active_plan_id: Optional[str] = None
     learnings_store: Optional[LearningsStore] = None
     rollback_mgr: Optional[RollbackManager] = None
+
+
+def resolve_loopback_token(ctx: Optional[ToolBridgeContext] = None) -> str:
+    """Resolve the Desktop Harness loopback bearer token from context, env, or ~/.petbot/loopback-token."""
+    if ctx is not None and str(ctx.harness_http_token or "").strip():
+        return str(ctx.harness_http_token).strip()
+    env_tok = (os.getenv("PETBOT_LOOPBACK_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    tok_path = Path.home() / ".petbot" / "loopback-token"
+    if tok_path.is_file():
+        try:
+            return tok_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    return ""
+
+
+def find_largest_files(
+    *,
+    roots: Optional[list[str]] = None,
+    top_n: int = 5,
+    timeout_sec: float = 10.0,
+) -> dict[str, Any]:
+    """Fast bounded os.scandir search for largest user files, skipping OS/cache/repo noise."""
+    import heapq
+
+    skip_names = {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "winsxs",
+        "system volume information",
+        "$recycle.bin",
+        "node_modules",
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".cache",
+        "packages",
+    }
+    home = Path.home()
+    if roots:
+        scan_roots = [Path(r).expanduser() for r in roots if str(r).strip()]
+    elif sys.platform == "win32":
+        scan_roots = [
+            p
+            for p in (
+                home / "Downloads",
+                home / "Documents",
+                home / "Desktop",
+                home / "Videos",
+                home / "Pictures",
+                home / "Music",
+            )
+            if p.is_dir()
+        ]
+        d_root = Path("D:/")
+        if d_root.is_dir():
+            try:
+                for entry in os.scandir(d_root):
+                    if entry.is_dir(follow_symlinks=False) and entry.name.lower() not in skip_names:
+                        scan_roots.append(Path(entry.path))
+            except OSError:
+                pass
+    else:
+        scan_roots = [p for p in (home / "Downloads", home / "Documents", home / "Desktop", home / "Videos", home) if p.is_dir()]
+
+    limit_n = max(1, min(20, int(top_n)))
+    deadline = time.monotonic() + max(1.0, min(30.0, float(timeout_sec)))
+    heap: list[tuple[int, str]] = []
+    scanned_files = 0
+    scanned_dirs = 0
+    timed_out = False
+    seen_roots: set[str] = set()
+
+    for root in scan_roots:
+        r_key = str(root).lower()
+        if r_key in seen_roots or not root.is_dir():
+            continue
+        seen_roots.add(r_key)
+        stack: list[tuple[str, int]] = [(str(root), 0)]
+        while stack:
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            cur_dir, depth = stack.pop()
+            if depth > 6:
+                continue
+            scanned_dirs += 1
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name.lower() not in skip_names:
+                                    stack.append((entry.path, depth + 1))
+                            elif entry.is_file(follow_symlinks=False):
+                                scanned_files += 1
+                                sz = entry.stat(follow_symlinks=False).st_size
+                                if len(heap) < limit_n:
+                                    heapq.heappush(heap, (sz, entry.path))
+                                elif sz > heap[0][0]:
+                                    heapq.heapreplace(heap, (sz, entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        if timed_out:
+            break
+
+    results = [
+        {"path": p, "bytes": sz, "sizeMB": round(sz / (1024 * 1024), 1), "sizeGB": round(sz / (1024 * 1024 * 1024), 2)}
+        for sz, p in sorted(heap, reverse=True)
+    ]
+    return {
+        "ok": True,
+        "files": results,
+        "largest": results[0] if results else None,
+        "scannedFiles": scanned_files,
+        "scannedDirs": scanned_dirs,
+        "timedOut": timed_out,
+        "roots": [str(r) for r in scan_roots],
+    }
 
 
 def get_learnings_store(ctx: ToolBridgeContext) -> LearningsStore:
@@ -216,6 +343,11 @@ def _dispatch_esp32_rpc_sync(
     return {"ok": ok, "method": method, "params": params}
 
 
+def _harness_auth_headers(ctx: ToolBridgeContext) -> Optional[dict[str, str]]:
+    tok = resolve_loopback_token(ctx)
+    return {"Authorization": f"Bearer {tok}"} if tok else None
+
+
 def _call_harness_or_fallback(
     ctx: ToolBridgeContext,
     harness_tool: str,
@@ -223,11 +355,13 @@ def _call_harness_or_fallback(
     fallback: Optional[Callable[[], dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Prefer running `@petbot/desktop-harness` ToolBus; fall back cleanly only if daemon unreachable."""
+    req_headers = _harness_auth_headers(ctx)
     ok, resp = _harness_http_json(
         ctx.harness_http_url,
         "/api/tools/execute",
         method="POST",
         body={"toolName": harness_tool, "params": params},
+        headers=req_headers,
     )
     if ok and isinstance(resp, dict) and resp.get("ok"):
         res_payload = resp.get("result")
@@ -1036,6 +1170,7 @@ UNIFIED_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                             "mobile_input_text",
                             "mobile_intent",
                             "mobile_get_telemetry",
+                            "mobile_execute_goal",
                         ],
                     },
                     "params": {"type": "object"},
@@ -1108,7 +1243,7 @@ _TOOL_DEF_MAP = {t["function"]["name"]: t for t in UNIFIED_TOOL_DEFINITIONS}
 
 def build_capability_manifest(ctx: ToolBridgeContext) -> dict[str, Any]:
     """Probe live connected subsystems so the agent accurately knows its real runtime suit."""
-    ok, cap_res = _harness_http_json(ctx.harness_http_url, "/api/capabilities", method="GET", timeout=2.5)
+    ok, cap_res = _harness_http_json(ctx.harness_http_url, "/api/capabilities", method="GET", headers=_harness_auth_headers(ctx), timeout=2.5)
     harness_online = bool(ok and isinstance(cap_res, dict) and cap_res.get("ok"))
 
     chrome_cdp = bool(cap_res.get("chromeCdpOpen")) if harness_online else False
@@ -1858,6 +1993,15 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
     if name == "task_plan":
         return {"ok": True, **params}
 
+    if name == "find_largest_files":
+        raw_roots = params.get("roots")
+        roots_list = raw_roots if isinstance(raw_roots, list) else ([str(raw_roots)] if raw_roots else None)
+        return find_largest_files(
+            roots=roots_list,
+            top_n=int(params.get("top_n") or 5),
+            timeout_sec=float(params.get("timeout_sec") or 10.0),
+        )
+
     # 1. Chrome CDP + Search (existing agentic-mode/brain/desktop_tools.py)
     if name == "chrome_control":
         act = str(params.get("action") or "open_url").strip().lower()
@@ -2025,7 +2169,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
         def _write_native() -> dict[str, Any]:
             p = Path(fpath)
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8")
+            p.write_text(content, encoding="utf-8", newline="\n")
             return {"ok": True, "path": str(p), "bytesWritten": len(content.encode("utf-8")), "undoId": snap.get("undoId")}
 
         res_w = _call_harness_or_fallback(ctx, "file_write", {"path": fpath, "content": content}, fallback=_write_native)
@@ -2103,6 +2247,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
                 "/api/partner/execute",
                 method="POST",
                 body={"command": str(params.get("command") or "")},
+                headers=_harness_auth_headers(ctx),
                 timeout=20.0,
             )
             return resp if isinstance(resp, dict) else {"ok": ok, "result": resp}
@@ -2147,7 +2292,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
 
     # 11. Managed Script Studio & Environment Execution
     if name == "script_environment_info":
-        ok, resp = _harness_http_json(ctx.harness_http_url, "/api/scripts", method="GET", timeout=3.0)
+        ok, resp = _harness_http_json(ctx.harness_http_url, "/api/scripts", method="GET", headers=_harness_auth_headers(ctx), timeout=3.0)
         if ok and isinstance(resp, dict) and resp.get("ok"):
             return {"ok": True, "via": "desktop_harness", "environment": resp.get("environment")}
         return {
@@ -2162,7 +2307,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
         }
 
     if name == "script_list":
-        ok, resp = _harness_http_json(ctx.harness_http_url, "/api/scripts", method="GET", timeout=4.0)
+        ok, resp = _harness_http_json(ctx.harness_http_url, "/api/scripts", method="GET", headers=_harness_auth_headers(ctx), timeout=4.0)
         if ok and isinstance(resp, dict) and resp.get("ok"):
             scripts = resp.get("scripts") or []
             return {"ok": True, "via": "desktop_harness", "count": len(scripts), "scripts": scripts}
@@ -2207,6 +2352,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
             "/api/scripts/create",
             method="POST",
             body={"name": s_name, "language": lang, "code": code, "description": desc},
+            headers=_harness_auth_headers(ctx),
             timeout=15.0,
         )
         if ok and isinstance(resp, dict):
@@ -2233,6 +2379,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
             "/api/scripts/run",
             method="POST",
             body={"name": s_name, "args": s_args, "timeoutMs": 120000},
+            headers=_harness_auth_headers(ctx),
             timeout=125.0,
         )
         if ok and isinstance(resp, dict):
@@ -2257,12 +2404,15 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
             "/api/scripts/run-async",
             method="POST",
             body={"name": s_name, "args": s_args},
+            headers=_harness_auth_headers(ctx),
             timeout=10.0,
         )
         if ok and isinstance(resp, dict):
             if resp.get("jobId"):
                 get_learnings_store(ctx).record_artifact("last_job_id", str(resp["jobId"]))
             return {"via": "desktop_harness", **resp}
+        if isinstance(resp, dict) and not resp.get("unavailable"):
+            return {"ok": False, "via": "desktop_harness", **resp}
         out_job = _native_start_async_script(ctx.scripts_dir, s_name, s_args)
         if out_job.get("jobId"):
             get_learnings_store(ctx).record_artifact("last_job_id", str(out_job["jobId"]))
@@ -2277,7 +2427,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
         deadline = time.monotonic() + wait_s
         while True:
             q = f"?jobId={urllib.parse.quote(jid)}" if jid else ""
-            ok, resp = _harness_http_json(ctx.harness_http_url, f"/api/scripts/jobs{q}", method="GET", timeout=5.0)
+            ok, resp = _harness_http_json(ctx.harness_http_url, f"/api/scripts/jobs{q}", method="GET", headers=_harness_auth_headers(ctx), timeout=5.0)
             res = {"via": "desktop_harness", **resp} if (ok and isinstance(resp, dict)) else _native_get_job_status(jid)
             if not jid or wait_s <= 0.0:
                 return res
@@ -2363,6 +2513,17 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
         if not m_method:
             return {"ok": False, "error": "method is required for mobile_action."}
         if m_method in ("mobile_send_reply", "mobile_click_element", "mobile_input_text", "mobile_intent"):
+            # Fail fast in <50ms before emitting a 15s Touch 2FA prompt if Desktop Harness reports no phone linked.
+            try:
+                cap_now = build_capability_manifest(ctx)
+                if cap_now.get("desktopHarnessOnline") and not cap_now.get("mobileCompanionConnected"):
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "error": "Mobile Companion is not connected via Desktop Harness. Pivot to the desktop app/UI instead.",
+                    }
+            except Exception:
+                pass
             blocked = authorize_tool_with_consent(
                 ctx,
                 "execute_shell_workflow",
@@ -2371,12 +2532,15 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
             )
             if blocked:
                 return blocked
+        timeout_ms = int(m_params.get("timeoutMs") or (65000 if m_method == "mobile_execute_goal" else 10000))
+        http_timeout = max(12.0, min(120.0, (timeout_ms / 1000.0) + 3.0))
         ok, resp = _harness_http_json(
             ctx.harness_http_url,
             "/api/mobile/rpc",
             method="POST",
-            body={"method": m_method, "params": m_params, "timeoutMs": 10000},
-            timeout=12.0,
+            body={"method": m_method, "params": m_params, "timeoutMs": timeout_ms},
+            headers=_harness_auth_headers(ctx),
+            timeout=http_timeout,
         )
         if ok and isinstance(resp, dict):
             return {"via": "desktop_harness_mobile_relay", **resp}
@@ -2409,7 +2573,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
 
     # 12. Hosted Workflows & Cross-Device Automations
     if name == "workflow_list":
-        ok, resp = _harness_http_json(ctx.harness_http_url, "/api/workflows", method="GET", timeout=5.0)
+        ok, resp = _harness_http_json(ctx.harness_http_url, "/api/workflows", method="GET", headers=_harness_auth_headers(ctx), timeout=5.0)
         if ok and isinstance(resp, dict):
             return {"via": "desktop_harness", **resp}
         return {"ok": False, "error": "Desktop Harness offline; workflow list unavailable."}
@@ -2431,6 +2595,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
             "/api/workflows/run",
             method="POST",
             body={"workflowId": wf_id},
+            headers=_harness_auth_headers(ctx),
             timeout=25.0,
         )
         if ok and isinstance(resp, dict):
@@ -2438,7 +2603,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
         return {"ok": False, "error": str((resp or {}).get("error") or "Workflow execution failed.")}
 
     if name == "automation_list":
-        ok, resp = _harness_http_json(ctx.harness_http_url, "/api/automations", method="GET", timeout=5.0)
+        ok, resp = _harness_http_json(ctx.harness_http_url, "/api/automations", method="GET", headers=_harness_auth_headers(ctx), timeout=5.0)
         if ok and isinstance(resp, dict):
             return {"via": "desktop_harness", **resp}
         return {"ok": False, "error": "Desktop Harness offline; automation list unavailable."}
@@ -2459,6 +2624,7 @@ def _execute_unified_tool_inner(tool_name: str, args: dict[str, Any] | None, ctx
             "/api/automations/host",
             method="POST",
             body={"package": pkg},
+            headers=_harness_auth_headers(ctx),
             timeout=10.0,
         )
         # Also sync over direct ESP32 RPC if pc_bridge holds the active ESP32 socket

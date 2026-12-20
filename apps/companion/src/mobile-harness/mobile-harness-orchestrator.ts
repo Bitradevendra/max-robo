@@ -38,6 +38,17 @@ export interface MobileHudProgressOptions {
 
 export type MobileHarnessStateListener = (isActive: boolean) => void;
 
+export interface MobileGoalExecutionResult {
+  readonly ok: boolean;
+  readonly verified: boolean;
+  readonly completionState?: "VERIFIED" | "FAILED" | "UNVERIFIED" | "BLOCKED" | "PENDING_2FA" | undefined;
+  readonly spokenReply: string;
+  readonly actions?: string[] | undefined;
+  readonly error?: string | undefined;
+}
+
+export type MobileGoalRunner = (goal: string) => Promise<MobileGoalExecutionResult>;
+
 /**
  * PetBot Native Mobile Partner Harness Orchestrator
  * 
@@ -60,6 +71,7 @@ export class MobileHarnessOrchestrator {
   private uiEventListeners = new Set<(event: string, payload?: Record<string, unknown>) => void>();
   private lastFailedVaultKey: string | null = null;
   private lastFailedVaultMs = 0;
+  private mobileGoalRunner: MobileGoalRunner | null = null;
 
   public static getInstance(): MobileHarnessOrchestrator {
     if (!MobileHarnessOrchestrator.instance) {
@@ -178,6 +190,10 @@ export class MobileHarnessOrchestrator {
         listener(active);
       }
     }
+  }
+
+  public setMobileGoalRunner(runner: MobileGoalRunner | null): void {
+    this.mobileGoalRunner = runner;
   }
 
   // ==========================================================================
@@ -574,6 +590,28 @@ export class MobileHarnessOrchestrator {
         case "vault.quickBeam": {
           const synced = await this.syncPocketVault();
           result = { success: true, syncedFilesCount: synced, fileId: params.fileId, filename: params.filename };
+          break;
+        }
+
+        case "mobile_execute_goal": {
+          const goal = String(params.goal ?? params.command ?? params.message ?? "").trim();
+          if (!goal) {
+            throw new Error("goal is required for mobile_execute_goal");
+          }
+          if (!this.mobileGoalRunner) {
+            throw new Error("Mobile goal runner is not initialized yet");
+          }
+          const goalRes = await this.mobileGoalRunner(goal);
+          if (!goalRes.ok) {
+            throw new Error(goalRes.error || goalRes.spokenReply || "Mobile goal execution failed");
+          }
+          result = {
+            ok: goalRes.ok,
+            verified: goalRes.verified,
+            completionState: goalRes.completionState ?? (goalRes.verified ? "VERIFIED" : "UNVERIFIED"),
+            spokenReply: goalRes.spokenReply,
+            actions: goalRes.actions ?? [],
+          };
           break;
         }
 

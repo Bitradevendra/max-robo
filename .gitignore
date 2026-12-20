@@ -26,6 +26,7 @@ out/
 .env
 .env.*.local
 .secrets/
+firmware/include/config.local.h
 *.pem
 *.key
 *.jks

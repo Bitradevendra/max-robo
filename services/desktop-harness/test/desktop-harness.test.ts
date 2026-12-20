@@ -15,6 +15,7 @@ import {
   decodeControlPayload,
   FrameStreamParser,
   HelloHandshakeSchema,
+  HeartbeatPayloadSchema,
   ModeTransitionSchema,
   Touch2FaChallengeSchema,
   Touch2FaResponseSchema,
@@ -30,6 +31,7 @@ import {
 import {
   createDesktopHarnessInstance,
   DesktopHarnessDaemon,
+  HarnessServer,
 } from "../src/index.js";
 
 const TEST_PORT = 9555;
@@ -436,5 +438,164 @@ describe("DesktopHarness End-to-End Security & Functional Verification", () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain("aborted");
     expect(result.stepsExecuted).toBeLessThan(3);
+  });
+
+  it("8. Live AI Settings Sync RPC: Authenticated WebSocket sync_ai_settings updates NVIDIA/Gemini runtime credentials", async () => {
+    const prevNvKey = process.env["NVIDIA_API_KEY"];
+    const prevNvModel = process.env["NVIDIA_MODEL"];
+    const prevGemKey = process.env["GEMINI_API_KEY"];
+    const { ws, parser } = await connectAndAuthenticateRobot();
+
+    try {
+      const rpcPromise = new Promise<HarnessRpcRes>((resolve) => {
+        parser.onFrame((frame) => {
+          if (frame.header.frameType === FrameType.HARNESS_RPC_RES) {
+            const res = decodeControlPayload(HarnessRpcResSchema, frame.payload);
+            if (res.callId === "call_sync_ai_test") {
+              resolve(res);
+            }
+          }
+        });
+      });
+
+      const rpcReq: HarnessRpcReq = {
+        callId: "call_sync_ai_test",
+        method: "sync_ai_settings",
+        params: {
+          nvidiaApiKey: "nvapi-unit-test-ws-sync",
+          nvidiaModel: "nvidia/nemotron-3-ultra-550b-a55b",
+          geminiApiKey: "gem-unit-test-ws-sync",
+        },
+      };
+
+      ws.send(encodeFrame(FrameType.HARNESS_RPC_REQ, encodeControlPayload(HarnessRpcReqSchema, rpcReq), 22));
+      const res = await rpcPromise;
+      expect(res.success).toBe(true);
+      expect(res.result?.["synced"]).toBe(true);
+      expect(res.result?.["nvidiaKeyConfigured"]).toBe(true);
+      expect(res.result?.["geminiKeyConfigured"]).toBe(true);
+      expect(process.env["NVIDIA_API_KEY"]).toBe("nvapi-unit-test-ws-sync");
+      expect(process.env["NVIDIA_MODEL"]).toBe("nvidia/nemotron-3-ultra-550b-a55b");
+      expect(process.env["GEMINI_API_KEY"]).toBe("gem-unit-test-ws-sync");
+    } finally {
+      if (prevNvKey === undefined) delete process.env["NVIDIA_API_KEY"];
+      else process.env["NVIDIA_API_KEY"] = prevNvKey;
+      if (prevNvModel === undefined) delete process.env["NVIDIA_MODEL"];
+      else process.env["NVIDIA_MODEL"] = prevNvModel;
+      if (prevGemKey === undefined) delete process.env["GEMINI_API_KEY"];
+      else process.env["GEMINI_API_KEY"] = prevGemKey;
+      ws.close();
+    }
+  });
+
+  it("9. Loopback Ed25519 Auto-Pairing: Auto-registers 127.0.0.1 Ed25519 peers when allowLoopbackAutoPair=true while keeping remote & forged peers rejected", async () => {
+    const loopTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "petbot_loopback_autopair_"));
+    const loopDaemon = await createDesktopHarnessInstance({
+      port: 0,
+      host: "127.0.0.1",
+      allowPairingMode: false,
+      allowLoopbackAutoPair: true,
+      bonjourEnabled: false,
+      enableTelemetryBroadcasting: false,
+      vaultOptions: { baseDir: path.join(loopTempDir, "vault") },
+      scriptsDir: path.join(loopTempDir, "scripts"),
+      automationsDir: path.join(loopTempDir, "automations"),
+      osOptions: { mock: true },
+    });
+
+    try {
+      const port = loopDaemon.getBoundPort();
+      const compKeys = crypto.generateKeyPairSync("ed25519");
+      const compPubHex = compKeys.publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("hex");
+      const compDeviceId = "desktop-companion-loopback-test";
+
+      // 1. Valid 64-byte Ed25519 proof-of-possession on loopback auto-registers cleanly
+      const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+      const parser = new FrameStreamParser();
+
+      const pongReceived = await new Promise<boolean>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error("Loopback Ed25519 auth timeout")), 4000);
+        ws.on("message", (data: Buffer) => parser.push(new Uint8Array(data)));
+        parser.onFrame((frame) => {
+          if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+            const srvHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+            const nonce = srvHello.authChallengeNonce!;
+            const msg = Buffer.from(`${srvHello.deviceId}|${nonce}|${compDeviceId}|${compPubHex}`, "utf-8");
+            const sigHex = crypto.sign(null, msg, compKeys.privateKey).toString("hex");
+            const reply: HelloHandshake = {
+              deviceId: compDeviceId,
+              firmwareVersion: "1.0.0-companion",
+              psramFreeBytes: 0,
+              sdCardCapacityBytes: 0,
+              sdCardFreeBytes: 0,
+              ed25519PublicKeyHex: compPubHex,
+              capabilities: ["COMPANION_APP"],
+              authChallengeNonce: nonce,
+              authSignatureHex: sigHex,
+            };
+            ws.send(encodeFrame(FrameType.HELLO_HANDSHAKE, encodeControlPayload(HelloHandshakeSchema, reply), 1));
+            ws.send(
+              encodeFrame(
+                FrameType.HEARTBEAT_PING,
+                encodeControlPayload(HeartbeatPayloadSchema, {
+                  timestampUs: Date.now() * 1000,
+                  batteryPercent: 100,
+                  wifiRssi: 0,
+                }),
+                2
+              )
+            );
+          } else if (frame.header.frameType === FrameType.HEARTBEAT_PONG) {
+            clearTimeout(t);
+            resolve(true);
+          }
+        });
+        ws.on("close", (code) => {
+          clearTimeout(t);
+          if (code !== 1000) resolve(false);
+        });
+      });
+
+      expect(pongReceived).toBe(true);
+      expect(loopDaemon.vault.getPairedDevice(compDeviceId)?.role).toBe("COMPANION");
+      ws.close();
+
+      // 2. Forged signature on loopback is STILL rejected with 4401
+      const badKeys = crypto.generateKeyPairSync("ed25519");
+      const badPubHex = badKeys.publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("hex");
+      const badWs = new WebSocket(`ws://127.0.0.1:${port}`);
+      const badParser = new FrameStreamParser();
+      const closeCode = await new Promise<number>((resolve) => {
+        badWs.on("message", (data: Buffer) => badParser.push(new Uint8Array(data)));
+        badParser.onFrame((frame) => {
+          if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+            const srvHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+            const badReply: HelloHandshake = {
+              deviceId: "forged-loopback-peer",
+              firmwareVersion: "1.0.0",
+              psramFreeBytes: 0,
+              sdCardCapacityBytes: 0,
+              sdCardFreeBytes: 0,
+              ed25519PublicKeyHex: badPubHex,
+              capabilities: ["COMPANION_APP"],
+              authChallengeNonce: srvHello.authChallengeNonce!,
+              authSignatureHex: "bb".repeat(64),
+            };
+            badWs.send(encodeFrame(FrameType.HELLO_HANDSHAKE, encodeControlPayload(HelloHandshakeSchema, badReply), 1));
+          }
+        });
+        badWs.on("close", (code) => resolve(code));
+      });
+      expect(closeCode).toBe(4401);
+
+      // 3. Remote peer address check strictly denies loopback auto-pair
+      expect((loopDaemon.server as any).isLoopbackRemoteAddress("192.168.1.50")).toBe(false);
+      expect((loopDaemon.server as any).isLoopbackRemoteAddress("127.0.0.1")).toBe(true);
+      expect((loopDaemon.server as any).isLoopbackRemoteAddress("::ffff:127.0.0.1")).toBe(true);
+      expect(HarnessServer).toBeDefined();
+    } finally {
+      await loopDaemon.stop();
+      fs.rmSync(loopTempDir, { recursive: true, force: true });
+    }
   });
 });

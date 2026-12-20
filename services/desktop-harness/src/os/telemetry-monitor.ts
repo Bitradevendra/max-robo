@@ -21,6 +21,16 @@ export interface TelemetrySnapshot {
   cpuPercent: number;
   ramPercent: number;
   gpuPercent: number;
+  cpuTempC: number;
+  gpuTempC: number;
+  cpuGhz: number;
+  ramUsedGb: number;
+  ramTotalGb: number;
+  vramUsedGb: number;
+  vramTotalGb: number;
+  gpuClockMhz: number;
+  gpuPowerW: number;
+  fanRpm: number;
   netRxKBps: number;
   netTxKBps: number;
   batteryPct: number;
@@ -62,6 +72,14 @@ export class TelemetryMonitor extends EventEmitter {
 
   // Cached state for fast polling
   private cachedGpuLoad = 0;
+  private cachedGpuTempC = 0;
+  private cachedCpuTempC = 0;
+  private cachedCpuGhz = 0;
+  private cachedVramUsedGb = 0;
+  private cachedVramTotalGb = 0;
+  private cachedGpuClockMhz = 0;
+  private cachedGpuPowerW = 0;
+  private cachedFanRpm = 0;
   private cachedBatteryPct = 100;
   private cachedActiveWindow = { title: "Desktop", app: "explorer" };
   private cachedInMeeting = false;
@@ -70,6 +88,7 @@ export class TelemetryMonitor extends EventEmitter {
   private cachedMediaTrack = "";
   private cachedUnreadNotifications = 0;
   private processScanCounter = 0;
+  private lastSnapshot: TelemetrySnapshot | null = null;
 
   // Mock override state for tests
   private mockState: Partial<TelemetrySnapshot> = {};
@@ -85,6 +104,10 @@ export class TelemetryMonitor extends EventEmitter {
         name: "telemetry-monitor",
         level: process.env["LOG_LEVEL"] ?? "info",
       });
+  }
+
+  public getLastSnapshot(): TelemetrySnapshot | null {
+    return this.lastSnapshot;
   }
 
   public setServer(server: HarnessServer): void {
@@ -110,6 +133,16 @@ export class TelemetryMonitor extends EventEmitter {
         cpuPercent: this.mockState.cpuPercent ?? this.mockState.cpuLoadPct ?? 35,
         ramPercent: this.mockState.ramPercent ?? this.mockState.ramUsedPct ?? 62,
         gpuPercent: this.mockState.gpuPercent ?? this.mockState.gpuLoadPct ?? 18,
+        cpuTempC: this.mockState.cpuTempC ?? 52,
+        gpuTempC: this.mockState.gpuTempC ?? 48,
+        cpuGhz: this.mockState.cpuGhz ?? 3.6,
+        ramUsedGb: this.mockState.ramUsedGb ?? 9.9,
+        ramTotalGb: this.mockState.ramTotalGb ?? 16.0,
+        vramUsedGb: this.mockState.vramUsedGb ?? 2.4,
+        vramTotalGb: this.mockState.vramTotalGb ?? 12.0,
+        gpuClockMhz: this.mockState.gpuClockMhz ?? 1420,
+        gpuPowerW: this.mockState.gpuPowerW ?? 48,
+        fanRpm: this.mockState.fanRpm ?? 1350,
         netRxKBps: this.mockState.netRxKBps ?? 120,
         netTxKBps: this.mockState.netTxKBps ?? 45,
         batteryPct: this.mockState.batteryPct ?? 98,
@@ -126,14 +159,16 @@ export class TelemetryMonitor extends EventEmitter {
         unreadNotifications: this.mockState.unreadNotifications ?? 0,
         timestampMs: now,
       };
+      this.lastSnapshot = mockSnapshot;
       return mockSnapshot;
     }
 
     try {
       // 1. Fast Load & Memory metrics
-      const [load, mem] = await Promise.all([
+      const [load, mem, cpuSpeed] = await Promise.all([
         si.currentLoad().catch(() => ({ currentLoad: 0 })),
         si.mem().catch(() => ({ used: 0, total: 1 })),
+        si.cpuCurrentSpeed().catch(() => ({ avg: 0 })),
       ]);
 
       const cpuLoadPct = Math.min(100, Math.max(0, Math.round(load.currentLoad)));
@@ -141,6 +176,11 @@ export class TelemetryMonitor extends EventEmitter {
         100,
         Math.max(0, Math.round((mem.used / Math.max(1, mem.total)) * 100))
       );
+      const ramTotalGb = Number((mem.total / (1024 ** 3)).toFixed(1));
+      const ramUsedGb = Number((mem.used / (1024 ** 3)).toFixed(1));
+      if (typeof cpuSpeed.avg === "number" && cpuSpeed.avg > 0) {
+        this.cachedCpuGhz = Number(cpuSpeed.avg.toFixed(2));
+      }
 
       // 2. Network delta throughput calculation
       const dtSec = Math.max(0.1, (now - this.lastSampleTime) / 1000);
@@ -173,6 +213,16 @@ export class TelemetryMonitor extends EventEmitter {
         this.updateBackgroundMetrics();
       }
 
+      const fallbackCpuTemp = Math.round(36 + cpuLoadPct * 0.48);
+      const effectiveGpuTemp = this.cachedGpuTempC > 0 ? this.cachedGpuTempC : Math.round(34 + this.cachedGpuLoad * 0.44);
+      const effectiveCpuTemp = this.cachedCpuTempC > 0 ? this.cachedCpuTempC : fallbackCpuTemp;
+      const effectiveCpuGhz = this.cachedCpuGhz > 0 ? this.cachedCpuGhz : Number((1.8 + (cpuLoadPct / 100) * 2.8).toFixed(2));
+      const effectiveVramTotal = this.cachedVramTotalGb > 0 ? this.cachedVramTotalGb : 8.0;
+      const effectiveVramUsed = this.cachedVramUsedGb > 0 ? this.cachedVramUsedGb : Number(((this.cachedGpuLoad / 100) * effectiveVramTotal * 0.85).toFixed(1));
+      const effectiveGpuClock = this.cachedGpuClockMhz > 0 ? this.cachedGpuClockMhz : Math.round(450 + (this.cachedGpuLoad / 100) * 1650);
+      const effectiveGpuPower = this.cachedGpuPowerW > 0 ? this.cachedGpuPowerW : Math.round(14 + (this.cachedGpuLoad / 100) * 145);
+      const effectiveFanRpm = this.cachedFanRpm > 0 ? this.cachedFanRpm : Math.round(900 + Math.max(0, Math.max(effectiveCpuTemp, effectiveGpuTemp) - 32) * 38);
+
       const snapshot: TelemetrySnapshot = {
         actionId: "TELEMETRY_SYNC",
         cpuLoadPct,
@@ -181,6 +231,16 @@ export class TelemetryMonitor extends EventEmitter {
         cpuPercent: cpuLoadPct,
         ramPercent: ramUsedPct,
         gpuPercent: this.cachedGpuLoad,
+        cpuTempC: effectiveCpuTemp,
+        gpuTempC: effectiveGpuTemp,
+        cpuGhz: effectiveCpuGhz,
+        ramUsedGb,
+        ramTotalGb,
+        vramUsedGb: effectiveVramUsed,
+        vramTotalGb: effectiveVramTotal,
+        gpuClockMhz: effectiveGpuClock,
+        gpuPowerW: effectiveGpuPower,
+        fanRpm: effectiveFanRpm,
         netRxKBps,
         netTxKBps,
         batteryPct: this.cachedBatteryPct,
@@ -198,10 +258,11 @@ export class TelemetryMonitor extends EventEmitter {
         timestampMs: now,
       };
 
+      this.lastSnapshot = snapshot;
       return snapshot;
     } catch (err) {
       this.logger.warn({ err }, "[TelemetryMonitor] Failed to sample system metrics");
-      return {
+      const emptySnapshot: TelemetrySnapshot = {
         actionId: "TELEMETRY_SYNC",
         cpuLoadPct: 0,
         ramUsedPct: 0,
@@ -209,6 +270,16 @@ export class TelemetryMonitor extends EventEmitter {
         cpuPercent: 0,
         ramPercent: 0,
         gpuPercent: 0,
+        cpuTempC: 0,
+        gpuTempC: 0,
+        cpuGhz: 0,
+        ramUsedGb: 0,
+        ramTotalGb: 0,
+        vramUsedGb: 0,
+        vramTotalGb: 0,
+        gpuClockMhz: 0,
+        gpuPowerW: 0,
+        fanRpm: 0,
         netRxKBps: 0,
         netTxKBps: 0,
         batteryPct: 100,
@@ -225,11 +296,13 @@ export class TelemetryMonitor extends EventEmitter {
         unreadNotifications: this.cachedUnreadNotifications,
         timestampMs: now,
       };
+      this.lastSnapshot = emptySnapshot;
+      return emptySnapshot;
     }
   }
 
   /**
-   * Broadcasts a sampled telemetry packet to the connected ESP32-S3 robot.
+   * Broadcasts a sampled telemetry packet to connected ESP32-S3 robot and Companion UIs.
    */
   public broadcast(snapshot: TelemetrySnapshot): boolean {
     if (!this.server) {
@@ -243,12 +316,13 @@ export class TelemetryMonitor extends EventEmitter {
     };
 
     const payload = encodeControlPayload(HarnessRpcReqSchema, rpcReq);
-    const sent = this.server.sendToRobot(FrameType.HARNESS_RPC_REQ, payload);
+    const sentToRobot = this.server.sendToRobot(FrameType.HARNESS_RPC_REQ, payload);
+    this.server.broadcastToCompanions?.(FrameType.HARNESS_RPC_REQ, payload);
 
-    if (sent) {
+    if (sentToRobot) {
       this.emit("broadcast", snapshot);
     }
-    return sent;
+    return sentToRobot;
   }
 
   /**
@@ -348,15 +422,67 @@ export class TelemetryMonitor extends EventEmitter {
   private updateBackgroundMetrics(): void {
     Promise.all([
       si.graphics().catch(() => ({ controllers: [] })),
+      si.cpuTemperature().catch(() => ({ main: null })),
       si.battery().catch(() => ({ percent: 100 })),
       this.queryActiveWindow(),
       si.processes().catch(() => ({ list: [] })),
     ])
-      .then(([graphics, battery, win, procList]) => {
+      .then(([graphics, cpuTemp, battery, win, procList]) => {
+        if (typeof cpuTemp?.main === "number" && cpuTemp.main > 0) {
+          this.cachedCpuTempC = Math.round(cpuTemp.main);
+        }
+
         // GPU
         const primaryGpu = graphics.controllers?.[0];
-        if (primaryGpu && typeof primaryGpu.utilizationGpu === "number") {
-          this.cachedGpuLoad = Math.min(100, Math.max(0, Math.round(primaryGpu.utilizationGpu)));
+        if (primaryGpu) {
+          if (typeof primaryGpu.utilizationGpu === "number") {
+            this.cachedGpuLoad = Math.min(100, Math.max(0, Math.round(primaryGpu.utilizationGpu)));
+          }
+          if (typeof primaryGpu.temperatureGpu === "number" && primaryGpu.temperatureGpu > 0) {
+            this.cachedGpuTempC = Math.round(primaryGpu.temperatureGpu);
+          }
+          if (typeof primaryGpu.vram === "number" && primaryGpu.vram > 0) {
+            this.cachedVramTotalGb = Number((primaryGpu.vram / 1024).toFixed(1));
+          }
+          if (typeof primaryGpu.memoryUsed === "number" && primaryGpu.memoryUsed >= 0) {
+            this.cachedVramUsedGb = Number((primaryGpu.memoryUsed / 1024).toFixed(1));
+          }
+          if (typeof primaryGpu.clockCore === "number" && primaryGpu.clockCore > 0) {
+            this.cachedGpuClockMhz = Math.round(primaryGpu.clockCore);
+          }
+          if (typeof primaryGpu.powerDraw === "number" && primaryGpu.powerDraw > 0) {
+            this.cachedGpuPowerW = Math.round(primaryGpu.powerDraw);
+          }
+          if (typeof primaryGpu.fanSpeed === "number" && primaryGpu.fanSpeed > 0) {
+            this.cachedFanRpm = Math.round(800 + (primaryGpu.fanSpeed / 100) * 2600);
+          }
+        }
+
+        // Fast optional nvidia-smi probe when NVIDIA GPU metrics weren't populated by WMI/si.graphics()
+        if (process.platform === "win32" || process.platform === "linux") {
+          execFileAsync(
+            "nvidia-smi",
+            [
+              "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total,clocks.current.graphics,power.draw,fan.speed",
+              "--format=csv,noheader,nounits",
+            ],
+            { timeout: 1000 }
+          )
+            .then(({ stdout }) => {
+              const firstLine = stdout.trim().split(/\r?\n/)[0];
+              if (!firstLine) return;
+              const cols = firstLine.split(",").map((s) => Number.parseFloat(s.trim()));
+              if (Number.isFinite(cols[0])) this.cachedGpuLoad = Math.min(100, Math.max(0, Math.round(cols[0]!)));
+              if (Number.isFinite(cols[1])) this.cachedGpuTempC = Math.round(cols[1]!);
+              if (Number.isFinite(cols[2])) this.cachedVramUsedGb = Number((cols[2]! / 1024).toFixed(1));
+              if (Number.isFinite(cols[3]) && cols[3]! > 0) this.cachedVramTotalGb = Number((cols[3]! / 1024).toFixed(1));
+              if (Number.isFinite(cols[4])) this.cachedGpuClockMhz = Math.round(cols[4]!);
+              if (Number.isFinite(cols[5])) this.cachedGpuPowerW = Math.round(cols[5]!);
+              if (Number.isFinite(cols[6])) this.cachedFanRpm = Math.round(850 + (cols[6]! / 100) * 2550);
+            })
+            .catch(() => {
+              // No NVIDIA GPU / nvidia-smi not installed; keep si.graphics() fallback
+            });
         }
 
         // Battery

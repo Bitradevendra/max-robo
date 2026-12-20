@@ -13,6 +13,7 @@
 #include "agentic/crypto_primitives.h"
 #include "agentic/udp_audio_protocol.h"
 #include "agentic/voice_streamer.h"
+#include "apps/widget_studio_pages.h"
 
 #ifndef ESP32
 #include "../src/agentic/voice_streamer.cpp"
@@ -177,6 +178,26 @@ void testHardwarePinAndProtocolInvariants() {
     const uint8_t crcVec[] = { '1','2','3','4','5','6','7','8','9' };
     EXPECT_EQ(petbot::protocol::petbot_crc32(crcVec, sizeof(crcVec)), 0xCBF43926U);
     EXPECT_EQ(sizeof(petbot::protocol::PetBotFrameHeader), 12U);
+
+    // Verify duplicate GPIO rejection and OPI PSRAM (26-37) rejection in setter & NVS revalidator
+    EXPECT_TRUE(!pins::setPinOverride("touch_left", 35));
+    EXPECT_TRUE(!pins::setPinOverride("touch_left", 2)); // already assigned to touch_right
+    EXPECT_EQ(pins::PIN_TOUCH_LEFT, 1);
+
+    int slotA = 1;
+    int slotB = 2;
+    const pins::PinTableEntry table[2] = {
+        {"a", &slotA, 1, false},
+        {"b", &slotB, 2, false},
+    };
+    int badCandidates[2] = {36, 1}; // GPIO 36 invalid + conflict if restored to default 1
+    EXPECT_TRUE(pins::revalidatePinCandidates(badCandidates, table, 2));
+    EXPECT_EQ(badCandidates[0], 1);
+    EXPECT_EQ(badCandidates[1], 2);
+
+    int dupCandidates[2] = {15, 15}; // duplicate valid overrides
+    EXPECT_TRUE(pins::revalidatePinCandidates(dupCandidates, table, 2));
+    EXPECT_TRUE(dupCandidates[0] != dupCandidates[1]);
 }
 
 void testUdpAudioProtocol() {
@@ -520,6 +541,117 @@ void testHostMicDefaultAndUseHostMicFlag() {
     EXPECT_TRUE(!vs.isRemoteWakeMode());
 }
 
+void testWidgetStudioRenderersAndPages() {
+    using namespace petbot::firmware::apps;
+
+    auto& cfgStore = WidgetStudioConfigStore::instance();
+    cfgStore.init();
+
+    // Allocate 160x128 RGB565 test framebuffer
+    std::vector<uint16_t> fb(LCD_PIXELS, colors::Black);
+    Canvas128x160 canvas(fb.data());
+
+    // 1. Exercise all 13 Digital & Minimalist Analog Clock Faces
+    const char* clockNames[13] = {
+        "phosphor", "mercury", "kinetik", "quantum", "chroma",
+        "apex", "pulse", "cyber",
+        "orbita", "kinetic_drum", "horizon", "chromatic", "squircle"
+    };
+    for (int i = 0; i < 13; ++i) {
+        WidgetStudioConfig cfg = cfgStore.get();
+        cfg.clockStyle = WidgetStudioConfigStore::parseClockStyle(clockNames[i]);
+        EXPECT_EQ(std::string(WidgetStudioConfigStore::clockStyleToName(cfg.clockStyle)),
+                  std::string(clockNames[i]));
+        cfg.clock24H = (i % 2 == 0);
+        cfgStore.update(cfg);
+
+        WidgetStudioRenderer::renderClockStudio(
+            canvas, 5000u + static_cast<uint32_t>(i * 37),
+            14, 45, 32, 250, "WED 25 NOV", 24, true, false, 1500, 1500
+        );
+        uint32_t nonBlack = 0;
+        for (uint16_t px : fb) {
+            if (px != colors::Black) ++nonBlack;
+        }
+        EXPECT_TRUE(nonBlack > 80);
+    }
+
+    // 2. Exercise all 6 Focus Timer styles across themes
+    const char* focusNames[6] = {"chrono", "orbital", "aero", "apex", "pulse", "cyber"};
+    const char* focusThemes[4] = {"stealth", "racing", "cobalt", "swiss"};
+    for (int i = 0; i < 6; ++i) {
+        WidgetStudioConfig cfg = cfgStore.get();
+        cfg.focusStyle = WidgetStudioConfigStore::parseFocusStyle(focusNames[i]);
+        cfg.focusTheme = WidgetStudioConfigStore::parseFocusTheme(focusThemes[i % 4]);
+        cfgStore.update(cfg);
+
+        WidgetStudioRenderer::renderFocusStudio(
+            canvas, 9000u, PomodoroPhase::Focus, 720, 1500, true, 2, false
+        );
+        uint32_t nonZero = 0;
+        for (uint16_t px : fb) {
+            if (px != fb[0]) ++nonZero;
+        }
+        EXPECT_TRUE(nonZero > 100);
+    }
+
+    // 3. Exercise HydrationPage + fluid physics + persistence
+    HydrationPage hydration;
+    hydration.resetToday();
+    EXPECT_EQ(hydration.getState().totalMl, static_cast<uint16_t>(0));
+    hydration.logCup(250);
+    EXPECT_EQ(hydration.getState().totalMl, static_cast<uint16_t>(250));
+    hydration.logCup(350);
+    EXPECT_EQ(hydration.getState().totalMl, static_cast<uint16_t>(600));
+    EXPECT_TRUE(hydration.undoLast());
+    EXPECT_EQ(hydration.getState().totalMl, static_cast<uint16_t>(250));
+    for (int f = 0; f < 5; ++f) {
+        hydration.update(1000u + static_cast<uint32_t>(f * 16), 0.016f);
+    }
+    hydration.render(canvas);
+    EXPECT_TRUE(fb[LCD_WIDTH * (LCD_HEIGHT - 4) + 80] != colors::Black);
+
+    // 4. Exercise QuotePage across animations and palettes
+    QuotePage quotes;
+    const uint8_t initialIdx = quotes.getState().currentIndex;
+    quotes.nextQuote();
+    EXPECT_TRUE(quotes.getState().currentIndex != initialIdx || quotes.getState().count <= 1);
+    quotes.prevQuote();
+    EXPECT_EQ(quotes.getState().currentIndex, initialIdx);
+    quotes.render(canvas);
+
+    // 5. Exercise BMW M Apex & Aether Ferro-Kinetic Telemetry HUDs
+    petbot::firmware::agentic::PcTelemetryData telem{};
+    telem.cpuPercent = 64;
+    telem.ramPercent = 72;
+    telem.gpuPercent = 81;
+    telem.cpuTempC = 71;
+    telem.gpuTempC = 76;
+    telem.cpuGhzX10 = 46;
+    telem.ramUsedX10 = 115;
+    telem.ramTotalX10 = 160;
+    telem.gpuPowerW = 185;
+    telem.fanRpm = 2100;
+    telem.historyCount = 8;
+    for (size_t k = 0; k < 8; ++k) {
+        telem.cpuHistory[petbot::firmware::agentic::SPARKLINE_POINTS - 8 + k] = static_cast<uint8_t>(40 + k * 4);
+        telem.ramHistory[petbot::firmware::agentic::SPARKLINE_POINTS - 8 + k] = static_cast<uint8_t>(60 + k * 2);
+        telem.gpuHistory[petbot::firmware::agentic::SPARKLINE_POINTS - 8 + k] = static_cast<uint8_t>(50 + k * 4);
+    }
+
+    for (const char* tStyle : {"m_apex", "aether_ferro"}) {
+        WidgetStudioConfig cfg = cfgStore.get();
+        cfg.telemetryStyle = WidgetStudioConfigStore::parseTelemetryStyle(tStyle);
+        cfgStore.update(cfg);
+        WidgetStudioRenderer::renderTelemetryStudio(canvas, 12345u, telem);
+        uint32_t painted = 0;
+        for (uint16_t px : fb) {
+            if (px != colors::Black) ++painted;
+        }
+        EXPECT_TRUE(painted > 1000);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -566,6 +698,7 @@ int main(int argc, char** argv) {
     testLbdlUint16Wraparound();
     testLbdlNewUtteranceResetAtZero();
     testHostMicDefaultAndUseHostMicFlag();
+    testWidgetStudioRenderersAndPages();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "[FirmwareHostTests] FAILED with %d assertion error(s).\n", g_failures);

@@ -154,7 +154,7 @@ export class AutomationStudioService {
       triggers.push({
         type: "VOICE_PHRASE",
         voiceShortcut,
-        activationPhrases: [voiceShortcut, `hey lobo ${voiceShortcut}`],
+        activationPhrases: [voiceShortcut, `hey max ${voiceShortcut}`],
       });
     }
 

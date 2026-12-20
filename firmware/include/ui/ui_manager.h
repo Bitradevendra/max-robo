@@ -50,6 +50,31 @@ struct ToastNotification {
 };
 
 /**
+ * Synced Live Task Progress HUD Card (rendered smoothly at bottom of 160x128 LCD)
+ */
+struct TaskProgressHud {
+    bool active{false};
+    uint8_t targetPct{0};
+    float smoothPct{0.0f};
+    uint8_t iteration{0};
+    uint8_t maxIterations{24};
+    char label[28]{0};
+    uint32_t startMs{0};
+    uint32_t lastUpdateMs{0};
+    uint32_t expireAtMs{0}; // Auto-hide after completion or stale timeout
+};
+
+/**
+ * Synced Live Listening HUD Card (shown when Hey Max wakes robot/host mic)
+ */
+struct ListeningHud {
+    bool active{false};
+    uint32_t startMs{0};
+    uint32_t durationMs{6000};
+    char label[24]{0};
+};
+
+/**
  * Slide Transition Animation State
  */
 struct SlideTransition {
@@ -97,6 +122,27 @@ public:
      * Check if a toast is currently active and get its contents.
      */
     bool getActiveToast(char* outBuffer, size_t maxLen, float* outOpacity = nullptr);
+
+    /**
+     * Update live synced agent task progress HUD bar (iteration, %, label). Thread-safe across cores.
+     */
+    void setTaskProgressHud(
+        bool active,
+        uint8_t progressPct,
+        uint8_t iteration,
+        uint8_t maxIterations,
+        const char* label,
+        uint32_t holdMs = 60000
+    );
+
+    /**
+     * Show/hide live synced Listening HUD bar (pulsing mic, animated equalizer, countdown).
+     */
+    void setListeningHud(
+        bool active,
+        uint32_t durationMs = 6000,
+        const char* label = "LISTENING..."
+    );
 
     /**
      * Update current robot mode (reflected in UI HUD).
@@ -171,6 +217,8 @@ private:
     ~UIManager();
 
     void drawToastOverlay(Canvas128x160& canvas, const char* toastText, float toastAlpha);
+    void drawTaskProgressHud(Canvas128x160& canvas, const TaskProgressHud& hud, uint32_t nowMs);
+    void drawListeningHud(Canvas128x160& canvas, const ListeningHud& hud, uint32_t nowMs);
     void drawPageIndicators(Canvas128x160& canvas, size_t pageCount, size_t activeIndex);
 
 #ifdef ESP32
@@ -178,6 +226,8 @@ private:
 #endif
 
     ToastNotification m_toast{};
+    TaskProgressHud m_taskHud{};
+    ListeningHud m_listenHud{};
     RobotMode m_currentMode{RobotMode::NormalOffline};
     uint32_t m_lastUpdateMs{0};
 
@@ -192,7 +242,7 @@ private:
 
     // Telemetry & FPS metrics
     bool m_telemetryEnabled{false};
-    float m_fpsFiltered{60.0f};
+    float m_fpsFiltered{0.0f};
     uint32_t m_frameTimeUs{0};
     uint32_t m_lastFpsCalcMs{0};
     uint32_t m_renderedFramesCount{0};

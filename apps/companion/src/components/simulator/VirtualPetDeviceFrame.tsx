@@ -213,7 +213,8 @@ export const VirtualPetDeviceFrame: React.FC<VirtualPetDeviceFrameProps> = ({
         <button
           type="button"
           onClick={handleSideTap}
-          className={`absolute -right-2.5 top-28 h-20 w-2.5 rounded-r-md border transition-colors select-none ${
+          aria-label="Side Touch Sensor (GPIO 3)"
+          className={`absolute -right-2.5 top-28 h-20 w-2.5 rounded-r-md border transition-colors select-none outline-none focus-visible:ring-2 focus-visible:ring-white ${
             touchActive
               ? "bg-white border-white"
               : "bg-zinc-700 border-zinc-600 hover:bg-zinc-500"
@@ -260,16 +261,16 @@ export const VirtualPetDeviceFrame: React.FC<VirtualPetDeviceFrameProps> = ({
           )}
         </div>
 
-        {/* Bottom Hardware Markings */}
-        <div className="mt-3.5 flex w-full items-center justify-between px-2 text-[10px] font-mono text-zinc-500">
+        {/* Bottom Hardware Markings (high contrast >= 4.5:1 on bg-zinc-900) */}
+        <div className="mt-3.5 flex w-full items-center justify-between px-2 text-[10px] font-mono text-zinc-300">
           <span>···</span>
           <div className="flex items-center space-x-1.5">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                touchActive ? "bg-white" : "bg-emerald-500"
+                touchActive ? "bg-white" : "bg-emerald-400"
               }`}
             />
-            <span className="font-semibold tracking-wider text-zinc-400">LOBO S3</span>
+            <span className="font-semibold tracking-wider text-zinc-200">LOBO S3</span>
           </div>
           <span>···</span>
         </div>

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Volume2,
   Sun,
@@ -10,12 +10,14 @@ import {
   Smartphone,
   Laptop,
   Wifi,
+  Radio,
 } from "lucide-react";
 import {
   usePetBotStore,
   type SideDoubleTapAction,
 } from "../../store/usePetBotStore.js";
 import { webAudioSynth } from "../../services/web-audio-synth.js";
+import { getDesktopLoopbackApiBase } from "../../services/robot-connection.js";
 
 interface HardwareAndMobilePanelsProps {
   showToast: (msg: string) => void;
@@ -50,6 +52,81 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
 
   const [activeFilter, setActiveFilter] = useState<SettingsFilter>("SOUND");
   const [pcHostInput, setPcHostInput] = useState<string>(desktopHarnessHost || "");
+  const loopbackBase = getDesktopLoopbackApiBase();
+  const isDesktopLoopback = loopbackBase !== null;
+  const [pairingExpiresAt, setPairingExpiresAt] = useState<number>(0);
+  const [pairingSecondsLeft, setPairingSecondsLeft] = useState<number>(0);
+  const [isOpeningPairing, setIsOpeningPairing] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (loopbackBase === null) return;
+    let cancelled = false;
+    void fetch(`${loopbackBase}/api/pairing/status`, {
+      signal: AbortSignal.timeout(2000),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { pairingAllowed?: boolean; expiresAt?: number } | null) => {
+        if (cancelled || !data) return;
+        if (data.pairingAllowed && typeof data.expiresAt === "number" && data.expiresAt > Date.now()) {
+          setPairingExpiresAt(data.expiresAt);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [loopbackBase]);
+
+  useEffect(() => {
+    if (pairingExpiresAt <= Date.now()) {
+      setPairingSecondsLeft(0);
+      return;
+    }
+    const updateCountdown = () => {
+      const remaining = Math.max(0, Math.ceil((pairingExpiresAt - Date.now()) / 1000));
+      setPairingSecondsLeft(remaining);
+      if (remaining === 0) {
+        setPairingExpiresAt(0);
+      }
+    };
+    updateCountdown();
+    const timer = window.setInterval(updateCountdown, 500);
+    return () => window.clearInterval(timer);
+  }, [pairingExpiresAt]);
+
+  const handleOpenPairingWindow = async () => {
+    if (loopbackBase === null || isOpeningPairing) return;
+    webAudioSynth.play("CHIRP");
+    setIsOpeningPairing(true);
+    try {
+      const resp = await fetch(`${loopbackBase}/api/pairing/window`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: true, durationMs: 60000 }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        pairingAllowed?: boolean;
+        expiresAt?: number;
+        error?: string;
+      };
+      if (resp.ok && data.ok !== false) {
+        const exp =
+          typeof data.expiresAt === "number" && data.expiresAt > Date.now()
+            ? data.expiresAt
+            : Date.now() + 60000;
+        setPairingExpiresAt(exp);
+        setPairingSecondsLeft(Math.max(1, Math.ceil((exp - Date.now()) / 1000)));
+        showToast("Pairing window open for 60s");
+      } else {
+        showToast(data.error || "Could not open pairing window");
+      }
+    } catch {
+      showToast("Desktop Harness HTTP bridge unreachable");
+    } finally {
+      setIsOpeningPairing(false);
+    }
+  };
 
   const handleToggleMobilePartner = async () => {
     webAudioSynth.play("TICK");
@@ -132,6 +209,39 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
           </button>
         </div>
       </div>
+
+      {/* 1-Click Desktop Pairing Window & Bridge Status */}
+      {isDesktopLoopback && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-zinc-50 border border-zinc-200">
+          <div className="flex items-center space-x-2">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                desktopHarnessConnected ? "bg-emerald-500" : "bg-zinc-400"
+              }`}
+            />
+            <span className="text-xs font-medium text-zinc-900">
+              {desktopHarnessConnected ? "Desktop Bridge: Connected" : "Desktop Bridge: Standby"}
+            </span>
+            {pairingSecondsLeft > 0 && (
+              <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-mono font-semibold">
+                Pairing Open: {pairingSecondsLeft}s
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            disabled={isOpeningPairing}
+            onClick={() => void handleOpenPairingWindow()}
+            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 disabled:opacity-50 text-white text-xs font-medium transition-colors"
+          >
+            <Radio className="w-3.5 h-3.5" />
+            <span>
+              {isOpeningPairing ? "Opening..." : "Pair New Phone / Robot (60s)"}
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* Filter 1: Sound & Display */}
       {activeFilter === "SOUND" && (
@@ -333,7 +443,7 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
 
           <div className="p-2.5 rounded-lg bg-zinc-950 text-white border border-zinc-900 flex items-center justify-between">
             <div>
-              <div className="text-xs font-semibold">Fixed Wake Word: &quot;Hey Lobo&quot;</div>
+              <div className="text-xs font-semibold">Fixed Wake Word: &quot;Hey Max&quot;</div>
               <div className="text-[11px] text-zinc-300 mt-0.5">
                 Lobo streams hands-free audio continuously and captures commands in a fast 6.0s window.
               </div>
@@ -351,7 +461,7 @@ export const HardwareAndMobilePanels: React.FC<HardwareAndMobilePanelsProps> = (
               <Hand className="w-3.5 h-3.5" />
               <span>Dual-Ear Quick Action (GPIO 1 &amp; GPIO 2)</span>
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               {SIDE_DOUBLE_TAP_OPTIONS.map((opt) => {
                 const active = hardwareSettings.sideDoubleTapAction === opt.value;
                 return (

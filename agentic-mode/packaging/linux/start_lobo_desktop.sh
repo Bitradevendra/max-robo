@@ -41,7 +41,8 @@ check_health() {
     python -c "import urllib.request; urllib.request.urlopen('${HEALTH_URL}', timeout=0.6)" >/dev/null 2>&1
 }
 
-BRAIN_PIDS="$(pgrep -f "brain/main.py" || true)"
+BRAIN_MATCH="${AGENTIC_ROOT}/brain/main.py"
+BRAIN_PIDS="$(pgrep -f -- "${BRAIN_MATCH}" || true)"
 HEALTH_OK=0
 if [[ -n "${BRAIN_PIDS}" ]] && check_health; then
     HEALTH_OK=1
@@ -60,13 +61,13 @@ if [[ "${RESTART}" -eq 1 ]] && [[ "${HEALTH_OK}" -eq 1 ]]; then
     echo "[STATUS] --restart requested — stopping PID ${BRAIN_PIDS//$'\n'/, } and restarting now"
     kill ${BRAIN_PIDS} >/dev/null 2>&1 || true
     for _ in {1..10}; do
-        if ! pgrep -f "brain/main.py" >/dev/null 2>&1; then
+        if ! pgrep -f -- "${BRAIN_MATCH}" >/dev/null 2>&1; then
             break
         fi
         sleep 0.3
     done
-    if pgrep -f "brain/main.py" >/dev/null 2>&1; then
-        kill -9 $(pgrep -f "brain/main.py") >/dev/null 2>&1 || true
+    if pgrep -f -- "${BRAIN_MATCH}" >/dev/null 2>&1; then
+        kill -9 $(pgrep -f -- "${BRAIN_MATCH}") >/dev/null 2>&1 || true
         sleep 0.3
     fi
     HEALTH_OK=0

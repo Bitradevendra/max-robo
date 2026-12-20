@@ -54,21 +54,21 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
     ],
   },
 
-  // 2. Clean Digital Clock Screen (Classic white & black, no extra face clutter)
+  // 2. Digital Clock Studio (All 8 Digital + Telemetry Clock Faces)
   {
     manifest: {
       id: "widget-clock-01",
-      name: "Clock",
+      name: "Digital Clock",
       version: "1.0.0",
       author: "Lobo Official",
       iconId: 1,
-      refreshIntervalMs: 1000,
+      refreshIntervalMs: 33,
       requiresAgenticMode: false,
     },
     state: {
       timeStr: { type: "string", initialValue: "14:45", persistToSd: false },
       dateStr: { type: "string", initialValue: "WED NOV 25", persistToSd: false },
-      clockLabel: { type: "string", initialValue: "LOCAL TIME", persistToSd: false },
+      clockLabel: { type: "string", initialValue: "PHOSPHOR GRID", persistToSd: false },
     },
     ui: {
       type: "Container",
@@ -76,7 +76,7 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
       y: 0,
       w: 160,
       h: 128,
-      backgroundColor: "#FFFFFF",
+      backgroundColor: "#040608",
       borderRadius: 0,
       children: [
         {
@@ -87,7 +87,7 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
           h: 14,
           text: "{{clockLabel}}",
           fontSize: "sm",
-          color: "#71717A",
+          color: "#40F9D2",
           align: "center",
         },
         {
@@ -98,7 +98,7 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
           h: 42,
           text: "{{timeStr}}",
           fontSize: "xl",
-          color: "#111111",
+          color: "#FFFFFF",
           align: "center",
         },
         {
@@ -107,7 +107,7 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
           y: 82,
           w: 104,
           h: 1,
-          backgroundColor: "#E4E4E7",
+          backgroundColor: "#10211F",
           borderRadius: 0,
         },
         {
@@ -118,7 +118,76 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
           h: 18,
           text: "{{dateStr}}",
           fontSize: "sm",
-          color: "#3F3F46",
+          color: "#FF6B4A",
+          align: "center",
+        },
+      ],
+    },
+    triggers: [
+      {
+        event: "ON_TOUCH_TAP",
+        actions: [
+          { type: "PLAY_SOUND", soundId: "TICK", frequencyHz: 1100, durationMs: 80 },
+        ],
+      },
+    ],
+  },
+
+  // 2b. Minimalist Analog Clock Studio (Orbita, Kinetic Drum, Horizon, Chromatic, Squircle)
+  {
+    manifest: {
+      id: "widget-analog-clock-01",
+      name: "Analog Watch",
+      version: "1.0.0",
+      author: "Lobo Official",
+      iconId: 1,
+      refreshIntervalMs: 33,
+      requiresAgenticMode: false,
+    },
+    state: {
+      timeStr: { type: "string", initialValue: "14:45", persistToSd: false },
+      dateStr: { type: "string", initialValue: "ORBITA", persistToSd: false },
+    },
+    ui: {
+      type: "Container",
+      x: 0,
+      y: 0,
+      w: 160,
+      h: 128,
+      backgroundColor: "#07080B",
+      borderRadius: 0,
+      children: [
+        {
+          type: "Text",
+          x: 10,
+          y: 12,
+          w: 140,
+          h: 14,
+          text: "ANALOG STUDIO",
+          fontSize: "sm",
+          color: "#FF6B2B",
+          align: "center",
+        },
+        {
+          type: "Text",
+          x: 10,
+          y: 44,
+          w: 140,
+          h: 36,
+          text: "{{timeStr}}",
+          fontSize: "xl",
+          color: "#F3EFE6",
+          align: "center",
+        },
+        {
+          type: "Text",
+          x: 10,
+          y: 94,
+          w: 140,
+          h: 16,
+          text: "{{dateStr}}",
+          fontSize: "sm",
+          color: "#8C95A6",
           align: "center",
         },
       ],
@@ -433,7 +502,7 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
     ],
   },
 
-  // 6. Hydration Tracker (Clean cup tracker screen)
+  // 6. Hydration Wave Studio (Live 1D shallow-water spring simulation)
   {
     manifest: {
       id: "widget-hydration-02",
@@ -441,12 +510,12 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
       version: "1.0.0",
       author: "Lobo Official",
       iconId: 2,
-      refreshIntervalMs: 500,
+      refreshIntervalMs: 33,
       requiresAgenticMode: false,
     },
     state: {
       cupsDrank: { type: "int32", initialValue: 4, persistToSd: true },
-      goalCups: { type: "int32", initialValue: 8, persistToSd: true },
+      goalCups: { type: "int32", initialValue: 12, persistToSd: true },
     },
     ui: {
       type: "Container",
@@ -454,7 +523,7 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
       y: 0,
       w: 160,
       h: 128,
-      backgroundColor: "#FFFFFF",
+      backgroundColor: "#030812",
       borderRadius: 0,
       children: [
         {
@@ -463,9 +532,9 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
           y: 10,
           w: 144,
           h: 18,
-          text: "HYDRATION",
+          text: "HYDRATION WAVE",
           fontSize: "sm",
-          color: "#52525B",
+          color: "#8BB8D6",
           align: "center",
         },
         {
@@ -474,9 +543,9 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
           y: 36,
           w: 144,
           h: 32,
-          text: "{{cupsDrank}} / 8 Cups",
+          text: "{{cupsDrank}} / {{goalCups}} Cups",
           fontSize: "lg",
-          color: "#111111",
+          color: "#FFFFFF",
           align: "center",
         },
         {
@@ -487,9 +556,9 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
           h: 14,
           valueBinding: "cupsDrank",
           min: 0,
-          max: 8,
-          fgColor: "#111111",
-          bgColor: "#E4E4E7",
+          max: 12,
+          fgColor: "#00F2FE",
+          bgColor: "#071426",
           orientation: "horizontal",
         },
         {
@@ -498,9 +567,9 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
           y: 102,
           w: 144,
           h: 16,
-          text: "Tap to add +1 cup",
+          text: "Tap to add +250 ml",
           fontSize: "sm",
-          color: "#71717A",
+          color: "#38F9D7",
           align: "center",
         },
       ],
@@ -514,5 +583,204 @@ export const BUILTIN_WIDGETS: WidgetPackage[] = [
         ],
       },
     ],
+  },
+
+  // 7. Aether Quote Studio (Ambient Silk/Orbital/Zen/Ember Quote Playlist)
+  {
+    manifest: {
+      id: "widget-quote-05",
+      name: "Aether Quotes",
+      version: "1.0.0",
+      author: "Lobo Official",
+      iconId: 5,
+      refreshIntervalMs: 33,
+      requiresAgenticMode: false,
+    },
+    state: {
+      quoteText: { type: "string", initialValue: "Quiet minds hear the signals others miss.", persistToSd: true },
+      quoteAuthor: { type: "string", initialValue: "Aether Companion", persistToSd: true },
+      quoteTag: { type: "string", initialValue: "MIND * CALM", persistToSd: true },
+    },
+    ui: {
+      type: "Container",
+      x: 0,
+      y: 0,
+      w: 160,
+      h: 128,
+      backgroundColor: "#08070A",
+      borderRadius: 0,
+      children: [
+        {
+          type: "Text",
+          x: 10,
+          y: 8,
+          w: 140,
+          h: 14,
+          text: "{{quoteTag}}",
+          fontSize: "sm",
+          color: "#F5B873",
+          align: "left",
+        },
+        {
+          type: "Text",
+          x: 8,
+          y: 34,
+          w: 144,
+          h: 52,
+          text: "{{quoteText}}",
+          fontSize: "sm",
+          color: "#F3F4F6",
+          align: "center",
+        },
+        {
+          type: "Text",
+          x: 10,
+          y: 98,
+          w: 140,
+          h: 14,
+          text: "{{quoteAuthor}}",
+          fontSize: "sm",
+          color: "#D8E6F2",
+          align: "center",
+        },
+      ],
+    },
+    triggers: [
+      {
+        event: "ON_TOUCH_TAP",
+        actions: [
+          { type: "PLAY_SOUND", soundId: "CHIRP", frequencyHz: 1200, durationMs: 120 },
+        ],
+      },
+    ],
+  },
+
+  // 8. Aether Ferro-Kinetic Hardware Chamber (Live GPU Ferrofluid + Thermal + RAM Matrix)
+  {
+    manifest: {
+      id: "widget-aether-ferro-06",
+      name: "Aether Ferro",
+      version: "1.0.0",
+      author: "Lobo Official",
+      iconId: 4,
+      refreshIntervalMs: 33,
+      requiresAgenticMode: true,
+    },
+    state: {
+      gpuPercent: { type: "int32", initialValue: 42, persistToSd: false },
+      ramPercent: { type: "int32", initialValue: 58, persistToSd: false },
+      tempC: { type: "int32", initialValue: 64, persistToSd: false },
+    },
+    ui: {
+      type: "Container",
+      x: 0,
+      y: 0,
+      w: 160,
+      h: 128,
+      backgroundColor: "#06080E",
+      borderRadius: 0,
+      children: [
+        {
+          type: "Text",
+          x: 8,
+          y: 8,
+          w: 144,
+          h: 14,
+          text: "AETHER // FERRO",
+          fontSize: "sm",
+          color: "#00E5FF",
+          align: "left",
+        },
+        {
+          type: "Text",
+          x: 8,
+          y: 38,
+          w: 144,
+          h: 24,
+          text: "GPU {{gpuPercent}}% • {{tempC}}C",
+          fontSize: "md",
+          color: "#F8FAFC",
+          align: "center",
+        },
+        {
+          type: "ProgressBar",
+          x: 14,
+          y: 86,
+          w: 132,
+          h: 10,
+          valueBinding: "ramPercent",
+          min: 0,
+          max: 100,
+          fgColor: "#00E5FF",
+          bgColor: "#0C1220",
+          orientation: "horizontal",
+        },
+      ],
+    },
+    triggers: [],
+  },
+
+  // 9. BMW M Apex System Telemetry (Live CPU/GPU Wing Tachometers + M-Hex RAM Core)
+  {
+    manifest: {
+      id: "widget-m-apex-07",
+      name: "M-Apex Monitor",
+      version: "1.0.0",
+      author: "Lobo Official",
+      iconId: 4,
+      refreshIntervalMs: 33,
+      requiresAgenticMode: true,
+    },
+    state: {
+      cpuPercent: { type: "int32", initialValue: 38, persistToSd: false },
+      ramPercent: { type: "int32", initialValue: 62, persistToSd: false },
+      gpuPercent: { type: "int32", initialValue: 44, persistToSd: false },
+    },
+    ui: {
+      type: "Container",
+      x: 0,
+      y: 0,
+      w: 160,
+      h: 128,
+      backgroundColor: "#07090F",
+      borderRadius: 0,
+      children: [
+        {
+          type: "Text",
+          x: 8,
+          y: 8,
+          w: 144,
+          h: 14,
+          text: "M-APEX TELEMETRY",
+          fontSize: "sm",
+          color: "#00A8E8",
+          align: "center",
+        },
+        {
+          type: "Text",
+          x: 8,
+          y: 44,
+          w: 144,
+          h: 24,
+          text: "RAM {{ramPercent}}%",
+          fontSize: "lg",
+          color: "#FFFFFF",
+          align: "center",
+        },
+        {
+          type: "Sparkline",
+          x: 10,
+          y: 90,
+          w: 140,
+          h: 26,
+          dataBinding: "cpuPercent",
+          min: 0,
+          max: 100,
+          color: "#E7222E",
+          lineWidth: 2,
+        },
+      ],
+    },
+    triggers: [],
   },
 ];

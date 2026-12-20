@@ -51,32 +51,69 @@ def test_dual_http_server_serves_desktop_ui_and_simulator(tmp_path: Path) -> Non
         httpd.server_close()
 
 
-def test_desktop_ui_source_authorizes_in_consent_gate() -> None:
+def test_desktop_ui_unsigned_approval_rejected_and_signed_ear_accepted(monkeypatch) -> None:
+    import time
+
+    from brain.consent_gate import _PendingChallenge
+    from brain.pb_protocol import compute_touch_2fa_hmac
+
+    secret = b"a" * 32
+    monkeypatch.delenv("LOBO_ALLOW_UI_2FA", raising=False)
     gate = ConsentGate(
         timeout_ms=5000,
-        shared_secret=b"a" * 32,
+        shared_secret=secret,
     )
-    # Manually register pending challenge
-    from brain.consent_gate import _PendingChallenge
-    import time
     challenge_id = "test_challenge_desktop"
+    nonce = "nonce123"
     with gate._lock:
         gate._pending[challenge_id] = _PendingChallenge(
             challenge_id=challenge_id,
             action_title="Delete Test File",
             risk_tier=RiskTier.TIER_3_2FA_REQUIRED,
-            nonce="nonce123",
+            nonce=nonce,
             expires_mono=time.monotonic() + 10.0,
         )
 
-    # Approve with source="desktop_ui" without HMAC
-    ok, reason = gate.submit_touch_response(
+    # 1. Unsigned UI approval MUST be rejected when device secret is configured
+    ok_unsigned, reason_unsigned = gate.submit_touch_response(
         challenge_id=challenge_id,
         decision="APPROVED_RIGHT_TOUCH",
         source="desktop_ui",
     )
-    assert ok is True
-    assert "APPROVED_RIGHT_TOUCH" in reason
+    assert ok_unsigned is False
+    assert "hardware-signed" in reason_unsigned.lower() or "unsigned" in reason_unsigned.lower()
+
+    # 2. Hardware-signed ear touch MUST be accepted
+    ts_ms = int(time.time() * 1000)
+    sig = compute_touch_2fa_hmac(secret, challenge_id, nonce, "APPROVED_RIGHT_TOUCH", ts_ms)
+    ok_signed, reason_signed = gate.submit_touch_response(
+        challenge_id=challenge_id,
+        decision="APPROVED_RIGHT_TOUCH",
+        touch_timestamp_ms=ts_ms,
+        signature_hex=sig,
+        source="esp32_pb",
+    )
+    assert ok_signed is True
+    assert "APPROVED_RIGHT_TOUCH" in reason_signed
+
+    # 3. Explicit LOBO_ALLOW_UI_2FA=1 opt-in permits unsigned UI approval
+    monkeypatch.setenv("LOBO_ALLOW_UI_2FA", "1")
+    cid2 = "test_challenge_desktop_optin"
+    with gate._lock:
+        gate._pending[cid2] = _PendingChallenge(
+            challenge_id=cid2,
+            action_title="Delete Test File",
+            risk_tier=RiskTier.TIER_3_2FA_REQUIRED,
+            nonce="nonce456",
+            expires_mono=time.monotonic() + 10.0,
+        )
+    ok_optin, reason_optin = gate.submit_touch_response(
+        challenge_id=cid2,
+        decision="APPROVED_RIGHT_TOUCH",
+        source="desktop_ui",
+    )
+    assert ok_optin is True
+    assert "APPROVED_RIGHT_TOUCH" in reason_optin
 
 
 def test_app_window_test_only_mode() -> None:

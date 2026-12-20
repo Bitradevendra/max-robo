@@ -90,6 +90,7 @@ class LoboMobileService : Service(), TextToSpeech.OnInitListener {
     @Volatile private var running = false
 
     private val esp32Sessions = ConcurrentHashMap<WebSocket, Esp32Session>()
+    private val pending2FaChallenges = ConcurrentHashMap<String, String>()
     private var seqOut = 1
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady = false
@@ -192,7 +193,8 @@ class LoboMobileService : Service(), TextToSpeech.OnInitListener {
         if (!ttsReady) return
         val cfg = LittleHermesRouter.loadConfig(this)
         val loc = when (cfg.language.lowercase(Locale.ROOT)) {
-            "hi" -> Locale("hi", "IN")
+            "hi", "hi-in" -> Locale("hi", "IN")
+            "te", "te-in" -> Locale("te", "IN")
             "en-gb" -> Locale.UK
             "ja" -> Locale.JAPAN
             "cmn" -> Locale.SIMPLIFIED_CHINESE
@@ -215,6 +217,7 @@ class LoboMobileService : Service(), TextToSpeech.OnInitListener {
             Triple("en-us", "English (US)", Locale.US),
             Triple("en-gb", "English (UK)", Locale.UK),
             Triple("hi", "Hindi", Locale("hi", "IN")),
+            Triple("te-IN", "Telugu", Locale("te", "IN")),
             Triple("ja", "Japanese", Locale.JAPAN),
             Triple("cmn", "Mandarin Chinese", Locale.SIMPLIFIED_CHINESE),
             Triple("es", "Spanish", Locale("es", "ES")),
@@ -382,7 +385,8 @@ class LoboMobileService : Service(), TextToSpeech.OnInitListener {
 
             val cfg = LittleHermesRouter.loadConfig(this)
             val langTag = when (cfg.language.lowercase(Locale.ROOT)) {
-                "hi" -> "hi-IN"
+                "hi", "hi-in" -> "hi-IN"
+                "te", "te-in" -> "te-IN"
                 "en-gb" -> "en-GB"
                 "ja" -> "ja-JP"
                 "cmn" -> "zh-CN"
@@ -426,7 +430,35 @@ class LoboMobileService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    fun register2FaChallenge(challengeId: String, nonce: String) {
+        if (challengeId.isNotBlank() && nonce.isNotBlank()) {
+            pending2FaChallenges[challengeId] = nonce
+        }
+    }
+
+    fun send2FaChallenge(challenge: Map<String, Any?>) {
+        val cid = challenge["challengeId"]?.toString() ?: ""
+        val nonce = challenge["nonce"]?.toString() ?: ""
+        if (cid.isBlank() || nonce.isBlank()) {
+            Log.w(TAG, "Refusing to send 2FA challenge without challengeId/nonce")
+            return
+        }
+        register2FaChallenge(cid, nonce)
+        for (session in esp32Sessions.values) {
+            try {
+                session.conn.send(
+                    PbProtocol.encodeControlFrame(
+                        PbProtocol.FrameType.TOUCH_2FA_CHALLENGE,
+                        challenge,
+                        seqId = ++seqOut,
+                    )
+                )
+            } catch (_: Exception) {}
+        }
+    }
+
     fun submit2FaDecision(challengeId: String, decision: String) {
+        pending2FaChallenges.remove(challengeId)
         val approved = decision.uppercase(Locale.ROOT).startsWith("APPROVED")
         emitUiEvent(JSONObject()
             .put("type", "touch_2fa_resolved")
@@ -601,10 +633,17 @@ class LoboMobileService : Service(), TextToSpeech.OnInitListener {
                     val dec = map["decision"]?.toString() ?: ""
                     val ts = (map["touchTimestampMs"] as? Number)?.toLong() ?: 0L
                     val sig = map["signatureHex"]?.toString() ?: ""
+                    val nonce = pending2FaChallenges[cid]
+                    if (cid.isBlank() || nonce.isNullOrBlank()) {
+                        Log.w(TAG, "Rejected 2FA response for unknown/missing-nonce challengeId=$cid")
+                        return
+                    }
                     val cfg = LittleHermesRouter.loadConfig(this@LoboMobileService)
                     val secret = PbProtocol.parseSecretKey(cfg.hmacSecret)
-                    if (PbProtocol.verifyTouch2FaHmac(secret, cid, "", dec, ts, sig)) {
+                    if (secret.isNotEmpty() && PbProtocol.verifyTouch2FaHmac(secret, cid, nonce, dec, ts, sig)) {
                         submit2FaDecision(cid, dec)
+                    } else {
+                        Log.w(TAG, "Rejected 2FA response with invalid HMAC or unconfigured secret for challengeId=$cid")
                     }
                 }
 

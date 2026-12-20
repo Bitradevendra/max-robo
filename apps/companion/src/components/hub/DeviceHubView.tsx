@@ -19,12 +19,23 @@ import {
   X,
   Smile,
 } from "lucide-react";
+import {
+  LANGUAGE_OPTIONS,
+  readReminderPreferences,
+  requestReplayOnboardingTour,
+  useI18n,
+  writeReminderPreferences,
+  type ReminderPreferences,
+  type SupportedLanguage,
+} from "../../i18n.js";
 import { usePetBotStore } from "../../store/usePetBotStore.js";
 import { VirtualPetDeviceFrame } from "../simulator/VirtualPetDeviceFrame.js";
 import { RobotTftScreen } from "../simulator/RobotTftScreen.js";
 import { webAudioSynth } from "../../services/web-audio-synth.js";
 import { FirmwareUpdateModal } from "./FirmwareUpdateModal.js";
 import { HardwareAndMobilePanels } from "./HardwareAndMobilePanels.js";
+import { WidgetStudioPanel } from "./WidgetStudioPanel.js";
+import { mobilePartnerBridge } from "../../mobile-harness/index.js";
 import { RobotMode } from "@petbot/protocol";
 import type { WidgetPackage, EmotionType } from "@petbot/widget-schema";
 
@@ -67,7 +78,10 @@ export const DeviceHubView: React.FC = () => {
     addHabit,
     removeHabit,
     syncNotesAndHabits,
+    desktopHarnessConnected,
   } = usePetBotStore();
+  const { language, setLanguage, t } = useI18n();
+  const isDesktopMode = !mobilePartnerBridge.isNative();
 
   const [section, setSection] = useState<HomeSection>("SCREENS");
   const [showExpressions, setShowExpressions] = useState(false);
@@ -76,6 +90,7 @@ export const DeviceHubView: React.FC = () => {
   const [isSyncing, setIsSyncing] = useState(false);
   const [isOtaModalOpen, setIsOtaModalOpen] = useState(false);
   const [otaFirmwareOverride, setOtaFirmwareOverride] = useState<string | null>(null);
+  const [reminderPrefs, setReminderPrefs] = useState<ReminderPreferences>(() => readReminderPreferences());
   const robotFirmwareVersion = otaFirmwareOverride ?? liveRobotFirmwareVersion ?? "v2.0.0";
 
   const activeWidget =
@@ -85,6 +100,13 @@ export const DeviceHubView: React.FC = () => {
   const isPreviewMode = connectionState === "OFFLINE_SIMULATOR";
   const isAgenticMode =
     (isHardwareConnected || isPreviewMode) && telemetry.mode === RobotMode.AGENTIC_CONNECTED;
+  const operatingModeLabel = !isHardwareConnected && !isPreviewMode
+    ? t("hub.modeOffline")
+    : isAgenticMode
+      ? isPreviewMode
+        ? t("hub.modePreview")
+        : t("hub.modeConnected")
+      : t("hub.modeStandalone");
   const completedHabitsCount = habits.filter((h) => h.completed).length;
 
   const showToast = (msg: string) => {
@@ -134,7 +156,9 @@ export const DeviceHubView: React.FC = () => {
       showToast(
         isHardwareConnected || isPreviewMode
           ? "Notes & habits synced to Lobo"
-          : "Saved on phone (connect Lobo to sync)"
+          : isDesktopMode
+            ? "Saved locally on desktop (connect Lobo to sync)"
+            : "Saved on phone (connect Lobo to sync)"
       );
     } finally {
       setIsSyncing(false);
@@ -173,30 +197,22 @@ export const DeviceHubView: React.FC = () => {
           </div>
 
           <div className="md:col-span-7 flex flex-col space-y-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <div className="text-[11px] font-medium text-zinc-500">Active Display</div>
-                <h1 className="text-xl font-semibold text-zinc-950 tracking-tight">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-zinc-600">{t("hub.activeDisplay")}</div>
+                <h1 className="text-xl font-semibold text-zinc-950 tracking-tight truncate">
                   {activeWidget.manifest.name}
                 </h1>
               </div>
 
-              {/* Operating Mode Switch */}
+              {/* Operating Mode Switch — accessible name includes visible label text */}
               <button
                 type="button"
                 onClick={() => void handleToggleMode()}
-                aria-label="Toggle operating mode"
-                className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-zinc-50 border border-zinc-200 text-xs font-medium text-zinc-900"
+                aria-label={`${operatingModeLabel} (${t("hub.toggleOperatingMode")})`}
+                className="flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-zinc-50 border border-zinc-200 text-xs font-medium text-zinc-900 outline-none focus-visible:ring-2 focus-visible:ring-zinc-950"
               >
-                <span>
-                  {!isHardwareConnected && !isPreviewMode
-                    ? "Offline"
-                    : isAgenticMode
-                      ? isPreviewMode
-                        ? "Preview"
-                        : "Connected"
-                      : "Standalone"}
-                </span>
+                <span>{operatingModeLabel}</span>
                 <span
                   className={`inline-flex h-4 w-8 items-center rounded-full p-0.5 transition-colors ${
                     isAgenticMode ? "bg-zinc-950" : "bg-zinc-300"
@@ -219,7 +235,7 @@ export const DeviceHubView: React.FC = () => {
                 className="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-medium transition-colors"
               >
                 <Heart className="w-3.5 h-3.5" strokeWidth={1.75} />
-                <span>Pet Lobo</span>
+                <span>{t("hub.petLobo")}</span>
               </button>
 
               {isFaceWidget ? (
@@ -233,7 +249,7 @@ export const DeviceHubView: React.FC = () => {
                   }`}
                 >
                   <Smile className="w-3.5 h-3.5" />
-                  <span>Expression: {previewEmotion}</span>
+                  <span>{t("hub.expression")}: {previewEmotion}</span>
                 </button>
               ) : (
                 <button
@@ -242,11 +258,22 @@ export const DeviceHubView: React.FC = () => {
                   className="flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-white border border-zinc-300 hover:border-zinc-950 text-xs font-medium text-zinc-800 transition-colors"
                 >
                   <Smile className="w-3.5 h-3.5" />
-                  <span>Show Face</span>
+                  <span>{t("hub.showFace")}</span>
                 </button>
               )}
 
-              <div className="flex items-center gap-2 ml-auto text-[11px] font-mono text-zinc-600">
+              <div className="flex flex-wrap items-center gap-2 ml-auto text-[11px] font-mono text-zinc-600">
+                {desktopHarnessConnected && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("PRO")}
+                    className="inline-flex items-center space-x-1 px-2 py-1 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-sans font-medium hover:bg-emerald-100 transition-colors"
+                    title="Open Voice & Desktop Hermes Agent"
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                    <span>PC Linked</span>
+                  </button>
+                )}
                 <span className="inline-flex items-center space-x-1 px-2 py-1 rounded bg-zinc-100">
                   {telemetry.isCharging ? (
                     <BatteryCharging className="w-3 h-3 text-emerald-700" />
@@ -304,10 +331,10 @@ export const DeviceHubView: React.FC = () => {
       <div className="flex items-center gap-1 p-1 bg-white border border-zinc-200 rounded-xl overflow-x-auto">
         {(
           [
-            { id: "SCREENS", label: `Screens (${installedWidgets.length})` },
-            { id: "HABITS", label: `Habits (${completedHabitsCount}/${habits.length})` },
-            { id: "NOTES", label: "Notes" },
-            { id: "SETTINGS", label: "Settings" },
+            { id: "SCREENS", label: `${t("hub.sectionScreens")} (${installedWidgets.length})` },
+            { id: "HABITS", label: `${t("hub.sectionHabits")} (${completedHabitsCount}/${habits.length})` },
+            { id: "NOTES", label: t("hub.sectionNotes") },
+            { id: "SETTINGS", label: t("hub.sectionSettings") },
           ] as const
         ).map((tab) => {
           const active = section === tab.id;
@@ -330,7 +357,8 @@ export const DeviceHubView: React.FC = () => {
 
       {/* Section Content */}
       {section === "SCREENS" && (
-        <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="space-y-4">
+          <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
           {installedWidgets.map((widget, idx) => {
             const isActive = widget.manifest.id === activeWidgetId;
             return (
@@ -379,8 +407,9 @@ export const DeviceHubView: React.FC = () => {
                       type="button"
                       onClick={() => idx > 0 && reorderWidgets(idx, idx - 1)}
                       disabled={idx === 0}
-                      className="p-1 rounded text-zinc-500 hover:text-zinc-950 disabled:opacity-30"
-                      title="Move earlier"
+                      aria-label={t("hub.moveEarlier")}
+                      className="p-1 rounded text-zinc-600 hover:text-zinc-950 disabled:opacity-30"
+                      title={t("hub.moveEarlier")}
                     >
                       <ArrowLeft className="w-3 h-3" />
                     </button>
@@ -390,8 +419,9 @@ export const DeviceHubView: React.FC = () => {
                         idx < installedWidgets.length - 1 && reorderWidgets(idx, idx + 1)
                       }
                       disabled={idx === installedWidgets.length - 1}
-                      className="p-1 rounded text-zinc-500 hover:text-zinc-950 disabled:opacity-30"
-                      title="Move later"
+                      aria-label={t("hub.moveLater")}
+                      className="p-1 rounded text-zinc-600 hover:text-zinc-950 disabled:opacity-30"
+                      title={t("hub.moveLater")}
                     >
                       <ArrowRight className="w-3 h-3" />
                     </button>
@@ -402,8 +432,9 @@ export const DeviceHubView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => void setActiveWidget(widget.manifest.id)}
+                        aria-label={t("hub.showOnLobo")}
                         className="p-1 rounded bg-zinc-950 text-white"
-                        title="Show on Lobo"
+                        title={t("hub.showOnLobo")}
                       >
                         <Play className="w-3 h-3" />
                       </button>
@@ -411,8 +442,9 @@ export const DeviceHubView: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => handleEditInStudio(widget)}
+                      aria-label={t("hub.editInStudio")}
                       className="p-1 rounded text-zinc-600 hover:text-zinc-950"
-                      title="Edit in Studio"
+                      title={t("hub.editInStudio")}
                     >
                       <Pencil className="w-3 h-3" />
                     </button>
@@ -420,8 +452,9 @@ export const DeviceHubView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => removeWidget(widget.manifest.id)}
-                        className="p-1 rounded text-zinc-500 hover:text-red-700"
-                        title="Remove screen"
+                        aria-label={t("hub.removeScreen")}
+                        className="p-1 rounded text-zinc-600 hover:text-red-700"
+                        title={t("hub.removeScreen")}
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
@@ -431,7 +464,9 @@ export const DeviceHubView: React.FC = () => {
               </div>
             );
           })}
-        </section>
+          </section>
+          <WidgetStudioPanel />
+        </div>
       )}
 
       {section === "HABITS" && (
@@ -553,14 +588,129 @@ export const DeviceHubView: React.FC = () => {
         <div className="space-y-4">
           <HardwareAndMobilePanels showToast={showToast} />
 
-          <section className="p-4 rounded-2xl bg-white border border-zinc-200 flex items-center justify-between gap-3">
+          {/* Interface Language & Replayable Onboarding Tour */}
+          <section className="p-4 rounded-2xl bg-white border border-zinc-200 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-xs font-semibold text-zinc-950">{t("settings.languageTitle")}</h2>
+                <p className="text-[11px] text-zinc-600">{t("settings.languageDesc")}</p>
+              </div>
+              <div className="flex items-center gap-1 p-1 rounded-lg bg-zinc-100 border border-zinc-200">
+                {LANGUAGE_OPTIONS.map((opt) => {
+                  const active = language === opt.code;
+                  return (
+                    <button
+                      key={opt.code}
+                      type="button"
+                      onClick={() => {
+                        setLanguage(opt.code as SupportedLanguage);
+                        showToast(opt.nativeLabel);
+                      }}
+                      aria-pressed={active}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors outline-none focus-visible:ring-2 focus-visible:ring-zinc-950 ${
+                        active
+                          ? "bg-zinc-950 text-white"
+                          : "text-zinc-700 hover:text-zinc-950"
+                      }`}
+                    >
+                      {opt.nativeLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold text-zinc-950">{t("settings.tourTitle")}</div>
+                <p className="text-[11px] text-zinc-600">{t("settings.tourDesc")}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => requestReplayOnboardingTour()}
+                className="px-3.5 py-2 rounded-xl bg-white hover:bg-zinc-50 border border-zinc-300 text-xs font-semibold text-zinc-950 shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-zinc-950"
+              >
+                {t("header.replayTour")}
+              </button>
+            </div>
+          </section>
+
+          {/* Reminder Preferences */}
+          <section className="p-4 rounded-2xl bg-white border border-zinc-200 space-y-3">
+            <h2 className="text-xs font-semibold text-zinc-950">{t("reminders.title")}</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] font-medium text-zinc-700">
+                  {t("reminders.intervalLabel")}
+                </span>
+                <input
+                  type="number"
+                  min={5}
+                  max={180}
+                  step={5}
+                  value={reminderPrefs.intervalMinutes}
+                  onChange={(e) =>
+                    setReminderPrefs((prev) => ({
+                      ...prev,
+                      intervalMinutes: Number(e.target.value) || 45,
+                    }))
+                  }
+                  className="px-3 py-2 rounded-lg bg-zinc-50 border border-zinc-300 text-xs font-mono text-zinc-950 outline-none focus-visible:ring-2 focus-visible:ring-zinc-950"
+                />
+              </label>
+              <div className="flex flex-col justify-center gap-2">
+                <label className="flex items-center gap-2 cursor-pointer text-zinc-800">
+                  <input
+                    type="checkbox"
+                    checked={reminderPrefs.breakRemindersEnabled}
+                    onChange={(e) =>
+                      setReminderPrefs((prev) => ({
+                        ...prev,
+                        breakRemindersEnabled: e.target.checked,
+                      }))
+                    }
+                    className="accent-zinc-950"
+                  />
+                  <span>{t("reminders.breakToggle")}</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer text-zinc-800">
+                  <input
+                    type="checkbox"
+                    checked={reminderPrefs.notificationSummaryEnabled}
+                    onChange={(e) =>
+                      setReminderPrefs((prev) => ({
+                        ...prev,
+                        notificationSummaryEnabled: e.target.checked,
+                      }))
+                    }
+                    className="accent-zinc-950"
+                  />
+                  <span>{t("reminders.summaryToggle")}</span>
+                </label>
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  const saved = writeReminderPreferences(reminderPrefs);
+                  setReminderPrefs(saved);
+                  webAudioSynth.play("SUCCESS");
+                  showToast(t("reminders.saved"));
+                }}
+                className="px-3.5 py-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-semibold outline-none focus-visible:ring-2 focus-visible:ring-zinc-950"
+              >
+                {t("reminders.save")}
+              </button>
+            </div>
+          </section>
+
+          <section className="p-4 rounded-2xl bg-white border border-zinc-200 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center space-x-3">
               <Wifi className="w-4 h-4 text-zinc-800 shrink-0" />
               <div>
-                <div className="text-xs font-semibold text-zinc-950">Wi-Fi Network</div>
-                <p className="text-[11px] text-zinc-500">
-                  Push new Wi-Fi credentials to Lobo over Bluetooth
-                </p>
+                <div className="text-xs font-semibold text-zinc-950">{t("hub.wifiNetwork")}</div>
+                <p className="text-[11px] text-zinc-600">{t("hub.wifiDesc")}</p>
               </div>
             </div>
 
@@ -573,21 +723,21 @@ export const DeviceHubView: React.FC = () => {
               className="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 text-xs font-semibold text-white shrink-0"
             >
               <Wifi className="w-3.5 h-3.5" />
-              <span>Set Wi-Fi</span>
+              <span>{t("hub.setWifi")}</span>
             </button>
           </section>
 
-          <section className="p-4 rounded-2xl bg-white border border-zinc-200 flex items-center justify-between gap-3">
+          <section className="p-4 rounded-2xl bg-white border border-zinc-200 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center space-x-3">
               <Cpu className="w-4 h-4 text-zinc-800 shrink-0" />
               <div>
                 <div className="flex items-center space-x-2">
-                  <span className="text-xs font-semibold text-zinc-950">Device Firmware</span>
+                  <span className="text-xs font-semibold text-zinc-950">{t("hub.firmware")}</span>
                   <span className="px-2 py-0.5 rounded bg-zinc-100 text-zinc-800 text-[11px] font-mono">
                     {robotFirmwareVersion}
                   </span>
                 </div>
-                <p className="text-[11px] text-zinc-500">Signed over-the-air updates</p>
+                <p className="text-[11px] text-zinc-600">{t("hub.firmwareDesc")}</p>
               </div>
             </div>
 
@@ -600,7 +750,7 @@ export const DeviceHubView: React.FC = () => {
               className="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-zinc-50 border border-zinc-300 text-xs font-semibold text-zinc-950 shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Update</span>
+              <span>{t("hub.update")}</span>
             </button>
           </section>
         </div>

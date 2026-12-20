@@ -4,6 +4,7 @@
 #include "agentic/automation_host.h"
 #include "agentic/voice_streamer.h"
 #include "apps/builtin_pages.h"
+#include "apps/widget_studio_pages.h"
 #include "ui/ui_manager.h"
 #include "ui/expression_engine.h"
 #include "hal/audio_hal.h"
@@ -39,11 +40,21 @@ void PcTelemetryHudPage::onExit() {
 }
 
 void PcTelemetryHudPage::handleTouch(const TouchGestureEvent& evt) {
-    if (evt.gesture == petbot::hal::TouchGesture::SingleTap ||
-        evt.gesture == petbot::hal::TouchGesture::RightTap ||
-        evt.gesture == petbot::hal::TouchGesture::LeftTap ||
-        evt.gesture == petbot::hal::TouchGesture::DualTap ||
-        evt.gesture == petbot::hal::TouchGesture::SideTap) {
+    if (evt.gesture == petbot::hal::TouchGesture::RightTap ||
+        evt.gesture == petbot::hal::TouchGesture::DualTap) {
+        apps::WidgetStudioConfig cfg = apps::WidgetStudioConfigStore::instance().get();
+        cfg.telemetryStyle = static_cast<apps::TelemetryHudStyle>(
+            (static_cast<uint8_t>(cfg.telemetryStyle) + 1) % 3
+        );
+        apps::WidgetStudioConfigStore::instance().update(cfg);
+        hal::AudioHal::instance().playProceduralSound(hal::SoundId::Tick);
+    } else if (evt.gesture == petbot::hal::TouchGesture::LeftTap) {
+        apps::WidgetStudioConfig cfg = apps::WidgetStudioConfigStore::instance().get();
+        cfg.telemetryPaletteIdx = (cfg.telemetryPaletteIdx + 1) % 4;
+        apps::WidgetStudioConfigStore::instance().update(cfg);
+        hal::AudioHal::instance().playProceduralSound(hal::SoundId::Tick);
+    } else if (evt.gesture == petbot::hal::TouchGesture::SingleTap ||
+               evt.gesture == petbot::hal::TouchGesture::SideTap) {
         // Trigger media play/pause on connected PC via Desktop Harness RPC
         AgenticManager::instance().triggerMediaPlayPause();
     }
@@ -55,9 +66,14 @@ void PcTelemetryHudPage::update(uint32_t nowMs, float dt) {
 }
 
 void PcTelemetryHudPage::render(Canvas128x160& canvas) {
-    canvas.clear(colors::Black);
-
     const PcTelemetryData telem = AgenticManager::instance().getTelemetrySnapshot();
+    const apps::WidgetStudioConfig& cfg = apps::WidgetStudioConfigStore::instance().get();
+    if (cfg.telemetryStyle != apps::TelemetryHudStyle::Classic) {
+        apps::WidgetStudioRenderer::renderTelemetryStudio(canvas, millis(), telem);
+        return;
+    }
+
+    canvas.clear(colors::Black);
 
     // 1. Minimalist Monochrome Header Bar (160px landscape)
     canvas.fillRect(0, 0, 160, 16, Canvas128x160::colorRGB(18, 18, 18));
@@ -512,6 +528,13 @@ void AgenticManager::handleHarnessRpcReq(const uint8_t* payload, size_t len, uin
         const char* pageId = params["pageId"] | params["widgetId"] | "home";
         VoiceStreamer::instance().clearSavedWidgetReturn();
         const bool ok = ui::UIManager::instance().navigateToPage(pageId, true);
+        apps::WidgetStudioConfig cfg = apps::WidgetStudioConfigStore::instance().get();
+        bool cfgDirty = false;
+        if (params["clockStyle"].is<const char*>()) {
+            cfg.clockStyle = apps::WidgetStudioConfigStore::parseClockStyle(params["clockStyle"] | "phosphor");
+            cfg.digitalTimerMode = params["digitalTimerMode"] | false;
+            cfgDirty = true;
+        }
         if (params["clockMode"].is<const char*>() || params["clockMode"].is<int>()) {
             auto clockPage = std::static_pointer_cast<apps::ClockWeatherPage>(
                 ui::UIManager::instance().getPageById("clock")
@@ -524,6 +547,20 @@ void AgenticManager::handleHarnessRpcReq(const uint8_t* payload, size_t len, uin
                     clockPage->setClockMode(static_cast<uint8_t>(params["clockMode"].as<int>()));
                 }
             }
+            cfg = apps::WidgetStudioConfigStore::instance().get();
+        }
+        if (params["telemetryStyle"].is<const char*>()) {
+            cfg.telemetryStyle = apps::WidgetStudioConfigStore::parseTelemetryStyle(params["telemetryStyle"] | "m_apex");
+            cfgDirty = true;
+        } else if (std::strcmp(pageId, "widget-aether-ferro-06") == 0 || std::strcmp(pageId, "ferro") == 0 || std::strcmp(pageId, "aether_ferro") == 0) {
+            cfg.telemetryStyle = apps::TelemetryHudStyle::AetherFerro;
+            cfgDirty = true;
+        } else if (std::strcmp(pageId, "widget-m-apex-07") == 0 || std::strcmp(pageId, "m_apex") == 0) {
+            cfg.telemetryStyle = apps::TelemetryHudStyle::MApex;
+            cfgDirty = true;
+        }
+        if (cfgDirty) {
+            apps::WidgetStudioConfigStore::instance().update(cfg);
         }
         hal::AudioHal::instance().playProceduralSound(ok ? hal::SoundId::Chirp : hal::SoundId::Tick);
         Serial.printf("[AgenticManager] Navigated to widget page '%s' (ok=%s).\n", pageId, ok ? "YES" : "NO");
@@ -694,6 +731,27 @@ void AgenticManager::handleHarnessRpcReq(const uint8_t* payload, size_t len, uin
                 const char* modeStr = params["clockMode"] | "digital";
                 clockPage->setClockMode(std::strcmp(modeStr, "analog") == 0 ? 1 : 0);
             }
+            apps::WidgetStudioConfig cfg = apps::WidgetStudioConfigStore::instance().get();
+            bool cfgDirty = false;
+            if (params["clockStyle"].is<const char*>()) {
+                cfg.clockStyle = apps::WidgetStudioConfigStore::parseClockStyle(params["clockStyle"] | "phosphor");
+                cfgDirty = true;
+            }
+            if (params["clock24H"].is<bool>()) {
+                cfg.clock24H = params["clock24H"] | true;
+                cfgDirty = true;
+            }
+            if (params["digitalTimerMode"].is<bool>()) {
+                cfg.digitalTimerMode = params["digitalTimerMode"] | false;
+                cfgDirty = true;
+            }
+            if (params["analogPhysics"].is<const char*>()) {
+                cfg.analogPhysics = apps::WidgetStudioConfigStore::parseAnalogPhysics(params["analogPhysics"] | "silk");
+                cfgDirty = true;
+            }
+            if (cfgDirty) {
+                apps::WidgetStudioConfigStore::instance().update(cfg);
+            }
             if (params["temperatureC"].is<int>()) {
                 const int8_t temp = static_cast<int8_t>(params["temperatureC"].as<int>());
                 const uint8_t hum = static_cast<uint8_t>(params["humidityPct"] | 50);
@@ -821,19 +879,55 @@ void AgenticManager::handleHarnessRpcReq(const uint8_t* payload, size_t len, uin
         return;
     }
 
+    if (std::strcmp(method, "touch_2fa.dismiss") == 0 || std::strcmp(method, "touch_2fa_dismiss") == 0) {
+        const char* cid = params["challengeId"] | "";
+        const bool approved = params["approved"] | false;
+        Touch2FAManager::instance().dismissModal(cid, approved);
+        sendHarnessRpcResponse(callId, reqSeqId, true);
+        return;
+    }
+
     if (std::strcmp(method, "TASK_PROGRESS_HUD") == 0 || std::strcmp(method, "task_progress_hud") == 0) {
-        const char* title = params["title"] | params["taskName"] | params["stepDescription"] | "Mobile Task";
+        const char* title = params["title"] | params["taskName"] | params["stepDescription"] | "Working...";
         const int rawPct = params["progressPct"].is<int>() ? (params["progressPct"] | 0) : (params["progressPercent"] | 0);
         const int progressPct = std::max(0, std::min(100, rawPct));
-        char hudToast[96]{0};
-        if (progressPct > 0 && progressPct < 100) {
-            std::snprintf(hudToast, sizeof(hudToast), "%s (%d%%)", title, progressPct);
-        } else {
-            std::snprintf(hudToast, sizeof(hudToast), "%s", title);
+        const int rawItr = params["iteration"].is<int>() ? (params["iteration"] | 0) : (params["step"] | 0);
+        const uint8_t iteration = static_cast<uint8_t>(std::max(0, std::min(255, rawItr)));
+        const int rawMaxItr = params["maxIterations"] | 24;
+        const uint8_t maxIterations = static_cast<uint8_t>(std::max(1, std::min(255, rawMaxItr)));
+        const bool hasActiveFlag = params["active"].is<bool>();
+        const bool active = hasActiveFlag ? (params["active"] | false) : (progressPct < 100);
+        const bool shouldNavigate = params["navigate"] | false;
+        if (shouldNavigate && !Touch2FAManager::instance().isModalActive()) {
+            VoiceStreamer::instance().clearSavedWidgetReturn();
+            ui::UIManager::instance().navigateToPage("home", true);
         }
-        const int emoVal = std::clamp(params["emotion"] | static_cast<int>(EmotionId::Focused), 0, 7);
-        ui::ExpressionEngine::instance().setTemporaryEmotion(static_cast<EmotionId>(emoVal), 2200);
-        ui::UIManager::instance().showToast(hudToast, 2200);
+        const uint32_t holdMs = (!active && progressPct >= 100) ? 1000u : 60000u;
+        ui::UIManager::instance().setTaskProgressHud(
+            active,
+            static_cast<uint8_t>(progressPct),
+            iteration,
+            maxIterations,
+            title,
+            holdMs
+        );
+        if (!Touch2FAManager::instance().isModalActive()) {
+            const int emoVal = std::clamp(
+                params["emotion"] | static_cast<int>(active ? EmotionId::Focused : EmotionId::Happy),
+                0,
+                7
+            );
+            ui::ExpressionEngine::instance().setTemporaryEmotion(static_cast<EmotionId>(emoVal), active ? 10000 : 1800);
+        }
+        if (!hasActiveFlag) {
+            char hudToast[96]{0};
+            if (progressPct > 0 && progressPct < 100) {
+                std::snprintf(hudToast, sizeof(hudToast), "%s (%d%%)", title, progressPct);
+            } else {
+                std::snprintf(hudToast, sizeof(hudToast), "%s", title);
+            }
+            ui::UIManager::instance().showToast(hudToast, 2200);
+        }
         sendHarnessRpcResponse(callId, reqSeqId, true);
         return;
     }
@@ -924,9 +1018,154 @@ void AgenticManager::handleHarnessRpcReq(const uint8_t* payload, size_t len, uin
     }
 
     if (std::strcmp(method, "ota.set_pubkey") == 0) {
+#ifndef PETBOT_ALLOW_DEV_OTA_KEY_OVERRIDE
+        sendHarnessRpcResponse(callId, reqSeqId, false, "OTA trust anchor is pinned; runtime override disabled");
+#else
         const char* pubHex = params["publicKeyHex"] | params["pubKeyHex"] | "";
         const bool ok = OtaUpdater::instance().setTrustedPublicKeyHex(pubHex);
         sendHarnessRpcResponse(callId, reqSeqId, ok, ok ? nullptr : "Invalid Ed25519 public key hex");
+#endif
+        return;
+    }
+
+    if (std::strcmp(method, "widget_config") == 0 || std::strcmp(method, "widget.setStyle") == 0) {
+        apps::WidgetStudioConfig cfg = apps::WidgetStudioConfigStore::instance().get();
+        if (params["clockStyle"].is<const char*>()) {
+            cfg.clockStyle = apps::WidgetStudioConfigStore::parseClockStyle(params["clockStyle"] | "phosphor");
+        }
+        if (params["clock24H"].is<bool>()) cfg.clock24H = params["clock24H"] | true;
+        if (params["digitalTimerMode"].is<bool>()) cfg.digitalTimerMode = params["digitalTimerMode"] | false;
+        if (params["analogPhysics"].is<const char*>()) {
+            cfg.analogPhysics = apps::WidgetStudioConfigStore::parseAnalogPhysics(params["analogPhysics"] | "silk");
+        }
+        if (params["focusStyle"].is<const char*>()) {
+            cfg.focusStyle = apps::WidgetStudioConfigStore::parseFocusStyle(params["focusStyle"] | "chrono");
+        }
+        if (params["focusTheme"].is<const char*>()) {
+            cfg.focusTheme = apps::WidgetStudioConfigStore::parseFocusTheme(params["focusTheme"] | "stealth");
+        }
+        if (params["focusMotion"].is<const char*>()) {
+            const char* fm = params["focusMotion"] | "smooth";
+            cfg.focusQuartz1Hz = (std::strcmp(fm, "quartz") == 0);
+        }
+        if (params["quoteAnim"].is<const char*>()) {
+            cfg.quoteAnim = apps::WidgetStudioConfigStore::parseQuoteAnim(params["quoteAnim"] | "aether");
+        }
+        if (params["quotePalette"].is<const char*>()) {
+            cfg.quotePalette = apps::WidgetStudioConfigStore::parseQuotePalette(params["quotePalette"] | "amber");
+        }
+        if (params["quoteCycleSec"].is<int>()) {
+            cfg.quoteCycleSec = static_cast<uint16_t>(std::clamp(params["quoteCycleSec"].as<int>(), 0, 300));
+        }
+        if (params["telemetryStyle"].is<const char*>()) {
+            cfg.telemetryStyle = apps::WidgetStudioConfigStore::parseTelemetryStyle(params["telemetryStyle"] | "m_apex");
+        }
+        if (params["telemetryPalette"].is<const char*>()) {
+            cfg.telemetryPaletteIdx = apps::WidgetStudioConfigStore::parseTelemetryPalette(params["telemetryPalette"] | "m_carbon");
+        }
+        apps::WidgetStudioConfigStore::instance().update(cfg);
+
+        const char* navPage = params["navigatePage"] | params["pageId"] | "";
+        if (navPage[0] != '\0') {
+            VoiceStreamer::instance().clearSavedWidgetReturn();
+            ui::UIManager::instance().navigateToPage(navPage, true);
+        }
+        hal::AudioHal::instance().playProceduralSound(hal::SoundId::Tick);
+        JsonDocument resDoc;
+        resDoc["clockStyle"] = apps::WidgetStudioConfigStore::clockStyleToName(cfg.clockStyle);
+        resDoc["focusStyle"] = apps::WidgetStudioConfigStore::focusStyleToName(cfg.focusStyle);
+        resDoc["telemetryStyle"] = apps::WidgetStudioConfigStore::telemetryStyleToName(cfg.telemetryStyle);
+        sendHarnessRpcResponse(callId, reqSeqId, true, nullptr, &resDoc);
+        return;
+    }
+
+    if (std::strcmp(method, "hydration_manage") == 0 || std::strcmp(method, "hydration.sync") == 0) {
+        auto hydPage = std::static_pointer_cast<apps::HydrationPage>(
+            ui::UIManager::instance().getPageById("hydration")
+        );
+        if (!hydPage) {
+            sendHarnessRpcResponse(callId, reqSeqId, false, "Hydration page missing");
+            return;
+        }
+        const char* action = params["action"] | (std::strcmp(method, "hydration.sync") == 0 ? "sync" : "add");
+        if (std::strcmp(action, "add") == 0 || std::strcmp(action, "drink") == 0) {
+            const int16_t deltaMl = static_cast<int16_t>(params["ml"] | params["deltaMl"] | 0);
+            hydPage->logCup(deltaMl);
+            ui::UIManager::instance().showToast("Water Logged!", 1500);
+        } else if (std::strcmp(action, "undo") == 0) {
+            hydPage->undoLast();
+        } else if (std::strcmp(action, "reset") == 0) {
+            hydPage->resetToday();
+        } else if (std::strcmp(action, "sync") == 0 || std::strcmp(action, "configure") == 0) {
+            const auto& cur = hydPage->getState();
+            const uint16_t tgt = static_cast<uint16_t>(params["targetMl"] | cur.targetMl);
+            const uint16_t cup = static_cast<uint16_t>(params["cupMl"] | cur.cupMl);
+            const uint8_t rem = static_cast<uint8_t>(params["reminderMin"] | cur.reminderMin);
+            const uint16_t tot = static_cast<uint16_t>(params["totalMl"] | cur.totalMl);
+            const uint32_t dKey = static_cast<uint32_t>(params["dateKey"] | cur.dateKey);
+            hydPage->configure(tgt, cup, rem, tot, dKey);
+        }
+        if (params["reminderActive"].is<bool>()) {
+            hydPage->setReminderActive(params["reminderActive"] | false);
+        }
+        if (params["navigate"] | false) {
+            VoiceStreamer::instance().clearSavedWidgetReturn();
+            ui::UIManager::instance().navigateToPage("hydration", true);
+        }
+        JsonDocument resDoc;
+        const auto& st = hydPage->getState();
+        resDoc["totalMl"] = st.totalMl;
+        resDoc["targetMl"] = st.targetMl;
+        resDoc["cupMl"] = st.cupMl;
+        resDoc["reminderMin"] = st.reminderMin;
+        sendHarnessRpcResponse(callId, reqSeqId, true, nullptr, &resDoc);
+        return;
+    }
+
+    if (std::strcmp(method, "quote_manage") == 0 || std::strcmp(method, "quotes.sync") == 0) {
+        auto qPage = std::static_pointer_cast<apps::QuotePage>(
+            ui::UIManager::instance().getPageById("quotes")
+        );
+        if (!qPage) {
+            sendHarnessRpcResponse(callId, reqSeqId, false, "Quote page missing");
+            return;
+        }
+        const char* action = params["action"] | (std::strcmp(method, "quotes.sync") == 0 ? "sync" : "next");
+        if (params["quotes"].is<JsonArray>()) {
+            apps::QuoteItem synced[8]{};
+            uint8_t cnt = 0;
+            for (JsonVariantConst item : params["quotes"].as<JsonArrayConst>()) {
+                if (cnt >= 8) break;
+                const char* t = item["text"] | "";
+                const char* a = item["author"] | "Aether";
+                const char* g = item["tag"] | "MIND";
+                if (t[0] != '\0') {
+                    std::strncpy(synced[cnt].text, t, sizeof(synced[0].text) - 1);
+                    std::strncpy(synced[cnt].author, a, sizeof(synced[0].author) - 1);
+                    std::strncpy(synced[cnt].tag, g, sizeof(synced[0].tag) - 1);
+                    cnt++;
+                }
+            }
+            if (cnt > 0) {
+                const uint8_t actIdx = static_cast<uint8_t>(params["currentIndex"] | 0);
+                qPage->syncQuotes(synced, cnt, actIdx);
+            }
+        } else if (std::strcmp(action, "prev") == 0) {
+            qPage->prevQuote();
+        } else if (std::strcmp(action, "set") == 0 && params["index"].is<int>()) {
+            qPage->setIndex(static_cast<uint8_t>(std::max(0, params["index"].as<int>())));
+        } else if (std::strcmp(action, "next") == 0) {
+            qPage->nextQuote();
+        }
+        if (params["navigate"] | false) {
+            VoiceStreamer::instance().clearSavedWidgetReturn();
+            ui::UIManager::instance().navigateToPage("quotes", true);
+        }
+        JsonDocument resDoc;
+        const auto& qs = qPage->getState();
+        resDoc["currentIndex"] = qs.currentIndex;
+        resDoc["count"] = qs.count;
+        sendHarnessRpcResponse(callId, reqSeqId, true, nullptr, &resDoc);
         return;
     }
 
@@ -961,6 +1200,39 @@ void AgenticManager::handleHarnessRpcReq(const uint8_t* payload, size_t len, uin
             hObj["title"] = hf.items[i].title;
             hObj["streakDays"] = hf.items[i].streakDays;
             hObj["completedToday"] = hf.items[i].completedToday;
+        }
+        const apps::WidgetStudioConfig& wcfg = apps::WidgetStudioConfigStore::instance().get();
+        JsonObject wcObj = resDoc["widgetConfig"].to<JsonObject>();
+        wcObj["clockStyle"] = apps::WidgetStudioConfigStore::clockStyleToName(wcfg.clockStyle);
+        wcObj["clock24H"] = wcfg.clock24H;
+        wcObj["digitalTimerMode"] = wcfg.digitalTimerMode;
+        wcObj["focusStyle"] = apps::WidgetStudioConfigStore::focusStyleToName(wcfg.focusStyle);
+        wcObj["focusTheme"] = apps::WidgetStudioConfigStore::focusThemeToName(wcfg.focusTheme);
+        wcObj["quoteAnim"] = apps::WidgetStudioConfigStore::quoteAnimToName(wcfg.quoteAnim);
+        wcObj["quotePalette"] = apps::WidgetStudioConfigStore::quotePaletteToName(wcfg.quotePalette);
+        wcObj["quoteCycleSec"] = wcfg.quoteCycleSec;
+        wcObj["telemetryStyle"] = apps::WidgetStudioConfigStore::telemetryStyleToName(wcfg.telemetryStyle);
+        wcObj["telemetryPaletteIdx"] = wcfg.telemetryPaletteIdx;
+
+        auto hydPage = std::static_pointer_cast<apps::HydrationPage>(
+            ui::UIManager::instance().getPageById("hydration")
+        );
+        if (hydPage) {
+            const auto& hst = hydPage->getState();
+            JsonObject hObj = resDoc["hydration"].to<JsonObject>();
+            hObj["totalMl"] = hst.totalMl;
+            hObj["targetMl"] = hst.targetMl;
+            hObj["cupMl"] = hst.cupMl;
+            hObj["reminderMin"] = hst.reminderMin;
+        }
+        auto qPage = std::static_pointer_cast<apps::QuotePage>(
+            ui::UIManager::instance().getPageById("quotes")
+        );
+        if (qPage) {
+            const auto& qst = qPage->getState();
+            JsonObject qObj = resDoc["quotes"].to<JsonObject>();
+            qObj["currentIndex"] = qst.currentIndex;
+            qObj["count"] = qst.count;
         }
         sendHarnessRpcResponse(callId, reqSeqId, true, nullptr, &resDoc);
         return;
@@ -999,6 +1271,39 @@ void AgenticManager::handleHarnessRpcReq(const uint8_t* payload, size_t len, uin
             nObj["title"] = nf.items[i].title;
             nObj["body"] = nf.items[i].body;
             nObj["pinned"] = nf.items[i].pinned;
+        }
+        const apps::WidgetStudioConfig& wcfg = apps::WidgetStudioConfigStore::instance().get();
+        JsonObject wcObj = resDoc["widgetConfig"].to<JsonObject>();
+        wcObj["clockStyle"] = apps::WidgetStudioConfigStore::clockStyleToName(wcfg.clockStyle);
+        wcObj["clock24H"] = wcfg.clock24H;
+        wcObj["digitalTimerMode"] = wcfg.digitalTimerMode;
+        wcObj["focusStyle"] = apps::WidgetStudioConfigStore::focusStyleToName(wcfg.focusStyle);
+        wcObj["focusTheme"] = apps::WidgetStudioConfigStore::focusThemeToName(wcfg.focusTheme);
+        wcObj["quoteAnim"] = apps::WidgetStudioConfigStore::quoteAnimToName(wcfg.quoteAnim);
+        wcObj["quotePalette"] = apps::WidgetStudioConfigStore::quotePaletteToName(wcfg.quotePalette);
+        wcObj["quoteCycleSec"] = wcfg.quoteCycleSec;
+        wcObj["telemetryStyle"] = apps::WidgetStudioConfigStore::telemetryStyleToName(wcfg.telemetryStyle);
+        wcObj["telemetryPaletteIdx"] = wcfg.telemetryPaletteIdx;
+
+        auto hydPage = std::static_pointer_cast<apps::HydrationPage>(
+            ui::UIManager::instance().getPageById("hydration")
+        );
+        if (hydPage) {
+            const auto& hst = hydPage->getState();
+            JsonObject hObj = resDoc["hydration"].to<JsonObject>();
+            hObj["totalMl"] = hst.totalMl;
+            hObj["targetMl"] = hst.targetMl;
+            hObj["cupMl"] = hst.cupMl;
+            hObj["reminderMin"] = hst.reminderMin;
+        }
+        auto qPage = std::static_pointer_cast<apps::QuotePage>(
+            ui::UIManager::instance().getPageById("quotes")
+        );
+        if (qPage) {
+            const auto& qst = qPage->getState();
+            JsonObject qObj = resDoc["quotes"].to<JsonObject>();
+            qObj["currentIndex"] = qst.currentIndex;
+            qObj["count"] = qst.count;
         }
         sendHarnessRpcResponse(callId, reqSeqId, true, nullptr, &resDoc);
         return;
@@ -1055,6 +1360,39 @@ void AgenticManager::handleHarnessRpcReq(const uint8_t* payload, size_t len, uin
                 nObj["pinned"] = nf.items[i].pinned;
             }
         }
+        const apps::WidgetStudioConfig& wcfg = apps::WidgetStudioConfigStore::instance().get();
+        JsonObject wcObj = resDoc["widgetConfig"].to<JsonObject>();
+        wcObj["clockStyle"] = apps::WidgetStudioConfigStore::clockStyleToName(wcfg.clockStyle);
+        wcObj["clock24H"] = wcfg.clock24H;
+        wcObj["digitalTimerMode"] = wcfg.digitalTimerMode;
+        wcObj["focusStyle"] = apps::WidgetStudioConfigStore::focusStyleToName(wcfg.focusStyle);
+        wcObj["focusTheme"] = apps::WidgetStudioConfigStore::focusThemeToName(wcfg.focusTheme);
+        wcObj["quoteAnim"] = apps::WidgetStudioConfigStore::quoteAnimToName(wcfg.quoteAnim);
+        wcObj["quotePalette"] = apps::WidgetStudioConfigStore::quotePaletteToName(wcfg.quotePalette);
+        wcObj["quoteCycleSec"] = wcfg.quoteCycleSec;
+        wcObj["telemetryStyle"] = apps::WidgetStudioConfigStore::telemetryStyleToName(wcfg.telemetryStyle);
+        wcObj["telemetryPaletteIdx"] = wcfg.telemetryPaletteIdx;
+
+        auto hydPage = std::static_pointer_cast<apps::HydrationPage>(
+            ui::UIManager::instance().getPageById("hydration")
+        );
+        if (hydPage) {
+            const auto& hst = hydPage->getState();
+            JsonObject hObj = resDoc["hydration"].to<JsonObject>();
+            hObj["totalMl"] = hst.totalMl;
+            hObj["targetMl"] = hst.targetMl;
+            hObj["cupMl"] = hst.cupMl;
+            hObj["reminderMin"] = hst.reminderMin;
+        }
+        auto qPage = std::static_pointer_cast<apps::QuotePage>(
+            ui::UIManager::instance().getPageById("quotes")
+        );
+        if (qPage) {
+            const auto& qst = qPage->getState();
+            JsonObject qObj = resDoc["quotes"].to<JsonObject>();
+            qObj["currentIndex"] = qst.currentIndex;
+            qObj["count"] = qst.count;
+        }
         sendHarnessRpcResponse(callId, reqSeqId, true, nullptr, &resDoc);
         return;
     }
@@ -1081,6 +1419,17 @@ void AgenticManager::handleHarnessRpcReq(const uint8_t* payload, size_t len, uin
     const uint8_t cpu = params["cpuPercent"] | doc["cpuPercent"] | 0;
     const uint8_t ram = params["ramPercent"] | doc["ramPercent"] | 0;
     const uint8_t gpu = params["gpuPercent"] | doc["gpuPercent"] | 0;
+    const int cpuTempRaw = params["cpuTempC"] | doc["cpuTempC"] | 0;
+    const int gpuTempRaw = params["gpuTempC"] | doc["gpuTempC"] | 0;
+    const float cpuGhzRaw = params["cpuGhz"] | doc["cpuGhz"] | 0.0f;
+    const float ramUsedRaw = params["ramUsedGb"] | doc["ramUsedGb"] | 0.0f;
+    const float ramTotalRaw = params["ramTotalGb"] | doc["ramTotalGb"] | 0.0f;
+    const float vramUsedRaw = params["vramUsedGb"] | doc["vramUsedGb"] | 0.0f;
+    const float vramTotalRaw = params["vramTotalGb"] | doc["vramTotalGb"] | 0.0f;
+    const uint16_t gpuClk = static_cast<uint16_t>(params["gpuClockMhz"] | doc["gpuClockMhz"] | 0);
+    const uint16_t gpuPwr = static_cast<uint16_t>(params["gpuPowerW"] | doc["gpuPowerW"] | 0);
+    const uint16_t fanRpm = static_cast<uint16_t>(params["fanRpm"] | doc["fanRpm"] | 0);
+    const uint8_t batt = static_cast<uint8_t>(params["batteryPct"] | doc["batteryPct"] | 100);
     const char* appName = params["activeWindow"] | params["activeApp"] | doc["activeWindow"] | "";
     const bool hasMediaKey = params["mediaState"].is<const char*>() || params["mediaTrack"].is<const char*>() || doc["mediaState"].is<const char*>();
     const char* media = params["mediaState"] | params["mediaTrack"] | doc["mediaState"] | "";
@@ -1097,6 +1446,17 @@ void AgenticManager::handleHarnessRpcReq(const uint8_t* payload, size_t len, uin
         if (!mediaOnly || hasCpu) m_telemetry.cpuPercent = std::min<uint8_t>(100, cpu);
         if (!mediaOnly || hasRam) m_telemetry.ramPercent = std::min<uint8_t>(100, ram);
         if (!mediaOnly || hasGpu) m_telemetry.gpuPercent = std::min<uint8_t>(100, gpu);
+        if (cpuTempRaw > 0) m_telemetry.cpuTempC = static_cast<uint8_t>(std::clamp(cpuTempRaw, 0, 150));
+        if (gpuTempRaw > 0) m_telemetry.gpuTempC = static_cast<uint8_t>(std::clamp(gpuTempRaw, 0, 150));
+        if (cpuGhzRaw > 0.0f) m_telemetry.cpuGhzX10 = static_cast<uint8_t>(std::clamp(static_cast<int>(cpuGhzRaw * 10.0f + 0.5f), 0, 150));
+        if (ramUsedRaw > 0.0f) m_telemetry.ramUsedX10 = static_cast<uint16_t>(std::max(0, static_cast<int>(ramUsedRaw * 10.0f + 0.5f)));
+        if (ramTotalRaw > 0.0f) m_telemetry.ramTotalX10 = static_cast<uint16_t>(std::max(0, static_cast<int>(ramTotalRaw * 10.0f + 0.5f)));
+        if (vramUsedRaw > 0.0f) m_telemetry.vramUsedX10 = static_cast<uint16_t>(std::max(0, static_cast<int>(vramUsedRaw * 10.0f + 0.5f)));
+        if (vramTotalRaw > 0.0f) m_telemetry.vramTotalX10 = static_cast<uint16_t>(std::max(0, static_cast<int>(vramTotalRaw * 10.0f + 0.5f)));
+        if (gpuClk > 0) m_telemetry.gpuClockMhz = gpuClk;
+        if (gpuPwr > 0) m_telemetry.gpuPowerW = gpuPwr;
+        if (fanRpm > 0) m_telemetry.fanRpm = fanRpm;
+        m_telemetry.batteryPct = std::min<uint8_t>(100, batt);
 
         if (appName != nullptr && appName[0] != '\0') {
             std::strncpy(m_telemetry.activeApp, appName, sizeof(m_telemetry.activeApp) - 1);

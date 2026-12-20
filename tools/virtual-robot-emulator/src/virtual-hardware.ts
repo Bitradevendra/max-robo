@@ -46,6 +46,8 @@ import {
   HelloHandshakeSchema,
   ModeTransitionSchema,
   SubscriptionEntitlementSyncSchema,
+  HarnessRpcReqSchema,
+  HarnessRpcResSchema,
 } from "@petbot/protocol";
 import {
   normalizePublicKey,
@@ -1227,6 +1229,41 @@ export class VirtualEsp32S3Robot {
 
       case FrameType.OTA_UPDATE_CHUNK: {
         return this.handleOtaChunk(frame.payload, frame.header.flags, frame.header.seqId);
+      }
+
+      case FrameType.HARNESS_RPC_REQ: {
+        try {
+          const req = decodeControlPayload(HarnessRpcReqSchema, frame.payload);
+          const p = req.params ?? {};
+          const resData: Record<string, unknown> = {};
+          if (req.method === "navigate_widget" || req.method === "robot.navigateWidget") {
+            this.activeWidgetId = String(p["widgetId"] ?? p["pageId"] ?? this.activeWidgetId);
+            this.onLogMessage?.(`[Studio] Switched virtual display to ${this.activeWidgetId}`);
+          } else if (req.method === "widget_config" || req.method === "widget.setStyle") {
+            if (p["navigatePage"]) this.activeWidgetId = String(p["navigatePage"]);
+            resData["clockStyle"] = p["clockStyle"] ?? "phosphor";
+          } else if (req.method === "clock_sync") {
+            this.onLogMessage?.(`[Clock] Synced clock style=${String(p["clockStyle"] ?? "default")}`);
+          } else if (req.method === "telemetry_sync") {
+            this.onLogMessage?.(`[Telemetry] CPU=${String(p["cpuPercent"] ?? 0)}% RAM=${String(p["ramPercent"] ?? 0)}% GPU=${String(p["gpuPercent"] ?? 0)}%`);
+          } else if (req.method === "hydration_manage" || req.method === "hydration.sync") {
+            this.onLogMessage?.(`[Hydration] Action=${String(p["action"] ?? "sync")}`);
+          } else if (req.method === "quote_manage" || req.method === "quotes.sync") {
+            this.onLogMessage?.(`[Quotes] Action=${String(p["action"] ?? "sync")}`);
+          } else if (req.method === "state.get" || req.method === "robot.getState") {
+            resData["activePageId"] = this.activeWidgetId;
+          }
+          const resPayload = encodeControlPayload(HarnessRpcResSchema, {
+            callId: req.callId,
+            success: true,
+            result: resData,
+          });
+          const resFrame = encodeFrame(FrameType.HARNESS_RPC_RES, resPayload, frame.header.seqId);
+          this.emitOutboundFrame(resFrame);
+          return { response: resFrame };
+        } catch {
+          return {};
+        }
       }
 
       default:

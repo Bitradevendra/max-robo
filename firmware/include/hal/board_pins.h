@@ -96,38 +96,139 @@ inline int& PIN_TOUCH_SENSOR = PIN_TOUCH_LEFT;
 // NVS Pin Persistence & Management Functions (Namespace: "pins")
 // ============================================================================
 
+inline bool isValidUserGpio(int gpio, bool allowDisabled = false) {
+    if (allowDisabled && gpio == -1) return true;
+    if (gpio < 0 || gpio > 48) return false;
+    // ESP32-S3 Octal PSRAM & internal Flash SPI pins (GPIO 26-37, incl. 35-37 OPI PSRAM) must never be repurposed
+    if (gpio >= 26 && gpio <= 37) return false;
+    return true;
+}
+
+struct PinTableEntry {
+    const char* nvsKey;
+    int* targetVar;
+    int defaultGpio;
+    bool allowDisabled;
+};
+
+inline bool isGpioAlreadyAssigned(int gpio, const int* excludeVar) {
+    if (gpio < 0) return false;
+    const int* allPins[] = {
+        &PIN_TFT_MOSI, &PIN_TFT_SCLK, &PIN_TFT_CS, &PIN_TFT_DC, &PIN_TFT_RST, &PIN_TFT_BL,
+        &PIN_SD_CS, &PIN_SD_MOSI, &PIN_SD_MISO, &PIN_SD_SCLK,
+        &PIN_MIC_BCLK, &PIN_MIC_WS, &PIN_MIC_DIN,
+        &PIN_SPK_BCLK, &PIN_SPK_LRCK, &PIN_SPK_DOUT, &PIN_SPK_SD_MODE,
+        &PIN_TOUCH_LEFT, &PIN_TOUCH_RIGHT, &PIN_TOUCH_SIDE,
+    };
+    for (const int* ptr : allPins) {
+        if (ptr != excludeVar && *ptr == gpio) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Revalidates loaded NVS pin candidates: rejects out-of-range pins, GPIO 26-37 (OPI PSRAM/Flash),
+ * and any duplicate usable GPIO assignments (falling back conflicted overrides to defaults).
+ */
+inline bool revalidatePinCandidates(
+    int* candidates,
+    const PinTableEntry* entries,
+    size_t count
+) {
+    bool repaired = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!isValidUserGpio(candidates[i], entries[i].allowDisabled)) {
+            candidates[i] = entries[i].defaultGpio;
+            repaired = true;
+        }
+    }
+
+    // Pass 1: resolve duplicates by preferring default pins over conflicting overrides, then earlier slot
+    for (size_t i = 0; i < count; ++i) {
+        if (candidates[i] < 0) continue;
+        for (size_t j = i + 1; j < count; ++j) {
+            if (candidates[j] < 0 || candidates[j] != candidates[i]) continue;
+            const bool iIsDefault = (candidates[i] == entries[i].defaultGpio);
+            const bool jIsDefault = (candidates[j] == entries[j].defaultGpio);
+            if (!iIsDefault && jIsDefault) {
+                candidates[i] = entries[i].defaultGpio;
+            } else {
+                candidates[j] = entries[j].defaultGpio;
+            }
+            repaired = true;
+        }
+    }
+
+    // Pass 2: safety pass in case restoring a default created a collision with an earlier override
+    for (size_t i = 0; i < count; ++i) {
+        if (candidates[i] < 0) continue;
+        for (size_t j = i + 1; j < count; ++j) {
+            if (candidates[j] < 0 || candidates[j] != candidates[i]) continue;
+            candidates[i] = entries[i].defaultGpio;
+            candidates[j] = entries[j].defaultGpio;
+            repaired = true;
+        }
+    }
+    return repaired;
+}
+
 /**
  * Load persisted pin overrides from ESP32 NVS namespace "pins".
+ * Revalidates every pin against OPI PSRAM/Flash restrictions (GPIO 26-37) and duplicates.
  * Invoked during early boot in setup() before HAL subsystems initialize.
  */
 inline void loadPinOverrides() {
 #ifdef ESP32
+    const PinTableEntry entries[] = {
+        {"tft_mosi",    &PIN_TFT_MOSI,    DEFAULT_PIN_TFT_MOSI,    false},
+        {"tft_sclk",    &PIN_TFT_SCLK,    DEFAULT_PIN_TFT_SCLK,    false},
+        {"tft_cs",      &PIN_TFT_CS,      DEFAULT_PIN_TFT_CS,      false},
+        {"tft_dc",      &PIN_TFT_DC,      DEFAULT_PIN_TFT_DC,      false},
+        {"tft_rst",     &PIN_TFT_RST,     DEFAULT_PIN_TFT_RST,     false},
+        {"tft_bl",      &PIN_TFT_BL,      DEFAULT_PIN_TFT_BL,      false},
+        {"sd_cs",       &PIN_SD_CS,       DEFAULT_PIN_SD_CS,       false},
+        {"sd_mosi",     &PIN_SD_MOSI,     DEFAULT_PIN_SD_MOSI,     false},
+        {"sd_miso",     &PIN_SD_MISO,     DEFAULT_PIN_SD_MISO,     false},
+        {"sd_sclk",     &PIN_SD_SCLK,     DEFAULT_PIN_SD_SCLK,     false},
+        {"mic_bclk",    &PIN_MIC_BCLK,    DEFAULT_PIN_MIC_BCLK,    false},
+        {"mic_ws",      &PIN_MIC_WS,      DEFAULT_PIN_MIC_WS,      false},
+        {"mic_din",     &PIN_MIC_DIN,     DEFAULT_PIN_MIC_DIN,     false},
+        {"spk_bclk",    &PIN_SPK_BCLK,    DEFAULT_PIN_SPK_BCLK,    false},
+        {"spk_lrck",    &PIN_SPK_LRCK,    DEFAULT_PIN_SPK_LRCK,    false},
+        {"spk_dout",    &PIN_SPK_DOUT,    DEFAULT_PIN_SPK_DOUT,    false},
+        {"spk_sd_mode", &PIN_SPK_SD_MODE, DEFAULT_PIN_SPK_SD_MODE, false},
+        {"touch_left",  &PIN_TOUCH_LEFT,  DEFAULT_PIN_TOUCH_LEFT,  false},
+        {"touch_right", &PIN_TOUCH_RIGHT, DEFAULT_PIN_TOUCH_RIGHT, false},
+        {"touch_side",  &PIN_TOUCH_SIDE,  DEFAULT_PIN_TOUCH_SIDE,  true},
+    };
+    constexpr size_t COUNT = sizeof(entries) / sizeof(entries[0]);
+    int candidates[COUNT]{};
+    int original[COUNT]{};
+
     Preferences prefs;
     if (prefs.begin("pins", false)) { // Create namespace cleanly on first boot without NOT_FOUND log
-        PIN_TFT_MOSI = prefs.getInt("tft_mosi", DEFAULT_PIN_TFT_MOSI);
-        PIN_TFT_SCLK = prefs.getInt("tft_sclk", DEFAULT_PIN_TFT_SCLK);
-        PIN_TFT_CS   = prefs.getInt("tft_cs", DEFAULT_PIN_TFT_CS);
-        PIN_TFT_DC   = prefs.getInt("tft_dc", DEFAULT_PIN_TFT_DC);
-        PIN_TFT_RST  = prefs.getInt("tft_rst", DEFAULT_PIN_TFT_RST);
-        PIN_TFT_BL   = prefs.getInt("tft_bl", DEFAULT_PIN_TFT_BL);
+        for (size_t i = 0; i < COUNT; ++i) {
+            if (entries[i].targetVar == &PIN_TOUCH_LEFT) {
+                candidates[i] = prefs.getInt("touch_left", prefs.getInt("touch", entries[i].defaultGpio));
+            } else {
+                candidates[i] = prefs.getInt(entries[i].nvsKey, entries[i].defaultGpio);
+            }
+            original[i] = candidates[i];
+        }
 
-        PIN_SD_CS    = prefs.getInt("sd_cs", DEFAULT_PIN_SD_CS);
-        PIN_SD_MOSI  = prefs.getInt("sd_mosi", DEFAULT_PIN_SD_MOSI);
-        PIN_SD_MISO  = prefs.getInt("sd_miso", DEFAULT_PIN_SD_MISO);
-        PIN_SD_SCLK  = prefs.getInt("sd_sclk", DEFAULT_PIN_SD_SCLK);
+        if (revalidatePinCandidates(candidates, entries, COUNT)) {
+            for (size_t i = 0; i < COUNT; ++i) {
+                if (candidates[i] != original[i]) {
+                    prefs.putInt(entries[i].nvsKey, candidates[i]);
+                }
+            }
+        }
 
-        PIN_MIC_BCLK = prefs.getInt("mic_bclk", DEFAULT_PIN_MIC_BCLK);
-        PIN_MIC_WS   = prefs.getInt("mic_ws", DEFAULT_PIN_MIC_WS);
-        PIN_MIC_DIN  = prefs.getInt("mic_din", DEFAULT_PIN_MIC_DIN);
-
-        PIN_SPK_BCLK    = prefs.getInt("spk_bclk", DEFAULT_PIN_SPK_BCLK);
-        PIN_SPK_LRCK    = prefs.getInt("spk_lrck", DEFAULT_PIN_SPK_LRCK);
-        PIN_SPK_DOUT    = prefs.getInt("spk_dout", DEFAULT_PIN_SPK_DOUT);
-        PIN_SPK_SD_MODE = prefs.getInt("spk_sd_mode", DEFAULT_PIN_SPK_SD_MODE);
-
-        PIN_TOUCH_LEFT  = prefs.getInt("touch_left", prefs.getInt("touch", DEFAULT_PIN_TOUCH_LEFT));
-        PIN_TOUCH_RIGHT = prefs.getInt("touch_right", DEFAULT_PIN_TOUCH_RIGHT);
-        PIN_TOUCH_SIDE  = prefs.getInt("touch_side", DEFAULT_PIN_TOUCH_SIDE);
+        for (size_t i = 0; i < COUNT; ++i) {
+            *entries[i].targetVar = candidates[i];
+        }
         prefs.end();
     }
 #endif
@@ -136,16 +237,9 @@ inline void loadPinOverrides() {
 /**
  * Set and persist a GPIO pin override into NVS namespace "pins".
  * @param name Pin name (e.g., "tft_mosi", "touch", "mic_din", "sd_cs")
- * @param gpio Target GPIO number (0 - 48)
- * @return true if pin name was recognized and override stored
+ * @param gpio Target GPIO number (0 - 48, excluding 26-37 and already-assigned GPIOs)
+ * @return true if pin name was recognized, valid, non-duplicate, and override stored
  */
-inline bool isValidUserGpio(int gpio, bool allowDisabled = false) {
-    if (allowDisabled && gpio == -1) return true;
-    if (gpio < 0 || gpio > 48) return false;
-    // ESP32-S3 Octal PSRAM & internal Flash SPI pins (GPIO 26-37) must never be repurposed
-    if (gpio >= 26 && gpio <= 37) return false;
-    return true;
-}
 
 inline bool resolvePinOverrideTarget(
     const char* name,
@@ -235,6 +329,10 @@ inline bool setPinOverride(const char* name, int gpio) {
     }
 
     if (!isValidUserGpio(gpio, targetVar == &PIN_TOUCH_SIDE)) {
+        return false;
+    }
+
+    if (gpio >= 0 && isGpioAlreadyAssigned(gpio, targetVar)) {
         return false;
     }
 

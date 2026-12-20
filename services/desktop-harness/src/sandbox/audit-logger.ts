@@ -35,6 +35,8 @@ export const AuditLogEntrySchema = z.object({
   id: z.string(),
   timestamp: z.number().int().nonnegative(),
   sourceDeviceId: z.string(),
+  actorUser: z.string().optional(),
+  actorRole: z.string().optional(),
   actionId: z.string(),
   riskTier: z.nativeEnum(RiskTier),
   status: AuditStatusSchema,
@@ -43,6 +45,48 @@ export const AuditLogEntrySchema = z.object({
   details: z.record(z.string(), z.any()).optional(),
 });
 export type AuditLogEntry = z.infer<typeof AuditLogEntrySchema>;
+
+const REDACTED = "[REDACTED]";
+const SECRET_KEY_PATTERN =
+  /(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|authorization|cookie|credential|private[_-]?key|sharedhmac|hmac|signature|^sig$|bearer|jwt)/i;
+
+function redactStringValue(val: string): string {
+  return val
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._\-+/=]+/gi, `$1${REDACTED}`)
+    .replace(/\b(nvapi-|sk-|ghp_|gho_|AIza)[A-Za-z0-9._\-]+/g, REDACTED)
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, REDACTED)
+    .replace(
+      /\b((?:password|passwd|secret|token|api[_-]?key|apikey|authorization)\s*[:=]\s*)["']?[^\s"',;}]+["']?/gi,
+      `$1${REDACTED}`
+    );
+}
+
+/**
+ * Recursively redacts secrets, keys, passwords, and tokens from audit fields before persistence or broadcast.
+ */
+export function redactAuditValue(value: unknown, key?: string, depth: number = 0): unknown {
+  if (depth > 8) return REDACTED;
+  if (key && SECRET_KEY_PATTERN.test(key)) {
+    if (typeof value === "boolean" || typeof value === "number" || value === null || value === undefined) {
+      return value;
+    }
+    return REDACTED;
+  }
+  if (typeof value === "string") {
+    return redactStringValue(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactAuditValue(item, undefined, depth + 1));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactAuditValue(v, k, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
 
 export interface AuditLoggerOptions {
   logFilePath?: string;
@@ -109,16 +153,24 @@ export class AuditLogger extends EventEmitter {
     const id = entryData.id ?? `audit_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
     const timestamp = entryData.timestamp ?? Date.now();
 
+    const redactedSummary = redactStringValue(entryData.humanSummary);
+    const redactedDetails =
+      entryData.details !== undefined
+        ? (redactAuditValue(entryData.details) as Record<string, any>)
+        : undefined;
+
     const entry: AuditLogEntry = {
       id,
       timestamp,
       sourceDeviceId: entryData.sourceDeviceId,
+      ...(entryData.actorUser !== undefined ? { actorUser: entryData.actorUser } : {}),
+      ...(entryData.actorRole !== undefined ? { actorRole: entryData.actorRole } : {}),
       actionId: entryData.actionId,
       riskTier: entryData.riskTier,
       status: entryData.status,
-      humanSummary: entryData.humanSummary,
+      humanSummary: redactedSummary,
       ...(entryData.durationMs !== undefined ? { durationMs: entryData.durationMs } : {}),
-      ...(entryData.details !== undefined ? { details: entryData.details } : {}),
+      ...(redactedDetails !== undefined ? { details: redactedDetails } : {}),
     };
 
     // Store in ring buffer (maintains max capacity)
@@ -146,8 +198,8 @@ export class AuditLogger extends EventEmitter {
     this.emit("audit", entry);
     this.emit("change", entry);
 
-    // Broadcast in real-time to connected companion apps
-    this.broadcastToCompanions(entry);
+    // Broadcast in real-time strictly to authenticated ADMIN/OWNER sessions
+    this.broadcastToAdmins(entry);
 
     return entry;
   }
@@ -161,6 +213,8 @@ export class AuditLogger extends EventEmitter {
     extra?: {
       durationMs?: number;
       humanSummary?: string;
+      actorUser?: string;
+      actorRole?: string;
       details?: Record<string, unknown>;
     }
   ): AuditLogEntry | undefined {
@@ -170,16 +224,19 @@ export class AuditLogger extends EventEmitter {
       return undefined;
     }
 
+    const mergedDetails = {
+      ...(existing.details ?? {}),
+      ...(extra?.details ?? {}),
+    };
     const updated: AuditLogEntry = {
       ...existing,
       status,
       timestamp: Date.now(),
+      ...(extra?.actorUser !== undefined ? { actorUser: extra.actorUser } : {}),
+      ...(extra?.actorRole !== undefined ? { actorRole: extra.actorRole } : {}),
       ...(extra?.durationMs !== undefined ? { durationMs: extra.durationMs } : {}),
-      ...(extra?.humanSummary !== undefined ? { humanSummary: extra.humanSummary } : {}),
-      details: {
-        ...(existing.details ?? {}),
-        ...(extra?.details ?? {}),
-      },
+      ...(extra?.humanSummary !== undefined ? { humanSummary: redactStringValue(extra.humanSummary) } : {}),
+      details: redactAuditValue(mergedDetails) as Record<string, any>,
     };
 
     // Update in-memory map and buffer
@@ -202,7 +259,7 @@ export class AuditLogger extends EventEmitter {
     this.emit("audit", updated);
     this.emit("change", updated);
 
-    this.broadcastToCompanions(updated);
+    this.broadcastToAdmins(updated);
 
     return updated;
   }
@@ -292,8 +349,15 @@ export class AuditLogger extends EventEmitter {
     }
   }
 
-  private broadcastToCompanions(entry: AuditLogEntry): void {
+  private broadcastToAdmins(entry: AuditLogEntry): void {
     if (!this.server) {
+      return;
+    }
+
+    const serverAny = this.server as HarnessServer & {
+      broadcastToAdmins?: (frameType: FrameType, payload: Uint8Array) => void;
+    };
+    if (typeof serverAny.broadcastToAdmins !== "function") {
       return;
     }
 
@@ -307,9 +371,9 @@ export class AuditLogger extends EventEmitter {
       };
 
       const payload = encodeControlPayload(HarnessRpcReqSchema, rpcReq);
-      this.server.broadcastToCompanions(FrameType.HARNESS_RPC_REQ, payload);
+      serverAny.broadcastToAdmins(FrameType.HARNESS_RPC_REQ, payload);
     } catch (err) {
-      this.logger.debug({ err }, "[AuditLogger] Could not broadcast audit entry to companions");
+      this.logger.debug({ err }, "[AuditLogger] Could not broadcast audit entry to admin/owner sessions");
     }
   }
 }

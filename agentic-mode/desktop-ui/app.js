@@ -11,6 +11,54 @@
  */
 
 import { ExpressionCanvasRenderer } from "./face_renderer.js";
+import {
+  getSavedLanguage,
+  saveLanguage,
+  applyTranslations,
+  t,
+  normalizeLang,
+} from "./i18n.js";
+
+const ONBOARDING_STORAGE_KEY = "lobo_onboarding_completed_v1";
+const REMINDERS_STORAGE_KEY = "lobo_reminder_prefs";
+const DEFAULT_REMINDERS = {
+  interval_min: 45,
+  break_reminders_enabled: true,
+  notification_summary_enabled: true,
+};
+const TOUR_STEPS = [
+  { titleKey: "tour.step1.title", bodyKey: "tour.step1.body" },
+  { titleKey: "tour.step2.title", bodyKey: "tour.step2.body" },
+  { titleKey: "tour.step3.title", bodyKey: "tour.step3.body" },
+  { titleKey: "tour.step4.title", bodyKey: "tour.step4.body" },
+];
+
+function isMaskedSecret(val) {
+  const s = String(val || "").trim();
+  if (!s) return false;
+  return s.includes("•") || s.includes("***") || /^\*{3,}$/.test(s);
+}
+
+function readLocalReminders() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(REMINDERS_STORAGE_KEY) || "null");
+    if (!raw || typeof raw !== "object") return { ...DEFAULT_REMINDERS };
+    const interval = Number(raw.interval_min ?? raw.reminder_interval_min ?? DEFAULT_REMINDERS.interval_min);
+    return {
+      interval_min: Number.isFinite(interval) ? Math.min(180, Math.max(5, Math.round(interval))) : DEFAULT_REMINDERS.interval_min,
+      break_reminders_enabled: raw.break_reminders_enabled !== false,
+      notification_summary_enabled: raw.notification_summary_enabled !== false,
+    };
+  } catch (_) {
+    return { ...DEFAULT_REMINDERS };
+  }
+}
+
+function writeLocalReminders(prefs) {
+  try {
+    localStorage.setItem(REMINDERS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch (_) {}
+}
 
 // --- Web Audio Synthesizer (UI Feedback Chirps ONLY — Never used for Voice TTS) ---
 class SoundSynth {
@@ -160,9 +208,16 @@ const state = {
   challengeDeadlineMs: 0,
   challengeTimerInterval: null,
 
-  // Providers & Keys
+  // Providers & Keys (in-memory session only — never persisted in browser localStorage)
   providerList: [],
+  providerKeys: {},
   apiKeys: {},
+
+  // i18n, Reminders & Onboarding Tour
+  uiLanguage: getSavedLanguage(),
+  reminders: readLocalReminders(),
+  tourStep: 0,
+  tourReturnFocusEl: null,
 
   // Kokoro Catalog & Audio Playback Deduplication
   ttsCatalog: null,
@@ -255,6 +310,27 @@ const el = {
   btnSaveLlmConfig: document.getElementById("btn-save-llm-config"),
   llmStatusMsg: document.getElementById("llm-status-msg"),
   currentProviderBadge: document.getElementById("current-provider-badge"),
+  apiKeyStatusBadge: document.getElementById("api-key-status-badge"),
+
+  // i18n, Reminders & Onboarding Tour
+  selectUiLang: document.getElementById("select-ui-lang"),
+  selectSettingsLang: document.getElementById("select-settings-lang"),
+  btnReplayTour: document.getElementById("btn-replay-tour"),
+  btnSettingsReplayTour: document.getElementById("btn-settings-replay-tour"),
+  inputReminderInterval: document.getElementById("input-reminder-interval"),
+  checkBreakReminders: document.getElementById("check-break-reminders"),
+  checkNotificationSummary: document.getElementById("check-notification-summary"),
+  btnSaveReminders: document.getElementById("btn-save-reminders"),
+  remindersStatusMsg: document.getElementById("reminders-status-msg"),
+  onboardingTourModal: document.getElementById("onboarding-tour-modal"),
+  tourStepCounter: document.getElementById("tour-step-counter"),
+  tourStepTitle: document.getElementById("tour-step-title"),
+  tourStepBody: document.getElementById("tour-step-body"),
+  tourDots: document.getElementById("tour-dots"),
+  btnCloseTourModal: document.getElementById("btn-close-tour-modal"),
+  btnTourSkip: document.getElementById("btn-tour-skip"),
+  btnTourBack: document.getElementById("btn-tour-back"),
+  btnTourNext: document.getElementById("btn-tour-next"),
 
   // Network
   inputWsUrl: document.getElementById("input-ws-url"),
@@ -653,18 +729,22 @@ function handleBusMessage(msg) {
     if (el.faceStatePill) el.faceStatePill.textContent = state.robotState;
     if (el.faceTicker) el.faceTicker.textContent = state.robotDetail;
     if (el.esp32Badge) {
-      el.esp32Badge.textContent = state.esp32Connected ? "ESP32: Online" : "ESP32: Offline";
-      el.esp32Badge.style.color = state.esp32Connected ? "#16a34a" : "#71717a";
+      el.esp32Badge.textContent = state.esp32Connected
+        ? t("header.esp32Online", state.uiLanguage)
+        : t("header.esp32Offline", state.uiLanguage);
+      el.esp32Badge.style.color = state.esp32Connected ? "#15803d" : "#52525b";
     }
     if (el.hardwareEsp32Status) {
       el.hardwareEsp32Status.textContent = state.esp32Connected
-        ? "Online (Port 8443 Connected)"
-        : "Waiting for physical hardware on port 8443...";
-      el.hardwareEsp32Status.style.color = state.esp32Connected ? "#16a34a" : "#71717a";
+        ? t("status.esp32Online", state.uiLanguage)
+        : t("status.esp32WaitPort", state.uiLanguage);
+      el.hardwareEsp32Status.style.color = state.esp32Connected ? "#15803d" : "#52525b";
     }
 
     if (el.btnPtt) {
-      el.btnPtt.classList.toggle("recording", state.robotState === "LISTENING");
+      const listening = state.robotState === "LISTENING";
+      el.btnPtt.classList.toggle("recording", listening);
+      el.btnPtt.setAttribute("aria-pressed", listening ? "true" : "false");
     }
     updateMicSourceDisplays();
     return;
@@ -845,7 +925,9 @@ function appendActivity(type, text) {
 function switchTab(tabId) {
   state.activeTab = tabId;
   el.tabBtns.forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === tabId);
+    const active = btn.dataset.tab === tabId;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
   });
 
   const panelMap = {
@@ -889,15 +971,15 @@ function _providerCanonicalBaseUrl(pid) {
 const STATIC_PROVIDER_CATALOG = {
   nvidia: {
     base_url: "https://integrate.api.nvidia.com/v1",
-    default_model: "nvidia/nemotron-3.5-lightning-30b-a3b",
+    default_model: "nvidia/nemotron-3-ultra-550b-a55b",
     models: [
-      "nvidia/nemotron-3.5-lightning-30b-a3b",
       "nvidia/nemotron-3-ultra-550b-a55b",
+      "qwen/qwen4-35b-a3b",
+      "nvidia/nemotron-3.5-super-vl-120b-a12b",
       "minimaxai/minimax-m3.1-flash",
+      "nvidia/nemotron-3.5-lightning-30b-a3b",
       "nvidia/nemotron-3.5-bolt-e4b",
       "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-      "nvidia/nemotron-3.5-super-vl-120b-a12b",
-      "mistralai/mistral-large-4-1t-a52b",
     ],
   },
   zai: {
@@ -921,6 +1003,178 @@ const STATIC_PROVIDER_CATALOG = {
   },
 };
 
+function updateApiKeyStatusBadge(provider) {
+  if (!el.apiKeyStatusBadge) return;
+  const pid = (provider || (el.selectProvider && el.selectProvider.value) || "nvidia").toLowerCase();
+  const hasServerOrSessionKey = Boolean(
+    (state.providerKeys && state.providerKeys[pid]) ||
+    (state.apiKeys && state.apiKeys[pid] && !isMaskedSecret(state.apiKeys[pid]))
+  );
+  el.apiKeyStatusBadge.textContent = hasServerOrSessionKey
+    ? t("settings.keyConfigured", state.uiLanguage)
+    : t("settings.keyNotSet", state.uiLanguage);
+  el.apiKeyStatusBadge.classList.toggle("active", hasServerOrSessionKey);
+}
+
+function applyRemindersToForm(prefs) {
+  const clean = {
+    interval_min: Math.min(180, Math.max(5, Number(prefs?.interval_min) || DEFAULT_REMINDERS.interval_min)),
+    break_reminders_enabled: prefs?.break_reminders_enabled !== false,
+    notification_summary_enabled: prefs?.notification_summary_enabled !== false,
+  };
+  state.reminders = clean;
+  if (el.inputReminderInterval) el.inputReminderInterval.value = String(clean.interval_min);
+  if (el.checkBreakReminders) el.checkBreakReminders.checked = clean.break_reminders_enabled;
+  if (el.checkNotificationSummary) el.checkNotificationSummary.checked = clean.notification_summary_enabled;
+}
+
+async function saveReminders() {
+  const rawInterval = Number(el.inputReminderInterval ? el.inputReminderInterval.value : DEFAULT_REMINDERS.interval_min);
+  const prefs = {
+    interval_min: Number.isFinite(rawInterval) ? Math.min(180, Math.max(5, Math.round(rawInterval))) : DEFAULT_REMINDERS.interval_min,
+    break_reminders_enabled: el.checkBreakReminders ? !!el.checkBreakReminders.checked : true,
+    notification_summary_enabled: el.checkNotificationSummary ? !!el.checkNotificationSummary.checked : true,
+  };
+  state.reminders = prefs;
+  applyRemindersToForm(prefs);
+  writeLocalReminders(prefs);
+
+  let synced = false;
+  if (!isPhoneDirectMode()) {
+    try {
+      const res = await apiFetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          reminder_interval_min: prefs.interval_min,
+          break_reminders_enabled: prefs.break_reminders_enabled,
+          notification_summary_enabled: prefs.notification_summary_enabled,
+          reminders: prefs,
+        }),
+      });
+      synced = res.ok;
+    } catch (_) {
+      synced = false;
+    }
+  }
+  if (el.remindersStatusMsg) {
+    el.remindersStatusMsg.className = "status-msg-box success";
+    el.remindersStatusMsg.style.display = "block";
+    el.remindersStatusMsg.textContent = synced
+      ? t("reminders.savedSynced", state.uiLanguage)
+      : t("reminders.savedLocal", state.uiLanguage);
+  }
+  synth.play("SUCCESS");
+}
+
+function setUiLanguage(lang, syncBackend = true) {
+  const next = saveLanguage(lang);
+  state.uiLanguage = next;
+  if (el.selectUiLang) el.selectUiLang.value = next;
+  if (el.selectSettingsLang) el.selectSettingsLang.value = next;
+  applyTranslations(document, next);
+  updateMicSourceDisplays();
+  updateApiKeyStatusBadge(el.selectProvider ? el.selectProvider.value : "nvidia");
+  if (el.btnToggleKeyVis && el.inputApiKey) {
+    el.btnToggleKeyVis.textContent =
+      el.inputApiKey.type === "password" ? t("settings.show", next) : t("settings.hide", next);
+  }
+  if (el.esp32Badge) {
+    el.esp32Badge.textContent = state.esp32Connected
+      ? t("header.esp32Online", next)
+      : t("header.esp32Offline", next);
+  }
+  if (el.hardwareEsp32Status) {
+    el.hardwareEsp32Status.textContent = state.esp32Connected
+      ? t("status.esp32Online", next)
+      : t("status.esp32WaitPort", next);
+  }
+  if (el.onboardingTourModal && el.onboardingTourModal.style.display !== "none") {
+    renderTourStep();
+  }
+  if (syncBackend && !isPhoneDirectMode()) {
+    apiFetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ui_language: next }),
+    }).catch(() => {});
+  }
+}
+
+function renderTourStep() {
+  const total = TOUR_STEPS.length;
+  const idx = Math.max(0, Math.min(total - 1, state.tourStep));
+  state.tourStep = idx;
+  const step = TOUR_STEPS[idx];
+  if (el.tourStepCounter) {
+    el.tourStepCounter.textContent = t("tour.stepCounter", state.uiLanguage, {
+      current: idx + 1,
+      total,
+    });
+  }
+  if (el.tourStepTitle) el.tourStepTitle.textContent = t(step.titleKey, state.uiLanguage);
+  if (el.tourStepBody) el.tourStepBody.textContent = t(step.bodyKey, state.uiLanguage);
+  if (el.btnTourBack) el.btnTourBack.disabled = idx === 0;
+  if (el.btnTourNext) {
+    el.btnTourNext.textContent =
+      idx === total - 1 ? t("tour.finish", state.uiLanguage) : t("tour.next", state.uiLanguage);
+  }
+  if (el.tourDots) {
+    el.tourDots.innerHTML = "";
+    for (let i = 0; i < total; i += 1) {
+      const dot = document.createElement("span");
+      dot.className = "tour-dot" + (i === idx ? " active" : "");
+      el.tourDots.appendChild(dot);
+    }
+  }
+}
+
+function openOnboardingTour(startStep = 0) {
+  if (!el.onboardingTourModal) return;
+  state.tourReturnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  state.tourStep = Math.max(0, Math.min(TOUR_STEPS.length - 1, startStep));
+  renderTourStep();
+  el.onboardingTourModal.style.display = "flex";
+  if (el.btnTourNext) el.btnTourNext.focus();
+}
+
+function closeOnboardingTour(markCompleted = true) {
+  if (!el.onboardingTourModal) return;
+  el.onboardingTourModal.style.display = "none";
+  if (markCompleted) {
+    try {
+      localStorage.setItem(ONBOARDING_STORAGE_KEY, "1");
+    } catch (_) {}
+  }
+  if (state.tourReturnFocusEl && typeof state.tourReturnFocusEl.focus === "function") {
+    state.tourReturnFocusEl.focus();
+  }
+  state.tourReturnFocusEl = null;
+}
+
+function handleTourFocusTrap(e) {
+  if (!el.onboardingTourModal || el.onboardingTourModal.style.display === "none") return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    closeOnboardingTour(true);
+    return;
+  }
+  if (e.key !== "Tab") return;
+  const focusable = Array.from(
+    el.onboardingTourModal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+  );
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
 async function loadConfig() {
   try {
     let cfg = {};
@@ -929,12 +1183,31 @@ async function loadConfig() {
       if (plugin && typeof plugin.getConfig === "function") {
         cfg = (await plugin.getConfig()) || {};
       } else {
-        cfg = JSON.parse(localStorage.getItem("lobo_phone_cfg") || "{}");
+        try {
+          const raw = JSON.parse(localStorage.getItem("lobo_phone_cfg") || "{}");
+          // Strip any legacy plaintext API keys from localStorage immediately.
+          if (raw && typeof raw === "object" && ("api_key" in raw || "api_keys" in raw)) {
+            const sanitized = {
+              provider: raw.provider,
+              model: raw.model,
+              base_url: raw.base_url,
+              ui_language: raw.ui_language,
+              reminders: raw.reminders,
+            };
+            localStorage.setItem("lobo_phone_cfg", JSON.stringify(sanitized));
+            cfg = sanitized;
+          } else {
+            cfg = raw || {};
+          }
+        } catch (_) {
+          cfg = {};
+        }
       }
       if (!cfg.provider) cfg.provider = "nvidia";
-      if (!cfg.model) cfg.model = STATIC_PROVIDER_CATALOG[cfg.provider]?.default_model || "nvidia/nemotron-3.5-lightning-30b-a3b";
+      if (!cfg.model) cfg.model = STATIC_PROVIDER_CATALOG[cfg.provider]?.default_model || "nvidia/nemotron-3-ultra-550b-a55b";
       state.providerList = Object.entries(STATIC_PROVIDER_CATALOG).map(([id, v]) => ({ id, ...v }));
-      state.apiKeys = cfg.api_keys || {};
+      // Keep keys in session memory only on web; native Capacitor plugin holds device config.
+      state.providerKeys = cfg.provider_keys || {};
       if (cfg.mic_source) setMicSource(cfg.mic_source, false);
     } else {
       const res = await apiFetch("/api/settings");
@@ -942,16 +1215,46 @@ async function loadConfig() {
       const data = await res.json();
       cfg = data.config || {};
       state.providerList = data.providers || [];
-      state.apiKeys = cfg.api_keys || {};
+      state.providerKeys = cfg.provider_keys || {};
+      if (cfg.api_keys && typeof cfg.api_keys === "object") {
+        // Keep only non-masked status flags in memory; avoid populating raw keys back unnecessarily.
+        Object.entries(cfg.api_keys).forEach(([k, v]) => {
+          if (v && !state.providerKeys[k]) state.providerKeys[k] = true;
+        });
+      }
     }
+
+    if (cfg.ui_language) {
+      setUiLanguage(normalizeLang(cfg.ui_language), false);
+    }
+
+    const remoteReminders = cfg.reminders || (
+      "reminder_interval_min" in cfg || "break_reminders_enabled" in cfg || "notification_summary_enabled" in cfg
+        ? {
+            interval_min: cfg.reminder_interval_min ?? state.reminders.interval_min,
+            break_reminders_enabled: cfg.break_reminders_enabled ?? state.reminders.break_reminders_enabled,
+            notification_summary_enabled: cfg.notification_summary_enabled ?? state.reminders.notification_summary_enabled,
+          }
+        : null
+    );
+    applyRemindersToForm(remoteReminders || readLocalReminders());
 
     if (el.selectProvider && cfg.provider) {
       el.selectProvider.value = cfg.provider;
       if (el.currentProviderBadge) el.currentProviderBadge.textContent = cfg.provider.toUpperCase();
     }
     if (el.inputApiKey) {
-      el.inputApiKey.value = cfg.api_key || "";
+      // Never pre-fill plaintext secrets in browser inputs; rely on masked status badge.
+      el.inputApiKey.value = "";
+      const hasKey = Boolean(
+        (state.providerKeys && state.providerKeys[cfg.provider || "nvidia"]) ||
+        (state.apiKeys && state.apiKeys[cfg.provider || "nvidia"])
+      );
+      el.inputApiKey.placeholder = hasKey
+        ? `${t("settings.keyConfigured", state.uiLanguage)} (••••)`
+        : t("settings.apiKeyPlaceholder", state.uiLanguage);
     }
+    updateApiKeyStatusBadge(cfg.provider || "nvidia");
     if (el.inputBaseUrl) {
       el.inputBaseUrl.value = cfg.base_url || _providerCanonicalBaseUrl(cfg.provider || "nvidia");
     }
@@ -960,6 +1263,7 @@ async function loadConfig() {
     await loadTtsCatalog(cfg.response_language || "en-us", cfg.tts_voice);
   } catch (err) {
     console.warn("Failed to load /api/settings:", err);
+    applyRemindersToForm(readLocalReminders());
   }
 }
 
@@ -1076,44 +1380,75 @@ async function saveLlmConfig() {
   const provider = el.selectProvider.value;
   const customModel = el.inputCustomModel.value.trim();
   const model = customModel || el.selectModel.value;
-  const key = el.inputApiKey.value.trim();
+  const rawKey = el.inputApiKey.value.trim();
+  const key = isMaskedSecret(rawKey) ? "" : rawKey;
   const baseUrl = (el.inputBaseUrl ? el.inputBaseUrl.value.trim() : "") || _providerCanonicalBaseUrl(provider);
 
   try {
     if (isPhoneDirectMode()) {
       const plugin = mobilePlugin();
-      const payload = { provider, model, api_key: key, base_url: baseUrl };
-      state.apiKeys = { ...(state.apiKeys || {}), [provider]: key };
-      localStorage.setItem("lobo_phone_cfg", JSON.stringify({ ...payload, api_keys: state.apiKeys }));
-      if (plugin && typeof plugin.saveConfig === "function") {
-        await plugin.saveConfig(payload);
+      // Keep API key in session memory only; never write raw secrets to browser localStorage.
+      if (key) {
+        state.apiKeys = { ...(state.apiKeys || {}), [provider]: key };
+        state.providerKeys = { ...(state.providerKeys || {}), [provider]: true };
       }
+      const nonSecretCfg = {
+        provider,
+        model,
+        base_url: baseUrl,
+        ui_language: state.uiLanguage,
+        reminders: state.reminders,
+      };
+      localStorage.setItem("lobo_phone_cfg", JSON.stringify(nonSecretCfg));
+      if (plugin && typeof plugin.saveConfig === "function") {
+        const nativePayload = key ? { ...nonSecretCfg, api_key: key } : nonSecretCfg;
+        await plugin.saveConfig(nativePayload);
+      }
+      if (el.inputApiKey) {
+        el.inputApiKey.value = "";
+        const hasKey = Boolean(state.providerKeys[provider] || state.apiKeys[provider]);
+        el.inputApiKey.placeholder = hasKey
+          ? `${t("settings.keyConfigured", state.uiLanguage)} (••••)`
+          : t("settings.apiKeyPlaceholder", state.uiLanguage);
+      }
+      updateApiKeyStatusBadge(provider);
       el.llmStatusMsg.className = "status-msg-box success";
       el.llmStatusMsg.style.display = "block";
-      el.llmStatusMsg.textContent = `✔ Phone Direct Little Hermes set to ${provider} (${model}).`;
+      el.llmStatusMsg.textContent = `✔ Phone Direct Little Hermes set to ${provider} (${model}). API key kept in session memory only (not saved to localStorage).`;
       if (el.currentProviderBadge) el.currentProviderBadge.textContent = provider.toUpperCase();
       synth.play("SUCCESS");
       return;
     }
 
+    const reqBody = {
+      provider,
+      model,
+      base_url: baseUrl,
+    };
+    if (key) reqBody.api_key = key;
+
     const res = await apiFetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        provider,
-        model,
-        api_key: key,
-        base_url: baseUrl,
-      }),
+      body: JSON.stringify(reqBody),
     });
     const result = await res.json();
     if (result.status === "ok") {
       const cfg = result.config || {};
-      state.apiKeys = cfg.api_keys || state.apiKeys;
+      state.providerKeys = { ...(state.providerKeys || {}), ...(cfg.provider_keys || {}) };
+      if (key) state.providerKeys[provider] = true;
+      if (el.inputApiKey) {
+        el.inputApiKey.value = "";
+        const hasKey = Boolean(state.providerKeys[provider] || cfg.api_key);
+        el.inputApiKey.placeholder = hasKey
+          ? `${t("settings.keyConfigured", state.uiLanguage)} (••••)`
+          : t("settings.apiKeyPlaceholder", state.uiLanguage);
+      }
+      updateApiKeyStatusBadge(provider);
       if (el.inputBaseUrl && cfg.base_url) el.inputBaseUrl.value = cfg.base_url;
       el.llmStatusMsg.className = "status-msg-box success";
       el.llmStatusMsg.style.display = "block";
-      if (!cfg.api_key) {
+      if (!cfg.api_key && !state.providerKeys[provider]) {
         el.llmStatusMsg.className = "status-msg-box error";
         el.llmStatusMsg.textContent = `Saved ${provider}, but no API key is configured for ${provider} yet.`;
       } else {
@@ -1812,7 +2147,14 @@ function setupEvents() {
       const p = el.selectProvider.value;
       if (el.currentProviderBadge) el.currentProviderBadge.textContent = p.toUpperCase();
       if (el.inputBaseUrl) el.inputBaseUrl.value = _providerCanonicalBaseUrl(p);
-      if (el.inputApiKey) el.inputApiKey.value = (state.apiKeys && state.apiKeys[p]) || "";
+      if (el.inputApiKey) {
+        el.inputApiKey.value = (state.apiKeys && state.apiKeys[p]) || "";
+        const hasKey = Boolean((state.providerKeys && state.providerKeys[p]) || (state.apiKeys && state.apiKeys[p]));
+        el.inputApiKey.placeholder = hasKey
+          ? `${t("settings.keyConfigured", state.uiLanguage)} (••••)`
+          : t("settings.apiKeyPlaceholder", state.uiLanguage);
+      }
+      updateApiKeyStatusBadge(p);
       if (el.llmStatusMsg) {
         el.llmStatusMsg.style.display = "none";
       }
@@ -1831,13 +2173,62 @@ function setupEvents() {
     el.btnToggleKeyVis.addEventListener("click", () => {
       if (el.inputApiKey.type === "password") {
         el.inputApiKey.type = "text";
-        el.btnToggleKeyVis.textContent = "Hide";
+        el.btnToggleKeyVis.textContent = t("settings.hide", state.uiLanguage);
       } else {
         el.inputApiKey.type = "password";
-        el.btnToggleKeyVis.textContent = "Show";
+        el.btnToggleKeyVis.textContent = t("settings.show", state.uiLanguage);
       }
     });
   }
+
+  // Live Language Switchers (Header + Settings)
+  if (el.selectUiLang) {
+    el.selectUiLang.addEventListener("change", () => setUiLanguage(el.selectUiLang.value, true));
+  }
+  if (el.selectSettingsLang) {
+    el.selectSettingsLang.addEventListener("change", () => setUiLanguage(el.selectSettingsLang.value, true));
+  }
+
+  // Reminder Preferences
+  if (el.btnSaveReminders) {
+    el.btnSaveReminders.addEventListener("click", saveReminders);
+  }
+
+  // Replayable 4-Step Onboarding Tour
+  if (el.btnReplayTour) {
+    el.btnReplayTour.addEventListener("click", () => openOnboardingTour(0));
+  }
+  if (el.btnSettingsReplayTour) {
+    el.btnSettingsReplayTour.addEventListener("click", () => openOnboardingTour(0));
+  }
+  if (el.btnCloseTourModal) {
+    el.btnCloseTourModal.addEventListener("click", () => closeOnboardingTour(true));
+  }
+  if (el.btnTourSkip) {
+    el.btnTourSkip.addEventListener("click", () => closeOnboardingTour(true));
+  }
+  if (el.btnTourBack) {
+    el.btnTourBack.addEventListener("click", () => {
+      state.tourStep = Math.max(0, state.tourStep - 1);
+      renderTourStep();
+    });
+  }
+  if (el.btnTourNext) {
+    el.btnTourNext.addEventListener("click", () => {
+      if (state.tourStep >= TOUR_STEPS.length - 1) {
+        closeOnboardingTour(true);
+      } else {
+        state.tourStep += 1;
+        renderTourStep();
+      }
+    });
+  }
+  document.addEventListener("keydown", handleTourFocusTrap);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && el.wifiSetupModal && el.wifiSetupModal.style.display !== "none") {
+      el.wifiSetupModal.style.display = "none";
+    }
+  });
 
   // Kokoro v1.0 Voice Settings
   if (el.selectTtsLang) {
@@ -1867,6 +2258,12 @@ function setupEvents() {
   // SD Files
   if (el.vaultDropzone && el.vaultFileInput) {
     el.vaultDropzone.addEventListener("click", () => el.vaultFileInput.click());
+    el.vaultDropzone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        el.vaultFileInput.click();
+      }
+    });
     el.vaultDropzone.addEventListener("dragover", (e) => {
       e.preventDefault();
       el.vaultDropzone.classList.add("dragover");
@@ -1908,9 +2305,17 @@ function setupEvents() {
     });
   }
 
-  // PTT Microphone
+  // PTT Microphone — immediately emit LISTENING UI state before dispatching trigger
   if (el.btnPtt) {
     el.btnPtt.addEventListener("click", () => {
+      const listeningText = t("status.listening", state.uiLanguage);
+      state.robotState = "LISTENING";
+      state.robotDetail = listeningText;
+      syncFaceEmotion("LISTENING");
+      if (el.faceStatePill) el.faceStatePill.textContent = "LISTENING";
+      if (el.faceTicker) el.faceTicker.textContent = listeningText;
+      el.btnPtt.classList.add("recording");
+      el.btnPtt.setAttribute("aria-pressed", "true");
       sendBusAction({ type: "voice_trigger", micSource: state.micSource });
       synth.play("TICK");
     });
@@ -2107,15 +2512,19 @@ function updateMicSourceDisplays() {
   const effectivePhone = src === "phone" || (src === "auto" && !state.esp32Connected);
   let hint = "";
   if (src === "phone") {
-    hint = "Phone Mic forced (Android STT)";
+    hint = t("voice.hintPhoneForced", state.uiLanguage);
   } else if (src === "esp32") {
-    hint = state.esp32Connected ? "ESP32 Mic (INMP441)" : "ESP32 Offline";
+    hint = state.esp32Connected
+      ? t("voice.hintEsp32Online", state.uiLanguage)
+      : t("voice.hintEsp32Offline", state.uiLanguage);
   } else {
-    hint = state.esp32Connected ? "Auto → ESP32 Mic" : "Auto → Phone Mic";
+    hint = state.esp32Connected
+      ? t("voice.hintAutoEsp32", state.uiLanguage)
+      : t("voice.hintAutoPhone", state.uiLanguage);
   }
   if (el.micSourceHint) {
     el.micSourceHint.textContent = hint;
-    el.micSourceHint.style.color = src === "esp32" && !state.esp32Connected ? "#dc2626" : "#71717a";
+    el.micSourceHint.style.color = src === "esp32" && !state.esp32Connected ? "#b91c1c" : "#52525b";
   }
   if (el.btnPtt) {
     el.btnPtt.title = effectivePhone
@@ -2194,6 +2603,8 @@ async function applyConnectionSettings(newMode, newHost) {
 async function init() {
   setupFaceCanvas();
   setupEvents();
+  setUiLanguage(state.uiLanguage, false);
+  applyRemindersToForm(state.reminders);
   updateGatewayDisplays();
 
   if (isPhoneDirectMode()) {
@@ -2207,6 +2618,13 @@ async function init() {
     el.btnJumpToIsland.addEventListener("click", () => switchTab("ISLAND"));
   }
   setupIslandEvents();
+
+  // First-run replayable 4-step Onboarding Tour (only once unless replayed)
+  try {
+    if (!localStorage.getItem(ONBOARDING_STORAGE_KEY)) {
+      openOnboardingTour(0);
+    }
+  } catch (_) {}
 
   await loadConfig();
   await loadIslandConfig();

@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -42,6 +43,17 @@ AGENTIC_MODE_DIR = REPO_ROOT / "agentic-mode"
 DYNAMIC_ISLAND_DIR = AGENTIC_MODE_DIR / "dynamic-island"
 KOKORO_MODEL_PATH = AGENTIC_MODE_DIR / "models" / "kokoro" / "kokoro-v1.0.onnx"
 KOKORO_VOICES_PATH = AGENTIC_MODE_DIR / "models" / "kokoro" / "voices-v1.0.bin"
+LOCAL_WHISPER_TURBO_DIR = AGENTIC_MODE_DIR / "models" / "whisper" / "large-v3-turbo"
+
+
+def resolve_default_whisper_model() -> str:
+    """Prefer local offline faster-whisper large-v3-turbo when installed, else base.en."""
+    env_model = (os.getenv("WHISPER_MODEL") or "").strip()
+    if env_model:
+        return env_model
+    if (LOCAL_WHISPER_TURBO_DIR / "model.bin").is_file():
+        return str(LOCAL_WHISPER_TURBO_DIR)
+    return "base.en"
 
 if str(AGENTIC_MODE_DIR) not in sys.path:
     sys.path.insert(0, str(AGENTIC_MODE_DIR))
@@ -59,6 +71,8 @@ from brain.pb_protocol import (  # type: ignore
     decode_frame,
     decode_msgpack,
     encode_control_frame,
+    encode_frame,
+    iter_ima_adpcm_8k_downlink_payloads,
 )
 from brain.stt_whisper import WhisperSTT, pcm16_to_float32  # type: ignore
 from brain.tts_kokoro import (  # type: ignore
@@ -68,6 +82,8 @@ from brain.tts_kokoro import (  # type: ignore
     sanitize_for_speech,
 )
 from brain_router import PCBrainRouter, RouterContext  # type: ignore
+from harness_tool_bridge import resolve_loopback_token  # type: ignore
+from hermes_desktop_harness import prewarm_hermes_runtime  # type: ignore
 from udp_voice_engine import DesktopMicVoiceEngine, UdpVoiceEngine, match_wake_and_extract_command  # type: ignore
 
 logging.basicConfig(
@@ -150,6 +166,24 @@ def _is_allowed_lan_peer(host: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         return ip in _LINK_LOCAL_IPV6_NET
     return False
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True only when host is a loopback IPv4/IPv6 address or localhost."""
+    if not host or not isinstance(host, str):
+        return False
+    clean = host.strip()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    if "%" in clean:
+        clean = clean.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(clean)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return ip.is_loopback
+    except ValueError:
+        return clean.lower() in ("localhost", "127.0.0.1", "::1")
 
 
 def _extract_stt_auth_token(headers: dict[str, str]) -> str:
@@ -362,19 +396,34 @@ class PCVoiceIslandBridge:
         mic_source: str = "desktop",
         load_models: bool = True,
         stt_http_port: Optional[int] = None,
-        stt_http_host: str = "0.0.0.0",
+        stt_http_host: Optional[str] = None,
+        local_only: bool = False,
     ) -> None:
         self.esp32_host = esp32_host
         self.whisper_model = whisper_model
-        self.whisper_language = whisper_language
+        norm_init_lang = (whisper_language or "en").strip().lower()
+        if norm_init_lang.startswith("te") or norm_init_lang == "telugu":
+            norm_init_lang = "te"
+        elif norm_init_lang.startswith("hi") or norm_init_lang == "hindi":
+            norm_init_lang = "hi"
+        elif norm_init_lang == "auto":
+            norm_init_lang = "auto"
+        else:
+            norm_init_lang = "en"
+        self.whisper_language = norm_init_lang
+        self._ui_language_path = REPO_ROOT / "storage" / "ui_language.json"
+        self._persist_ui_language = bool(load_models)
         self.kokoro_voice = kokoro_voice
         self.voice_speed = voice_speed
         self.launch_island = launch_island
         self.lock_host = lock_host
+        self.local_only = bool(
+            local_only or os.getenv("LOBO_LOCAL_ONLY", "").strip().lower() in ("1", "true", "yes")
+        )
         norm_mic = (mic_source or "desktop").strip().lower()
         self.mic_source = norm_mic if norm_mic in ("desktop", "esp32", "auto") else "desktop"
         self.stt_http_port = _resolve_stt_http_port(stt_http_port)
-        self.stt_http_host = stt_http_host
+        self.stt_http_host = stt_http_host if stt_http_host else ("127.0.0.1" if self.local_only else "0.0.0.0")
         self._stt_http_server: Optional[asyncio.AbstractServer] = None
 
         secret_hex = (
@@ -400,8 +449,10 @@ class PCVoiceIslandBridge:
         self._ed25519_private_key, self._bridge_device_id, self._bridge_pub_hex = (
             self._load_or_create_ed25519_identity()
         )
+        bus_host = "127.0.0.1" if self.local_only else "0.0.0.0"
         self.bus = BrainBus(
-            host="0.0.0.0",
+            host=bus_host,
+            ui_host="127.0.0.1" if self.local_only or os.getenv("LOBO_ALLOW_LAN_UI_WS", "").strip().lower() not in ("1", "true", "yes") else "0.0.0.0",
             ui_port=8765,
             esp32_port=8443,
             consent_gate=self.consent_gate,
@@ -409,11 +460,22 @@ class PCVoiceIslandBridge:
             on_notification_update=self._on_bus_notification_update,
             on_weather_update=self._on_bus_weather_update,
             on_esp32_control_forward=self._forward_control_to_outbound_ws,
+            on_esp32_relay_rpc_res=self._on_ble_relay_rpc_res,
+            on_ui_language_change=self._on_ui_language_change,
+            on_passkey_submit=self._on_passkey_submit,
+            on_esp32_link_changed=self._on_esp32_link_changed,
+            has_direct_esp32_ws=lambda: self._esp32_ws_client is not None,
         )
         self.stt: Optional[WhisperSTT] = None
         self.tts: Optional[KokoroTTS] = None
-        self.ctx = RouterContext(esp32_rpc=self.send_esp32_rpc, consent_gate=self.consent_gate)
+        self.ctx = RouterContext(
+            esp32_rpc=self.send_esp32_rpc,
+            consent_gate=self.consent_gate,
+            harness_http_token=resolve_loopback_token(None),
+        )
+        self.ctx.language = "en" if self.whisper_language == "auto" else self.whisper_language
         self.router = PCBrainRouter(self.ctx)
+        self.router.on_hermes_step = self._on_hermes_step
         self.udp_engine: Optional[UdpVoiceEngine] = None
         self.desktop_mic_engine: Optional[DesktopMicVoiceEngine] = None
 
@@ -428,9 +490,25 @@ class PCVoiceIslandBridge:
         self._route_task: Optional[asyncio.Task[str]] = None
         self._route_cancel_event: Optional[threading.Event] = None
         self._speak_task: Optional[asyncio.Task[None]] = None
+        self._listen_watchdog_task: Optional[asyncio.Task[None]] = None
+        self._is_speaking_local: bool = False
+        self._local_speak_cooldown_until: float = 0.0
         self._pending_esp32_replies: list[tuple[str, int]] = []
         self._latest_weather: dict[str, Any] = {"temp": "", "city": "", "desc": ""}
         self._last_clock_sync_ts: float = 0.0
+        self._last_turn_metrics: dict[str, Any] = {}
+        self._current_turn_start_ts: float = 0.0
+        self._current_route_ms: float = 0.0
+        self._gpu_probe_cache: dict[str, Any] = {
+            "gpuPercent": 0,
+            "gpuTempC": 0,
+            "vramUsedGb": 0.0,
+            "vramTotalGb": 0.0,
+            "gpuClockMhz": 0,
+            "gpuPowerW": 0,
+            "fanRpm": 0,
+            "last_ts": 0.0,
+        }
         self._latest_media: dict[str, Any] = {
             "title": "",
             "artist": "",
@@ -439,35 +517,84 @@ class PCVoiceIslandBridge:
             "playing": False,
         }
         self._unread_count = 0
+        self._esp32_ws_authenticated = False
+        self._is_ble_audio_streaming = False
+        self._is_synthesizing_tts = False
+        self._task_iteration = 0
+        self._last_task_hud_ts: float = 0.0
+        # Per-connection desktop session passkey gate (locked on every Max Lobo connect/disconnect)
+        self._passkey_unlocked: bool = False
+        self._passkey_pending: bool = False
+        self._passkey_event: Optional[asyncio.Event] = None
+        self._passkey_cancelled: bool = False
+        self._passkey_attempts: int = 0
+        self._last_esp32_linked: bool = False
 
         if load_models:
             self.load_models()
 
     def load_models(self) -> None:
         """Load offline Whisper STT + Silero VAD + Kokoro ONNX models with HF snapshot check."""
-        hf_home = Path(os.getenv("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
-        repo_id = self.whisper_model.replace("/", "--")
-        candidates = [
-            hf_home / "hub" / f"models--Systran--faster-whisper-{repo_id}",
-            hf_home / "hub" / f"models--{repo_id}",
-        ]
-        if any(any(c.glob("snapshots/*/model.bin")) for c in candidates) and not os.getenv("HF_HUB_OFFLINE"):
-            os.environ["HF_HUB_OFFLINE"] = "1"
-            logger.info("Using complete offline Faster-Whisper snapshot: %s", self.whisper_model)
+        local_dir = Path(self.whisper_model)
+        if local_dir.is_dir() and (local_dir / "model.bin").is_file():
+            if not os.getenv("HF_HUB_OFFLINE"):
+                os.environ["HF_HUB_OFFLINE"] = "1"
+            if "large-v3-turbo" in str(local_dir).lower() and not os.getenv("WHISPER_HOTWORDS"):
+                # Keep hotwords minimal (wake word only) so Whisper never hallucinates specific
+                # apps/sites like "DeepSeek" or "F1" during soft speech or background audio.
+                os.environ["WHISPER_HOTWORDS"] = "Hey Max"
+            logger.info("Using local offline Faster-Whisper model directory: %s", local_dir)
+        else:
+            hf_home = Path(os.getenv("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
+            repo_id = self.whisper_model.replace("/", "--")
+            candidates = [
+                hf_home / "hub" / f"models--Systran--faster-whisper-{repo_id}",
+                hf_home / "hub" / f"models--{repo_id}",
+            ]
+            if any(any(c.glob("snapshots/*/model.bin")) for c in candidates) and not os.getenv("HF_HUB_OFFLINE"):
+                os.environ["HF_HUB_OFFLINE"] = "1"
+                logger.info("Using complete offline Faster-Whisper snapshot: %s", self.whisper_model)
 
         if self.stt is None:
             self.stt = WhisperSTT(
                 model_size=self.whisper_model,
-                vad_threshold=0.30,
+                vad_threshold=0.25,
                 language=self.whisper_language,
             )
         if self.tts is None:
+            speaker_mode = os.getenv("PC_LOCAL_SPEAKER", "auto").strip().lower()
             self.tts = KokoroTTS(
                 KOKORO_MODEL_PATH,
                 KOKORO_VOICES_PATH,
                 default_voice=self.kokoro_voice,
-                playback_enabled=(os.getenv("PC_LOCAL_SPEAKER", "0") == "1"),
+                playback_enabled=(speaker_mode != "0"),
             )
+
+    def _on_ui_language_change(self, lang: str) -> None:
+        norm = (lang or "en").strip().lower()
+        if norm.startswith("te") or norm == "telugu":
+            code = "te"
+        elif norm.startswith("hi") or norm == "hindi":
+            code = "hi"
+        else:
+            code = "en"
+        self.whisper_language = code
+        if self.stt is not None:
+            self.stt.language = code
+        self.ctx.language = code
+        harness = getattr(self.router, "_hermes_harness", None)
+        if harness is not None and getattr(harness, "context", None) is not None:
+            harness.context.language = code
+        if getattr(self, "_persist_ui_language", False) and os.getenv("LOBO_PERSIST_UI_LANGUAGE", "1").strip().lower() not in ("0", "false", "no"):
+            try:
+                self._ui_language_path.parent.mkdir(parents=True, exist_ok=True)
+                self._ui_language_path.write_text(
+                    json.dumps({"language": code}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except Exception as exc:
+                logger.debug("Could not persist UI language: %s", exc)
+        logger.info("Voice pipeline switched live to language=%s (Whisper STT + Hermes + TTS)", code)
 
     async def _on_bus_media_update(self, media: dict[str, Any]) -> None:
         self._latest_media = dict(media)
@@ -481,6 +608,192 @@ class PCVoiceIslandBridge:
         self.ctx.recent_notifications.append({"app": app, "title": title, "body": body})
         if len(self.ctx.recent_notifications) > 20:
             self.ctx.recent_notifications = self.ctx.recent_notifications[-20:]
+
+    _TOOL_DISPLAY_LABELS: dict[str, str] = {
+        "lobo_inspect_ui": "Inspecting UI",
+        "lobo_ui_act": "Clicking UI",
+        "lobo_memory": "Checking Memory",
+        "lobo_desktop_media_and_os": "Desktop Action",
+        "lobo_find_largest_files": "Scanning Files",
+        "lobo_esp32_control": "Syncing Max",
+        "lobo_mobile_delegate": "Phone Task",
+        "terminal": "Running Shell",
+        "browser_exec": "Browser Task",
+        "web_search": "Web Search",
+        "web_extract": "Reading Page",
+        "vision_analyze": "Analyzing Screen",
+        "computer_use": "GUI Control",
+        "read_file": "Reading File",
+        "write_file": "Writing File",
+        "patch": "Editing File",
+        "search_files": "Searching Files",
+    }
+
+    def _on_hermes_step(self, event: dict[str, Any]) -> None:
+        """Broadcast live Hermes step/tool updates & progress bar to UI AND Max (ESP32-S3 LCD)."""
+        loop = self.bus.loop or self.ctx.loop
+        if loop is None or loop.is_closed():
+            return
+
+        kind = str(event.get("kind") or "")
+        tool = str(event.get("tool") or "").strip()
+        detail = str(event.get("detail") or "").strip()
+        step_num = event.get("step")
+        pretty_tool = self._TOOL_DISPLAY_LABELS.get(tool, tool.replace("_", " ").title()) if tool else ""
+
+        hud_payload: Optional[dict[str, Any]] = None
+        if kind == "run_start":
+            self._task_iteration = 0
+            self.bus.set_state_threadsafe("THINKING", (detail or "Starting task...")[:56])
+            hud_payload = {
+                "active": True,
+                "iteration": 0,
+                "maxIterations": 24,
+                "progressPct": 8,
+                "title": "Thinking...",
+                "emotion": int(EmotionId.FOCUSED),
+                "navigate": True,
+            }
+        elif kind == "orch_plan":
+            total_steps = max(1, int(event.get("total_steps") or 1))
+            plan_lbl = (detail or f"Plan: {total_steps} steps")[:22]
+            self.bus.set_state_threadsafe("THINKING", (detail or plan_lbl)[:56])
+            hud_payload = {
+                "active": True,
+                "iteration": 0,
+                "maxIterations": total_steps,
+                "progressPct": 12,
+                "title": plan_lbl,
+                "emotion": int(EmotionId.FOCUSED),
+            }
+        elif kind == "orch_step":
+            s_idx = max(1, int(step_num) if isinstance(step_num, int) else 1)
+            total_steps = max(s_idx, int(event.get("total_steps") or s_idx))
+            pct = min(90, max(14, int(((s_idx - 1) / max(1, total_steps)) * 80) + 14))
+            lbl = (detail or f"Step {s_idx}/{total_steps}")[:22]
+            self.bus.set_state_threadsafe("THINKING", (detail or lbl)[:56])
+            hud_payload = {
+                "active": True,
+                "iteration": s_idx,
+                "maxIterations": total_steps,
+                "progressPct": pct,
+                "title": lbl,
+                "emotion": int(EmotionId.FOCUSED),
+            }
+        elif kind == "orch_review":
+            s_idx = max(1, int(step_num) if isinstance(step_num, int) else 1)
+            lbl = (detail or f"Checking step {s_idx}")[:22]
+            self.bus.set_state_threadsafe("THINKING", (detail or lbl)[:56])
+            hud_payload = {
+                "active": True,
+                "iteration": s_idx,
+                "maxIterations": max(s_idx, int(event.get("total_steps") or s_idx)),
+                "progressPct": min(94, 25 + s_idx * 15),
+                "title": lbl,
+                "emotion": int(EmotionId.FOCUSED),
+            }
+        elif kind == "verifying":
+            lbl = (detail or "VL checking screen")[:22]
+            self.bus.set_state_threadsafe("THINKING", lbl[:56])
+            hud_payload = {
+                "active": True,
+                "iteration": max(1, self._task_iteration),
+                "maxIterations": 24,
+                "progressPct": 93,
+                "title": lbl,
+                "emotion": int(EmotionId.FOCUSED),
+            }
+        elif kind == "orch_complete":
+            done_ok = bool(event.get("ok"))
+            total_steps = max(1, int(event.get("total_steps") or max(1, self._task_iteration)))
+            hud_payload = {
+                "active": True if done_ok else False,
+                "iteration": total_steps,
+                "maxIterations": total_steps,
+                "progressPct": 100 if done_ok else 0,
+                "title": "Verified!" if done_ok else (detail or "Stopped")[:22],
+                "emotion": int(EmotionId.HAPPY if done_ok else EmotionId.IDLE),
+            }
+        elif kind == "tool_start" and tool:
+            self._task_iteration = min(24, int(self._task_iteration) + 1)
+            pct = min(92, 12 + self._task_iteration * 11)
+            lbl = (pretty_tool or tool)[:22]
+            self.bus.set_state_threadsafe("TOOL_CALL", (f"{lbl}: {detail}" if detail else lbl)[:56])
+            hud_payload = {
+                "active": True,
+                "iteration": self._task_iteration,
+                "maxIterations": 24,
+                "progressPct": pct,
+                "title": lbl,
+                "emotion": int(EmotionId.FOCUSED),
+            }
+        elif kind == "tool_complete" and tool:
+            pct = min(94, 15 + self._task_iteration * 11)
+            lbl = f"Checked {pretty_tool}"[:22]
+            self.bus.set_state_threadsafe("THINKING", lbl[:56])
+            hud_payload = {
+                "active": True,
+                "iteration": max(1, self._task_iteration),
+                "maxIterations": 24,
+                "progressPct": pct,
+                "title": lbl,
+                "emotion": int(EmotionId.FOCUSED),
+            }
+        elif kind == "step":
+            if isinstance(step_num, int) and step_num > self._task_iteration:
+                self._task_iteration = min(24, step_num)
+            pct = min(90, 10 + max(1, self._task_iteration) * 10)
+            step_lbl = (detail or (f"Thinking #{self._task_iteration}" if self._task_iteration else "Thinking..."))[:22]
+            self.bus.set_state_threadsafe("THINKING", step_lbl[:56])
+            hud_payload = {
+                "active": True,
+                "iteration": max(1, self._task_iteration),
+                "maxIterations": 24,
+                "progressPct": pct,
+                "title": step_lbl,
+                "emotion": int(EmotionId.FOCUSED),
+            }
+        elif kind == "run_end":
+            done_ok = detail.lower().startswith("completed")
+            hud_payload = {
+                "active": False,
+                "iteration": max(1, self._task_iteration),
+                "maxIterations": 24,
+                "progressPct": 100 if done_ok else 0,
+                "title": "Done!" if done_ok else "Stopped",
+                "emotion": int(EmotionId.HAPPY if done_ok else EmotionId.IDLE),
+            }
+            if self._route_task is None and self._speak_task is None:
+                self.bus.set_state_threadsafe("IDLE", "Ready")
+
+        payload = {"type": "hermes_step", **event}
+        ui_progress = {"type": "task_progress", **hud_payload} if hud_payload is not None else None
+        now_m = time.monotonic()
+        should_send_esp = bool(
+            hud_payload is not None
+            and (
+                kind in ("run_start", "run_end", "tool_start", "orch_plan", "orch_step", "orch_complete", "verifying")
+                or (now_m - self._last_task_hud_ts) >= 0.30
+            )
+        )
+        if should_send_esp:
+            self._last_task_hud_ts = now_m
+
+        async def _dispatch() -> None:
+            await self.bus.broadcast_ui(payload)
+            if ui_progress is not None:
+                await self.bus.broadcast_ui(ui_progress)
+            if should_send_esp and hud_payload is not None:
+                await self.send_esp32_rpc("TASK_PROGRESS_HUD", hud_payload)
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            loop.create_task(_dispatch())
+        else:
+            asyncio.run_coroutine_threadsafe(_dispatch(), loop)
 
     async def _on_bus_weather_update(self, msg: dict[str, Any]) -> None:
         self._latest_weather = {
@@ -507,6 +820,9 @@ class PCVoiceIslandBridge:
         city = str(self._latest_weather.get("city") or "").strip()
         if city:
             payload["city"] = city[:32]
+        desc = str(self._latest_weather.get("desc") or "").strip().lower()
+        if desc:
+            payload["weatherCondition"] = desc[:24]
         self._last_clock_sync_ts = time.monotonic()
         return await self.send_esp32_rpc("clock_sync", payload)
 
@@ -514,30 +830,52 @@ class PCVoiceIslandBridge:
         """Forward control frames (e.g. TOUCH_2FA_CHALLENGE) over outbound ESP32 WS connection."""
         ws = self._esp32_ws_client
         if ws is None:
+            if (
+                frame_type == FrameType.TOUCH_2FA_CHALLENGE
+                and self.bus.esp32_authenticated_count == 0
+                and not self.bus.ble_relay_connected
+            ):
+                logger.warning(
+                    "TOUCH_2FA_CHALLENGE emitted, but neither ESP32-S3 Wi-Fi WS nor WebBLE relay is currently connected (Dynamic Island only)."
+                )
             return
         self._ws_seq = (self._ws_seq + 1) & 0xFFFF
         frame = encode_control_frame(frame_type, payload_obj, seq_id=self._ws_seq)
         try:
             await ws.send(frame)
+            if frame_type == FrameType.TOUCH_2FA_CHALLENGE:
+                cid = payload_obj.get("challengeId", "") if isinstance(payload_obj, dict) else ""
+                logger.info("Forwarded TOUCH_2FA_CHALLENGE %s to Max (ESP32-S3 WS).", cid)
         except Exception as exc:
             logger.debug("Outbound ESP32 control send failed: %s", exc)
             if self._esp32_ws_client is ws:
                 self._esp32_ws_client = None
+                self._esp32_ws_authenticated = False
+                self._on_esp32_link_changed(False, "wifi_outbound")
 
-    async def send_esp32_rpc(self, method: str, params: dict[str, Any]) -> bool:
-        """Send an authenticated/harness RPC over WS (:8443) to ESP32 if connected."""
+    def _on_ble_relay_rpc_res(self, res_obj: dict[str, Any]) -> None:
+        res_call_id = str(res_obj.get("callId") or "")
+        fut = self._pending_rpc_futures.get(res_call_id)
+        if fut is not None and not fut.done():
+            fut.set_result(bool(res_obj.get("success", False)))
+
+    async def send_esp32_rpc(self, method: str, params: dict[str, Any], *, wait_ack: Optional[bool] = None) -> bool:
+        """Send an authenticated/harness RPC over Wi-Fi WS (:8443) or desktop WebBLE relay to ESP32."""
+        if wait_ack is None:
+            # Real-time UI/HUD updates are fire-and-forget so wake/task/speech never stalls 1.5s
+            wait_ack = method not in ("voice.listen_start", "voice.state", "TASK_PROGRESS_HUD", "telemetry_sync")
         call_id = f"pc_{int(time.time() * 1000)}_{self._ws_seq & 0xFFFF}"
         self._ws_seq = (self._ws_seq + 1) & 0xFFFF
-        if self.bus.esp32_connected_count > 0:
+        if self.bus.esp32_authenticated_count > 0:
             await self.bus._broadcast_esp32_control(
                 FrameType.HARNESS_RPC_REQ,
                 {"callId": call_id, "method": method, "params": params},
             )
-            return self.bus.esp32_connected_count > 0 or self._esp32_ws_client is not None
+            return self.bus.esp32_authenticated_count > 0 or self._esp32_ws_client is not None
         if self._esp32_ws_client is not None:
             loop = asyncio.get_running_loop()
             fut: Optional[asyncio.Future[bool]] = None
-            if self._ws_recv_active:
+            if wait_ack and self._ws_recv_active:
                 fut = loop.create_future()
                 self._pending_rpc_futures[call_id] = fut
             try:
@@ -555,6 +893,33 @@ class PCVoiceIslandBridge:
                 return False
             except Exception:
                 self._esp32_ws_client = None
+                self._esp32_ws_authenticated = False
+                self._on_esp32_link_changed(False, "wifi_outbound")
+                return False
+            finally:
+                self._pending_rpc_futures.pop(call_id, None)
+        if self.bus.ble_relay_connected:
+            # Keep BLE bandwidth dedicated to voice packets while TTS audio is streaming
+            if method == "telemetry_sync" and self._is_ble_audio_streaming:
+                return False
+            frame = encode_control_frame(
+                FrameType.HARNESS_RPC_REQ,
+                {"callId": call_id, "method": method, "params": params},
+                seq_id=self._ws_seq,
+            )
+            loop = asyncio.get_running_loop()
+            fut_ble: Optional[asyncio.Future[bool]] = None
+            if wait_ack:
+                fut_ble = loop.create_future()
+                self._pending_rpc_futures[call_id] = fut_ble
+            try:
+                sent = await self.bus.send_ble_relay_frame(frame, prefer_no_response=False)
+                if not sent:
+                    return False
+                if fut_ble is not None:
+                    return await asyncio.wait_for(fut_ble, timeout=2.0)
+                return True
+            except asyncio.TimeoutError:
                 return False
             finally:
                 self._pending_rpc_futures.pop(call_id, None)
@@ -625,26 +990,55 @@ class PCVoiceIslandBridge:
             )
         return payload
 
+    @staticmethod
+    def _get_local_lan_ip(peer_ip: str = "8.8.8.8") -> str:
+        """Resolve the PC's outbound LAN IPv4 address reaching peer_ip (never returns peer_ip)."""
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.connect((peer_ip, 80))
+                local_ip = str(sock.getsockname()[0] or "").strip()
+                if local_ip and not local_ip.startswith("127.") and local_ip != peer_ip:
+                    return local_ip
+            finally:
+                sock.close()
+        except OSError:
+            pass
+        return "127.0.0.1"
+
     async def _maintain_esp32_ws_client(self) -> None:
         """Auto-connect outbound WS client to ESP32 (:8443/ws) when discovered on LAN."""
         import websockets
 
         seq = 1
+        backoff_sec = 3.0
+        last_reject_warn_ts = 0.0
+        last_discover_ts = 0.0
         while not self._stop_requested:
             esp_ip = self.udp_engine.esp32_ip if self.udp_engine else None
-            if not esp_ip or self.bus.esp32_connected_count > 0:
+            if not esp_ip and self.udp_engine is not None and self.bus.esp32_authenticated_count == 0:
+                now_d = time.monotonic()
+                if (now_d - last_discover_ts) >= 5.0:
+                    last_discover_ts = now_d
+                    found_ip = await asyncio.to_thread(self.udp_engine.discover_and_pin)
+                    if found_ip:
+                        esp_ip = found_ip
+            if not esp_ip or self.bus.esp32_authenticated_count > 0:
                 await asyncio.sleep(2.0)
                 continue
 
             ws_url = f"ws://{esp_ip}:8443/ws"
+            t_open = time.monotonic()
+            handshake_authenticated = False
+            sent_signed_hello = False
+            end_reason = ""
             try:
                 async with websockets.connect(ws_url, open_timeout=2.5, close_timeout=1.0) as ws:
                     self._esp32_ws_client = ws
-                    logger.info("Connected outbound WebSocket to ESP32-S3 at %s", ws_url)
-                    handshake_authenticated = False
+                    logger.debug("Opened TCP/WS to ESP32-S3 at %s; awaiting Ed25519 challenge...", ws_url)
                     # Wait briefly for ESP32's initial HELLO_HANDSHAKE challenge; if none arrives, initiate HELLO
                     try:
-                        first_raw = await asyncio.wait_for(ws.recv(), timeout=0.6)
+                        first_raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
                         pending_first: Optional[bytes] = (
                             bytes(first_raw) if isinstance(first_raw, (bytes, bytearray)) else None
                         )
@@ -661,8 +1055,57 @@ class PCVoiceIslandBridge:
 
                     self._ws_recv_active = True
 
+                    async def _finish_authenticated_session() -> None:
+                        nonlocal seq, handshake_authenticated, backoff_sec
+                        if handshake_authenticated:
+                            return
+                        handshake_authenticated = True
+                        self._esp32_ws_authenticated = True
+                        self._on_esp32_link_changed(True, "wifi_outbound")
+                        backoff_sec = 3.0
+                        pc_lan_ip = self._get_local_lan_ip(esp_ip)
+                        logger.info(
+                            "Authenticated outbound WebSocket to ESP32-S3 at %s (pc=%s, pub=%s...)",
+                            ws_url,
+                            pc_lan_ip,
+                            self._bridge_pub_hex[:12],
+                        )
+                        seq = (seq + 1) & 0xFFFF
+                        await ws.send(
+                            encode_control_frame(
+                                FrameType.MODE_TRANSITION,
+                                {
+                                    "targetMode": int(RobotMode.AGENTIC_CONNECTED),
+                                    "companionHost": pc_lan_ip,
+                                    "companionPort": 8443,
+                                    "transitionReason": "PC_VOICE_BRIDGE_READY",
+                                },
+                                seq_id=seq,
+                            )
+                        )
+                        await self.bus.broadcast_ui({"type": "esp32_status", "connected": True, "esp32Ip": esp_ip})
+                        asyncio.create_task(self.send_clock_sync())
+                        use_robot_mic = self.mic_source == "esp32"
+                        asyncio.create_task(
+                            self.send_esp32_rpc(
+                                "robot.setHardwareSettings",
+                                {
+                                    "remoteWakeMode": use_robot_mic,
+                                    "micSource": "ROBOT" if use_robot_mic else "HOST",
+                                    "silent": True,
+                                },
+                            )
+                        )
+                        if self._pending_esp32_replies and not self._stop_requested:
+                            queued = list(self._pending_esp32_replies)
+                            self._pending_esp32_replies.clear()
+                            for q_text, q_emo in queued[-2:]:
+                                asyncio.create_task(
+                                    self._speak_text(q_text, emotion_id=q_emo, epoch=self._turn_epoch)
+                                )
+
                     async def _process_ws_raw(raw_bytes: bytes) -> None:
-                        nonlocal seq, handshake_authenticated
+                        nonlocal seq, sent_signed_hello
                         try:
                             frame = decode_frame(raw_bytes)
                         except Exception:
@@ -680,6 +1123,8 @@ class PCVoiceIslandBridge:
                             except Exception:
                                 pass
                         elif frame.header.frame_type == FrameType.HEARTBEAT_PING:
+                            if not handshake_authenticated:
+                                await _finish_authenticated_session()
                             await ws.send(
                                 encode_control_frame(
                                     FrameType.HEARTBEAT_PONG,
@@ -705,51 +1150,21 @@ class PCVoiceIslandBridge:
                                 peer_hello = {}
                             esp_dev_id = str(peer_hello.get("deviceId") or "")
                             nonce = str(peer_hello.get("authChallengeNonce") or "")
-                            seq = (seq + 1) & 0xFFFF
-                            await ws.send(
-                                encode_control_frame(
-                                    FrameType.HELLO_HANDSHAKE,
-                                    self._build_hello_handshake_payload(
-                                        peer_device_id=esp_dev_id,
-                                        auth_challenge_nonce=nonce,
-                                    ),
-                                    seq_id=seq,
-                                )
-                            )
-                            seq = (seq + 1) & 0xFFFF
-                            await ws.send(
-                                encode_control_frame(
-                                    FrameType.MODE_TRANSITION,
-                                    {
-                                        "targetMode": int(RobotMode.AGENTIC_CONNECTED),
-                                        "companionHost": esp_ip,
-                                        "companionPort": 8443,
-                                        "transitionReason": "PC_VOICE_BRIDGE_READY",
-                                    },
-                                    seq_id=seq,
-                                )
-                            )
-                            if not handshake_authenticated:
-                                handshake_authenticated = True
-                                asyncio.create_task(self.send_clock_sync())
-                                use_robot_mic = self.mic_source == "esp32"
-                                asyncio.create_task(
-                                    self.send_esp32_rpc(
-                                        "robot.setHardwareSettings",
-                                        {
-                                            "remoteWakeMode": use_robot_mic,
-                                            "micSource": "ROBOT" if use_robot_mic else "HOST",
-                                            "silent": True,
-                                        },
+                            if nonce and not sent_signed_hello:
+                                sent_signed_hello = True
+                                seq = (seq + 1) & 0xFFFF
+                                await ws.send(
+                                    encode_control_frame(
+                                        FrameType.HELLO_HANDSHAKE,
+                                        self._build_hello_handshake_payload(
+                                            peer_device_id=esp_dev_id,
+                                            auth_challenge_nonce=nonce,
+                                        ),
+                                        seq_id=seq,
                                     )
                                 )
-                                if self._pending_esp32_replies and not self._stop_requested:
-                                    queued = list(self._pending_esp32_replies)
-                                    self._pending_esp32_replies.clear()
-                                    for q_text, q_emo in queued[-2:]:
-                                        asyncio.create_task(
-                                            self._speak_text(q_text, emotion_id=q_emo, epoch=self._turn_epoch)
-                                        )
+                            elif sent_signed_hello and not nonce:
+                                await _finish_authenticated_session()
 
                     if pending_first is not None:
                         await _process_ws_raw(pending_first)
@@ -759,7 +1174,7 @@ class PCVoiceIslandBridge:
                             continue
                         await _process_ws_raw(bytes(raw))
             except Exception as exc:
-                logger.debug("ESP32 outbound WS client loop ended (%s): %s", ws_url, exc)
+                end_reason = str(exc)
             finally:
                 self._ws_recv_active = False
                 for fut in self._pending_rpc_futures.values():
@@ -767,9 +1182,39 @@ class PCVoiceIslandBridge:
                         fut.set_result(False)
                 self._pending_rpc_futures.clear()
                 self._esp32_ws_client = None
-            await asyncio.sleep(3.0)
+                self._esp32_ws_authenticated = False
+                self._on_esp32_link_changed(False, "wifi_outbound")
 
-    async def _speak_text(self, text: str, *, emotion_id: int = 5, epoch: int) -> None:
+            elapsed = time.monotonic() - t_open
+            now_m = time.monotonic()
+            if not handshake_authenticated:
+                if (now_m - last_reject_warn_ts) >= 15.0:
+                    last_reject_warn_ts = now_m
+                    logger.warning(
+                        "ESP32-S3 WS auth/connect failed (%s after %.1fs, pub=%s...): %s "
+                        "(ensure firmware trusts PC bridge pubkey in hostKeys; backing off %.0fs)",
+                        ws_url,
+                        elapsed,
+                        self._bridge_pub_hex[:12],
+                        end_reason or "closed before auth ack",
+                        backoff_sec,
+                    )
+                backoff_sec = min(30.0, backoff_sec * 2.0)
+            else:
+                logger.info("ESP32-S3 WS session ended (%s after %.1fs): %s", ws_url, elapsed, end_reason or "closed")
+                await self.bus.broadcast_ui({"type": "esp32_status", "connected": False, "esp32Ip": esp_ip})
+                backoff_sec = 3.0
+            await asyncio.sleep(backoff_sec)
+
+    async def _speak_text(
+        self,
+        text: str,
+        *,
+        emotion_id: int = 5,
+        epoch: int,
+        expect_reply: bool = False,
+        navigate_home: bool = True,
+    ) -> None:
         clean = sanitize_for_speech(text)
         if not clean or not self.udp_engine or not self.tts:
             return
@@ -778,70 +1223,358 @@ class PCVoiceIslandBridge:
 
         await self.bus.broadcast_ui({"type": "reply", "text": clean})
         await self.bus.set_state("SPEAKING", clean[:56])
-        await self.send_esp32_rpc("voice.state", {"state": "SPEAKING", "detail": clean[:32], "navigate": True})
 
-        lang = os.getenv("KOKORO_LANG", "en-us")
-        samples_f32, sr = await asyncio.to_thread(
-            self.tts.synthesize,
-            clean,
-            voice=self.kokoro_voice,
-            speed=self.voice_speed,
-            lang=lang,
-        )
-        if len(samples_f32) == 0 or epoch != self._turn_epoch or self.udp_engine.is_cancelled():
-            return
-
-        pcm16 = resample_to_16khz_pcm16(samples_f32, sr)
-
-        async def _stream_esp() -> None:
-            assert self.udp_engine is not None
-            if self.udp_engine.esp32_ip:
-                await self.udp_engine.stream_pcm16_to_esp32(pcm16, emotion_id=emotion_id)
-            elif self.bus.esp32_connected_count > 0:
-                for payload in iter_esp32_audio_downlink_payloads(pcm16, emotion_id=emotion_id):
-                    if epoch != self._turn_epoch or self.udp_engine.is_cancelled():
-                        break
-                    await self.bus.send_esp32_audio_downlink(payload)
-                    await asyncio.sleep(0.018)
-
-        if self.tts.playback_enabled:
-            await asyncio.gather(
-                asyncio.to_thread(self.tts.play_blocking, samples_f32, sr),
-                _stream_esp(),
-            )
+        raw_lang = (getattr(self.ctx, "language", "") or os.getenv("KOKORO_LANG", "en-us")).strip().lower()
+        if raw_lang in ("hi", "hi-in", "hindi"):
+            lang = "hi"
+        elif raw_lang in ("te", "te-in", "telugu"):
+            lang = "te"
         else:
-            await _stream_esp()
+            lang = raw_lang or "en-us"
+        # Split multi-sentence replies (incl. Hindi/Devanagari danda '।') so chunk 1 plays fast
+        if len(clean) > 70:
+            raw_parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", clean) if p.strip()]
+            sentences = raw_parts if len(raw_parts) >= 2 else [clean]
+        else:
+            sentences = [clean]
 
-        if epoch == self._turn_epoch and not self.udp_engine.is_cancelled():
-            await self.send_esp32_rpc("voice.state", {"state": "IDLE", "detail": "Ready"})
-            await self.bus.set_state("IDLE", "Ready")
+        speaker_mode = os.getenv("PC_LOCAL_SPEAKER", "auto").strip().lower()
+        esp_reachable = bool(
+            (self.udp_engine and self._udp_recently_reachable())
+            or self.bus.esp32_authenticated_count > 0
+            or self._esp32_ws_authenticated
+            or self.bus.ble_relay_connected
+        )
+        should_play_local = bool(
+            self.tts.playback_enabled
+            and (speaker_mode == "1" or (speaker_mode != "0" and not esp_reachable))
+        )
+
+        def _gtts_synth_pcm24k(txt: str, gtts_lang: str) -> tuple[Any, int]:
+            import av  # type: ignore
+            from gtts import gTTS  # type: ignore
+
+            mp3_buf = io.BytesIO()
+            gTTS(txt, lang=gtts_lang).write_to_fp(mp3_buf)
+            mp3_buf.seek(0)
+            container = av.open(mp3_buf, format="mp3")
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=24000)
+            chunks = [
+                rf.to_ndarray().reshape(-1)
+                for fr in container.decode(audio=0)
+                for rf in resampler.resample(fr)
+            ]
+            if not chunks:
+                raise RuntimeError("gTTS returned empty audio")
+            return np.concatenate(chunks).astype(np.float32), 24000
+
+        async def _synth_chunk(chunk_text: str) -> tuple[Any, int, float]:
+            ts0 = time.monotonic()
+            self._is_synthesizing_tts = True
+            try:
+                if lang == "te":
+                    try:
+                        s_f32, s_sr = await asyncio.to_thread(_gtts_synth_pcm24k, chunk_text, "te")
+                        return s_f32, s_sr, round((time.monotonic() - ts0) * 1000.0, 1)
+                    except Exception as exc:
+                        logger.warning("Telugu gTTS failed (%s); falling back to Kokoro en-us", exc)
+                if lang == "hi":
+                    try:
+                        s_f32, s_sr = await asyncio.to_thread(
+                            self.tts.synthesize,
+                            chunk_text,
+                            voice="hf_alpha",
+                            speed=self.voice_speed,
+                            lang="hi",
+                        )
+                        if len(s_f32) > 0:
+                            return s_f32, s_sr, round((time.monotonic() - ts0) * 1000.0, 1)
+                    except Exception as exc:
+                        logger.warning("Kokoro Hindi failed (%s); falling back to gTTS hi", exc)
+                    s_f32, s_sr = await asyncio.to_thread(_gtts_synth_pcm24k, chunk_text, "hi")
+                    return s_f32, s_sr, round((time.monotonic() - ts0) * 1000.0, 1)
+
+                s_f32, s_sr = await asyncio.to_thread(
+                    self.tts.synthesize,
+                    chunk_text,
+                    voice=self.kokoro_voice,
+                    speed=self.voice_speed,
+                    lang=("en-us" if lang == "te" else lang),
+                )
+                return s_f32, s_sr, round((time.monotonic() - ts0) * 1000.0, 1)
+            finally:
+                self._is_synthesizing_tts = False
+
+        async def _stream_ws_paced(
+            payloads_iter: Any,
+            send_one: Any,
+            still_ok: Any,
+            *,
+            preburst: int = 8,
+            frame_interval_s: float = 0.020,
+        ) -> None:
+            """Pre-burst jitter cushion + monotonic deadline pacing with 1ms Windows timer."""
+            assert self.udp_engine is not None
+            winmm = None
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+
+                    winmm = ctypes.windll.winmm
+                    winmm.timeBeginPeriod(1)
+                except Exception:
+                    winmm = None
+            try:
+                t_start: Optional[float] = None
+                for p_idx, payload in enumerate(payloads_iter):
+                    if epoch != self._turn_epoch or self.udp_engine.is_cancelled() or not still_ok():
+                        break
+                    await send_one(payload)
+                    if p_idx == preburst - 1:
+                        t_start = time.monotonic()
+                    elif p_idx >= preburst and t_start is not None:
+                        target_t = t_start + (p_idx - (preburst - 1)) * frame_interval_s
+                        delay_s = target_t - time.monotonic()
+                        if delay_s > 0.002:
+                            await asyncio.sleep(delay_s)
+            finally:
+                if winmm is not None:
+                    try:
+                        winmm.timeEndPeriod(1)
+                    except Exception:
+                        pass
+
+        async def _stream_esp(pcm_bytes: bytes) -> None:
+            assert self.udp_engine is not None
+            if self._udp_recently_reachable():
+                await self.udp_engine.stream_pcm16_to_esp32(pcm_bytes, emotion_id=emotion_id)
+            elif self.bus.esp32_authenticated_count > 0:
+                await _stream_ws_paced(
+                    iter_esp32_audio_downlink_payloads(pcm_bytes, emotion_id=emotion_id),
+                    self.bus.send_esp32_audio_downlink,
+                    lambda: self.bus.esp32_authenticated_count > 0,
+                )
+            elif self._esp32_ws_authenticated and self._esp32_ws_client is not None:
+                ws = self._esp32_ws_client
+
+                async def _send_outbound(payload: bytes) -> None:
+                    self._ws_seq = (self._ws_seq + 1) & 0xFFFF
+                    await ws.send(encode_frame(FrameType.AUDIO_DOWNLINK_FRAME, payload, seq_id=self._ws_seq))
+
+                await _stream_ws_paced(
+                    iter_esp32_audio_downlink_payloads(pcm_bytes, emotion_id=emotion_id),
+                    _send_outbound,
+                    lambda: self._esp32_ws_client is ws,
+                )
+            elif self.bus.ble_relay_connected:
+                # 8 kHz 4-bit IMA ADPCM fits one 32ms frame into a single 156B BLE packet (~4.8 KB/s)
+                ble_payloads = iter_ima_adpcm_8k_downlink_payloads(pcm_bytes, emotion_id=emotion_id)
+                self._is_ble_audio_streaming = True
+                try:
+                    async def _send_ble(payload: bytes) -> None:
+                        self._ws_seq = (self._ws_seq + 1) & 0xFFFF
+                        frame = encode_frame(FrameType.AUDIO_DOWNLINK_FRAME, payload, seq_id=self._ws_seq)
+                        await self.bus.send_ble_relay_frame(frame, prefer_no_response=True)
+
+                    await _stream_ws_paced(
+                        ble_payloads,
+                        _send_ble,
+                        lambda: self.bus.ble_relay_connected,
+                        preburst=4,
+                        frame_interval_s=0.031,
+                    )
+                finally:
+                    self._is_ble_audio_streaming = False
+
+        total_synth_ms = 0.0
+        next_task: Optional[asyncio.Task[tuple[Any, int, float]]] = asyncio.create_task(_synth_chunk(sentences[0]))
+        try:
+            for idx in range(len(sentences)):
+                assert next_task is not None
+                samples_f32, sr, chunk_ms = await next_task
+                total_synth_ms += chunk_ms
+                if idx + 1 < len(sentences) and epoch == self._turn_epoch and not self.udp_engine.is_cancelled():
+                    next_task = asyncio.create_task(_synth_chunk(sentences[idx + 1]))
+                else:
+                    next_task = None
+                if len(samples_f32) == 0 or epoch != self._turn_epoch or self.udp_engine.is_cancelled():
+                    break
+                pcm16 = resample_to_16khz_pcm16(samples_f32, sr)
+                if idx == 0:
+                    # Transition Max Lobo to SPEAKING right when audio PCM is ready so animation & sound start in lockstep.
+                    # Keep the active widget page (clock, focus timer, monitor, notes, etc.) when an ESP32 screen command just ran.
+                    await self.send_esp32_rpc(
+                        "voice.state",
+                        {"state": "SPEAKING", "detail": clean[:32], "navigate": bool(navigate_home)},
+                    )
+                    first_audio_ms = (
+                        round((time.monotonic() - self._current_turn_start_ts) * 1000.0, 1)
+                        if self._current_turn_start_ts > 0.0
+                        else chunk_ms
+                    )
+                    turn_metrics = {
+                        "type": "turn_metrics",
+                        "epoch": epoch,
+                        "route": getattr(self.router, "last_route", ""),
+                        "routeMs": self._current_route_ms,
+                        "ttsSynthMs": chunk_ms,
+                        "firstAudioMs": first_audio_ms,
+                        "lang": raw_lang or "en-us",
+                        "chunks": len(sentences),
+                        "ts": round(time.time(), 3),
+                    }
+                    self._last_turn_metrics = turn_metrics
+                    await self.bus.broadcast_ui(turn_metrics)
+                    logger.info(
+                        "Turn metrics: route=%s routeMs=%.1f ttsSynthMs=%.1f firstAudioMs=%.1f lang=%s chunks=%d",
+                        turn_metrics["route"],
+                        turn_metrics["routeMs"],
+                        turn_metrics["ttsSynthMs"],
+                        turn_metrics["firstAudioMs"],
+                        turn_metrics["lang"],
+                        len(sentences),
+                    )
+                    if os.getenv("LOBO_LOG_TURN_METRICS", "0").strip().lower() in ("1", "true", "yes"):
+                        try:
+                            metrics_path = REPO_ROOT / "storage" / "bench" / "turn_latency.jsonl"
+                            metrics_path.parent.mkdir(parents=True, exist_ok=True)
+                            with metrics_path.open("a", encoding="utf-8") as mf:
+                                mf.write(json.dumps(turn_metrics) + "\n")
+                        except OSError:
+                            pass
+                if should_play_local:
+                    self._is_speaking_local = True
+                    try:
+                        await asyncio.gather(
+                            asyncio.to_thread(self.tts.play_blocking, samples_f32, sr),
+                            _stream_esp(pcm16),
+                        )
+                    finally:
+                        self._is_speaking_local = False
+                        self._local_speak_cooldown_until = time.monotonic() + 0.65
+                        if self.desktop_mic_engine is not None:
+                            self.desktop_mic_engine._reset_vad_flag = True
+                else:
+                    await _stream_esp(pcm16)
+        finally:
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+
+        cancelled = bool(
+            (self.udp_engine and self.udp_engine.is_cancelled())
+            or (self.desktop_mic_engine and self.desktop_mic_engine.is_cancelled())
+        )
+        if epoch == self._turn_epoch and not cancelled:
+            follow_up_always = os.getenv("LOBO_FOLLOW_UP_AFTER_SPEECH", "0").strip().lower() in ("1", "true", "yes")
+            if expect_reply:
+                if esp_reachable and not should_play_local:
+                    await asyncio.sleep(0.18)
+                use_host_mic = self.desktop_mic_engine is not None and self.mic_source != "esp32"
+                if use_host_mic and self.desktop_mic_engine is not None:
+                    self.desktop_mic_engine.clear_cancel()
+                    self.desktop_mic_engine.enter_command_mode(static_window_sec=6.0, preserve_speech=False)
+                elif self.udp_engine:
+                    self.udp_engine.clear_cancel()
+                    self.udp_engine.enter_command_mode(static_window_sec=6.0)
+                await self.send_esp32_rpc(
+                    "voice.listen_start",
+                    {"silenceGapMs": 6000, "navigate": True, "useHostMic": use_host_mic},
+                )
+                await self.bus.set_state("LISTENING", "Listening for your answer...")
+                self._cancel_listen_watchdog()
+                self._listen_watchdog_task = asyncio.create_task(self._watch_listen_timeout(epoch))
+            else:
+                if follow_up_always:
+                    if self.desktop_mic_engine:
+                        self.desktop_mic_engine.mark_conversation_active()
+                    if self.udp_engine:
+                        self.udp_engine.mark_conversation_active()
+                await self.send_esp32_rpc("voice.state", {"state": "IDLE", "detail": ""})
+                await self.bus.set_state("IDLE", "Ready")
+
+    def _cancel_listen_watchdog(self) -> None:
+        if self._listen_watchdog_task and not self._listen_watchdog_task.done():
+            self._listen_watchdog_task.cancel()
+        self._listen_watchdog_task = None
+
+    async def _watch_listen_timeout(self, epoch: int, timeout_sec: float = 19.5) -> None:
+        try:
+            await asyncio.sleep(timeout_sec)
+        except asyncio.CancelledError:
+            return
+        if epoch != self._turn_epoch:
+            return
+        if self._route_task and not self._route_task.done():
+            return
+        if self._speak_task and not self._speak_task.done():
+            return
+        if self.desktop_mic_engine:
+            self.desktop_mic_engine.exit_command_mode()
+        if self.udp_engine:
+            self.udp_engine.exit_command_mode()
+        await self.send_esp32_rpc("voice.state", {"state": "IDLE", "detail": ""})
+        await self.bus.set_state("IDLE", "Ready")
 
     async def _on_barge_in(self) -> None:
         logger.info("Barge-in triggered: halting LLM wait & TTS playback immediately")
         self._turn_epoch += 1
+        self._cancel_listen_watchdog()
         if self._route_cancel_event is not None:
             self._route_cancel_event.set()
+        if hasattr(self.router, "cancel_hermes"):
+            self.router.cancel_hermes(reason="Barge-in triggered by user")
         if self._route_task and not self._route_task.done():
             self._route_task.cancel()
         if self._speak_task and not self._speak_task.done():
             self._speak_task.cancel()
+        try:
+            import sounddevice as _sd  # type: ignore
+
+            _sd.stop()
+        except Exception:
+            pass
         await self.send_esp32_rpc("voice.interrupt", {"enterListening": True})
         await self.bus.set_state("LISTENING", "Listening...")
 
     async def _on_command_timeout(self) -> None:
+        self._cancel_listen_watchdog()
+        if self._route_task and not self._route_task.done():
+            return
+        if self._speak_task and not self._speak_task.done():
+            return
         await self.send_esp32_rpc("voice.state", {"state": "IDLE", "detail": ""})
         await self.bus.set_state("IDLE", "Ready")
 
     async def _on_wake_only(self) -> None:
         self._turn_epoch += 1
         my_epoch = self._turn_epoch
+        self._cancel_listen_watchdog()
+        if self._route_cancel_event is not None:
+            self._route_cancel_event.set()
+        if hasattr(self.router, "cancel_hermes"):
+            self.router.cancel_hermes(reason="Wake word triggered")
+        if self._route_task and not self._route_task.done():
+            self._route_task.cancel()
+        speak_active = bool(self._speak_task and not self._speak_task.done())
+        was_speaking = bool(
+            self._is_speaking_local
+            or (self.udp_engine and self.udp_engine.is_speaking_to_esp)
+            or speak_active
+        )
+        if speak_active and self._speak_task is not None:
+            self._speak_task.cancel()
+        if was_speaking and self.udp_engine:
+            self.udp_engine.send_interrupt(enter_listening=True)
         async with self._speak_lock:
             if my_epoch != self._turn_epoch:
                 return
             use_host_mic = self.desktop_mic_engine is not None and self.mic_source != "esp32"
             if use_host_mic and self.desktop_mic_engine is not None:
                 self.desktop_mic_engine.clear_cancel()
-                self.desktop_mic_engine.enter_command_mode(static_window_sec=6.0)
+                self.desktop_mic_engine.enter_command_mode(
+                    static_window_sec=6.0,
+                    preserve_speech=not was_speaking,
+                )
             if self.udp_engine:
                 self.udp_engine.clear_cancel()
                 if not use_host_mic:
@@ -851,13 +1584,153 @@ class PCVoiceIslandBridge:
                 {"silenceGapMs": 6000, "navigate": True, "useHostMic": use_host_mic},
             )
             await self.bus.set_state("LISTENING", "Listening for command (6.0s)...")
+            self._listen_watchdog_task = asyncio.create_task(self._watch_listen_timeout(my_epoch))
+
+    def _udp_recently_reachable(self) -> bool:
+        eng = self.udp_engine
+        if not eng:
+            return False
+        fn = getattr(eng, "is_recently_reachable", None)
+        if callable(fn):
+            return bool(fn())
+        return bool(getattr(eng, "esp32_ip", None))
+
+    def _is_esp32_linked(self) -> bool:
+        return bool(
+            self.bus.esp32_authenticated_count > 0
+            or self._esp32_ws_authenticated
+            or self.bus.ble_relay_connected
+        )
+
+    @staticmethod
+    def _expected_session_passkey() -> str:
+        raw = os.getenv("LOBO_SESSION_PASSKEY")
+        return raw.strip() if (raw is not None and raw.strip()) else "1234"
+
+    def _on_esp32_link_changed(self, connected: bool, source: str = "") -> None:
+        now_linked = self._is_esp32_linked() or bool(connected and source in ("wifi_inbound", "wifi_outbound", "ble_relay"))
+        if source in ("wifi_inbound", "wifi_outbound", "ble_relay") and not connected:
+            now_linked = self._is_esp32_linked()
+        was_linked = self._last_esp32_linked
+        self._last_esp32_linked = now_linked
+        # Re-lock on any fresh connect (False -> True) OR full disconnect (True -> False)
+        if connected or not now_linked:
+            if was_linked != now_linked or connected:
+                self._passkey_unlocked = False
+                self._passkey_attempts = 0
+                if not now_linked and self._passkey_pending and self._passkey_event is not None:
+                    self._passkey_cancelled = True
+                    self._passkey_event.set()
+                logger.info(
+                    "Session passkey gate re-locked (source=%s, esp32_linked=%s)",
+                    source or "unknown",
+                    now_linked,
+                )
+
+    async def _on_passkey_submit(self, raw_passkey: str, sender: Any = None) -> None:
+        if not self._passkey_pending or self._passkey_event is None:
+            return
+        if raw_passkey == "__cancel__":
+            self._passkey_cancelled = True
+            self._passkey_event.set()
+            await self.bus.broadcast_ui({"type": "passkey_resolved", "ok": False, "cancelled": True, "unlocked": False})
+            return
+        import hmac as _hmac
+
+        expected = self._expected_session_passkey()
+        entered = str(raw_passkey or "").strip()
+        if entered and _hmac.compare_digest(entered.encode("utf-8"), expected.encode("utf-8")):
+            self._passkey_unlocked = True
+            self._passkey_attempts = 0
+            self._passkey_cancelled = False
+            self._passkey_event.set()
+            logger.info("Session passkey unlocked for current Max Lobo connection.")
+            await self.bus.broadcast_ui({"type": "passkey_resolved", "ok": True, "unlocked": True})
+            return
+
+        self._passkey_attempts += 1
+        attempts_left = max(0, 3 - self._passkey_attempts)
+        if attempts_left <= 0:
+            self._passkey_cancelled = True
+            self._passkey_event.set()
+            await self.bus.broadcast_ui({
+                "type": "passkey_resolved",
+                "ok": False,
+                "unlocked": False,
+                "error": "Too many wrong passkey attempts.",
+            })
+        else:
+            await self.bus.broadcast_ui({
+                "type": "passkey_status",
+                "ok": False,
+                "attemptsLeft": attempts_left,
+                "error": f"Wrong passkey ({attempts_left} attempt{'s' if attempts_left != 1 else ''} left).",
+            })
+
+    async def _ensure_session_passkey(self, my_epoch: int, cancel_ev: threading.Event, timeout_sec: float = 60.0) -> bool:
+        if self._passkey_unlocked or not self._is_esp32_linked():
+            return True
+        ev = asyncio.Event()
+        self._passkey_event = ev
+        self._passkey_pending = True
+        self._passkey_cancelled = False
+        self._passkey_attempts = 0
+        await self.bus.broadcast_ui({
+            "type": "passkey_challenge",
+            "prompt": "Enter desktop passkey to unlock Max Lobo for this session.",
+            "timeoutSec": int(timeout_sec),
+        })
+        await self.bus.set_state("WAITING_PASSKEY", "Enter passkey on desktop to unlock Max")
+        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        try:
+            while not ev.is_set():
+                if cancel_ev.is_set() or my_epoch != self._turn_epoch or self._passkey_cancelled:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    await self.bus.broadcast_ui({
+                        "type": "passkey_resolved",
+                        "ok": False,
+                        "unlocked": False,
+                        "error": "Passkey timed out.",
+                    })
+                    return False
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=min(0.25, remaining))
+                except asyncio.TimeoutError:
+                    continue
+        finally:
+            self._passkey_pending = False
+            self._passkey_event = None
+        if cancel_ev.is_set() or my_epoch != self._turn_epoch or self._passkey_cancelled:
+            return False
+        return self._passkey_unlocked
 
     async def _on_command(self, text: str) -> None:
+        # Ignore duplicate rolling-window/echo re-triggers while the exact same command is actively running
+        norm_cmd = re.sub(r"\s+", " ", str(text or "").strip().lower())
+        now_m = time.monotonic()
+        try:
+            dedupe_sec = max(0.0, float(os.getenv("LOBO_CMD_DEDUPE_SEC", "5.0")))
+        except Exception:
+            dedupe_sec = 5.0
+        last_norm = getattr(self, "_last_cmd_norm", "")
+        last_ts = float(getattr(self, "_last_cmd_ts", 0.0))
+        route_running = self._route_task is not None and not self._route_task.done()
+        if norm_cmd and norm_cmd == last_norm and route_running and (now_m - last_ts) < dedupe_sec:
+            logger.info("Ignoring duplicate command while active turn is running (dt=%.2fs, len=%d)", now_m - last_ts, len(norm_cmd))
+            return
+        self._last_cmd_norm = norm_cmd
+        self._last_cmd_ts = now_m
+
         # Immediately supersede any in-flight HTTP route or previous TTS turn without blocking
         self._turn_epoch += 1
         my_epoch = self._turn_epoch
+        self._cancel_listen_watchdog()
         if self._route_cancel_event is not None:
             self._route_cancel_event.set()
+        if hasattr(self.router, "cancel_hermes"):
+            self.router.cancel_hermes(reason="Superseded by new user command")
         if self._route_task and not self._route_task.done():
             self._route_task.cancel()
         if self._speak_task and not self._speak_task.done():
@@ -870,44 +1743,113 @@ class PCVoiceIslandBridge:
         cancel_ev = threading.Event()
         self._route_cancel_event = cancel_ev
         self.ctx.cancel_event = cancel_ev
+        self._current_turn_start_ts = time.monotonic()
+        self._current_route_ms = 0.0
+        if os.getenv("LOBO_DEBUG_TRANSCRIPTS", "0").strip().lower() in ("1", "true", "yes"):
+            logger.debug("Processing command text (%d chars): %r", len(text), text[:160])
+        else:
+            logger.info("Processing command (%d chars, epoch=%d)", len(text), my_epoch)
 
         await self.bus.broadcast_ui({"type": "transcript", "text": text})
+        if self._is_esp32_linked() and not self._passkey_unlocked:
+            unlocked = await self._ensure_session_passkey(my_epoch, cancel_ev)
+            if not unlocked:
+                if my_epoch != self._turn_epoch or cancel_ev.is_set():
+                    return
+                await self.bus.set_state("IDLE", "Locked — passkey required")
+                await self.send_esp32_rpc(
+                    "TASK_PROGRESS_HUD",
+                    {"active": False, "iteration": 0, "maxIterations": 24, "progressPct": 0, "title": "Locked"},
+                )
+                return
         await self.bus.set_state("THINKING", text[:56])
-        await self.send_esp32_rpc("voice.state", {"state": "THINKING", "detail": text[:24]})
+        await self.send_esp32_rpc(
+            "voice.state",
+            {"state": "THINKING", "detail": "", "navigate": True},
+        )
+        await self.send_esp32_rpc(
+            "TASK_PROGRESS_HUD",
+            {"active": True, "iteration": 0, "maxIterations": 24, "progressPct": 5, "title": "Thinking...", "emotion": int(EmotionId.FOCUSED)},
+        )
 
-        self._route_task = asyncio.create_task(self.router.route(text))
+        my_route_task = asyncio.create_task(self.router.route(text, cancel_event=cancel_ev))
+        self._route_task = my_route_task
         try:
-            reply = await self._route_task
+            reply = await my_route_task
+            self._current_route_ms = round((time.monotonic() - self._current_turn_start_ts) * 1000.0, 1)
         except asyncio.CancelledError:
             logger.info("Cancelled stale route task cleanly on barge-in")
+            await self.send_esp32_rpc(
+                "TASK_PROGRESS_HUD",
+                {"active": False, "iteration": 0, "maxIterations": 24, "progressPct": 0, "title": "Stopped"},
+            )
             return
+        except Exception:
+            await self.send_esp32_rpc(
+                "TASK_PROGRESS_HUD",
+                {"active": False, "iteration": 0, "maxIterations": 24, "progressPct": 0, "title": "Failed"},
+            )
+            raise
         finally:
-            self._route_task = None
+            if self._route_task is my_route_task:
+                self._route_task = None
 
         if my_epoch != self._turn_epoch or not reply or cancel_ev.is_set():
+            await self.send_esp32_rpc(
+                "TASK_PROGRESS_HUD",
+                {"active": False, "iteration": 0, "maxIterations": 24, "progressPct": 0, "title": "Stopped"},
+            )
             return
 
+        # Mark task tracker 100% done (covers fast-path & chat routes that never emit Hermes run_end)
+        await self.send_esp32_rpc(
+            "TASK_PROGRESS_HUD",
+            {"active": False, "iteration": max(1, self._task_iteration), "maxIterations": 24, "progressPct": 100, "title": "Done!", "emotion": int(EmotionId.HAPPY)},
+        )
+
         spoken_emotion = int(getattr(self.router, "last_emotion_id", EmotionId.SPEAKING))
-        esp_reachable = bool((self.udp_engine and self.udp_engine.esp32_ip) or self.bus.esp32_connected_count > 0)
+        esp_reachable = bool(
+            (self.udp_engine and self._udp_recently_reachable())
+            or self.bus.esp32_authenticated_count > 0
+            or self._esp32_ws_authenticated
+            or self.bus.ble_relay_connected
+        )
         if not esp_reachable:
             self._pending_esp32_replies = [*self._pending_esp32_replies[-2:], (reply, spoken_emotion)]
 
         async with self._speak_lock:
             if my_epoch != self._turn_epoch:
                 return
-            self._speak_task = asyncio.create_task(
-                self._speak_text(reply, emotion_id=spoken_emotion, epoch=my_epoch)
+            expect_reply = bool(
+                getattr(self.router, "last_needs_clarification", False)
+                or reply.rstrip().endswith("?")
             )
+            exec_tools = getattr(self.router, "last_executed_tools", None) or []
+            keep_esp_screen = any(
+                t.get("ok") and str(t.get("tool") or "").startswith(("robot_", "lobo_esp32_control"))
+                for t in exec_tools
+                if isinstance(t, dict)
+            )
+            my_speak_task = asyncio.create_task(
+                self._speak_text(
+                    reply,
+                    emotion_id=spoken_emotion,
+                    epoch=my_epoch,
+                    expect_reply=expect_reply,
+                    navigate_home=not keep_esp_screen,
+                )
+            )
+            self._speak_task = my_speak_task
             try:
-                await self._speak_task
+                await my_speak_task
             except asyncio.CancelledError:
                 pass
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("TTS playback failed for turn %d: %s", my_epoch, exc)
             finally:
-                # Only clear the speech task reference; _ws_recv_active and
-                # _pending_rpc_futures belong to the active ESP32 WebSocket loop.
-                self._speak_task = None
+                # Only clear our own speech handle so newer turns stay cancellable
+                if self._speak_task is my_speak_task:
+                    self._speak_task = None
 
     async def _poll_winrt_headless(self) -> None:
         """Lightweight asyncio WinRT SMTC & notification poller when --no-island is used."""
@@ -951,30 +1893,110 @@ class PCVoiceIslandBridge:
                 pass
             await asyncio.sleep(2.5)
 
+    def _sample_gpu_metrics_sync(self) -> dict[str, Any]:
+        """Fast synchronous GPU probe (NVIDIA nvidia-smi with cached fallback)."""
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total,clocks.current.graphics,power.draw,fan.speed",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                line = proc.stdout.strip().splitlines()[0]
+                cols = [c.strip() for c in line.split(",")]
+                def _num(idx: int, default: float = 0.0) -> float:
+                    if idx >= len(cols):
+                        return default
+                    try:
+                        v = float(cols[idx])
+                        return v if v == v else default
+                    except Exception:
+                        return default
+                util = int(max(0, min(100, round(_num(0, 0.0)))))
+                temp = int(max(0, min(130, round(_num(1, 0.0)))))
+                v_used = round(max(0.0, _num(2, 0.0)) / 1024.0, 1)
+                v_total = round(max(0.0, _num(3, 0.0)) / 1024.0, 1)
+                clk = int(max(0, round(_num(4, 0.0))))
+                pwr = int(max(0, round(_num(5, 0.0))))
+                fan_pct = _num(6, -1.0)
+                fan_rpm = int(round(850 + (fan_pct / 100.0) * 2550)) if fan_pct >= 0 else 0
+                return {
+                    "gpuPercent": util,
+                    "gpuTempC": temp,
+                    "vramUsedGb": v_used,
+                    "vramTotalGb": v_total,
+                    "gpuClockMhz": clk,
+                    "gpuPowerW": pwr,
+                    "fanRpm": fan_rpm,
+                    "last_ts": time.monotonic(),
+                }
+        except Exception:
+            pass
+        return self._gpu_probe_cache
+
     async def _telemetry_sync_loop(self) -> None:
-        """Broadcast live CPU/RAM + SMTC media/notification state to connected ESP32 TFT HUD."""
+        """Broadcast live CPU/RAM/GPU/Temp + SMTC media/notification state to ESP32 TFT & BrainBus UI."""
         while not self._stop_requested:
             await asyncio.sleep(2.5)
             cpu = int(round(psutil.cpu_percent(interval=None)))
-            ram = int(round(psutil.virtual_memory().percent))
+            vm = psutil.virtual_memory()
+            ram = int(round(vm.percent))
+            ram_used_gb = round(vm.used / (1024.0 ** 3), 1)
+            ram_total_gb = round(max(1, vm.total) / (1024.0 ** 3), 1)
+            freq = psutil.cpu_freq()
+            cpu_ghz = round((freq.current / 1000.0) if (freq and freq.current > 0) else (1.8 + (cpu / 100.0) * 2.6), 2)
+            batt = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
+            battery_pct = int(round(batt.percent)) if (batt and batt.percent is not None) else 100
+
+            if (time.monotonic() - float(self._gpu_probe_cache.get("last_ts", 0.0))) >= 2.0:
+                self._gpu_probe_cache = await asyncio.to_thread(self._sample_gpu_metrics_sync)
+
+            gpu_pct = int(self._gpu_probe_cache.get("gpuPercent", 0) or 0)
+            gpu_temp = int(self._gpu_probe_cache.get("gpuTempC", 0) or 0)
+            cpu_temp = max(gpu_temp, int(round(36 + cpu * 0.48))) if gpu_temp > 0 else int(round(36 + cpu * 0.48))
+            vram_used = float(self._gpu_probe_cache.get("vramUsedGb", 0.0) or round((gpu_pct / 100.0) * 8.0, 1))
+            vram_total = float(self._gpu_probe_cache.get("vramTotalGb", 0.0) or 8.0)
+            gpu_clock = int(self._gpu_probe_cache.get("gpuClockMhz", 0) or round(480 + (gpu_pct / 100.0) * 1650))
+            gpu_power = int(self._gpu_probe_cache.get("gpuPowerW", 0) or round(15 + (gpu_pct / 100.0) * 145))
+            fan_rpm = int(self._gpu_probe_cache.get("fanRpm", 0) or round(900 + max(0, max(cpu_temp, gpu_temp) - 32) * 38))
+
             media = self._latest_media
             track_label = (
                 f"{media.get('title', '')} - {media.get('artist', '')}".strip(" -")
                 if (media.get("title") or media.get("artist"))
                 else ""
             )
-            await self.send_esp32_rpc(
-                "telemetry_sync",
-                {
-                    "cpuPercent": cpu,
-                    "ramPercent": ram,
-                    "gpuPercent": 0,
-                    "activeWindow": "Windows 11",
-                    "mediaTrack": track_label[:64],
-                    "mediaPlaying": bool(media.get("playing", False)),
-                    "unreadNotifications": self._unread_count,
-                },
-            )
+            payload = {
+                "cpuPercent": cpu,
+                "ramPercent": ram,
+                "gpuPercent": gpu_pct,
+                "cpuTempC": cpu_temp,
+                "gpuTempC": gpu_temp if gpu_temp > 0 else int(round(34 + gpu_pct * 0.44)),
+                "cpuGhz": cpu_ghz,
+                "ramUsedGb": ram_used_gb,
+                "ramTotalGb": ram_total_gb,
+                "vramUsedGb": vram_used,
+                "vramTotalGb": vram_total,
+                "gpuClockMhz": gpu_clock,
+                "gpuPowerW": gpu_power,
+                "fanRpm": fan_rpm,
+                "batteryPct": battery_pct,
+                "activeWindow": "Windows 11",
+                "mediaTrack": track_label[:64],
+                "mediaPlaying": bool(media.get("playing", False)),
+                "unreadNotifications": self._unread_count,
+            }
+            await self.send_esp32_rpc("telemetry_sync", payload)
+            try:
+                await self.bus.broadcast_ui({"type": "pc_telemetry", **payload})
+            except Exception:
+                pass
             if (time.monotonic() - self._last_clock_sync_ts) >= 60.0:
                 await self.send_clock_sync()
 
@@ -1017,6 +2039,15 @@ class PCVoiceIslandBridge:
         stt = self.stt
         if stt is None:
             return ""
+        indic_lang = str(getattr(stt, "language", "") or "").strip().lower()
+        if (
+            indic_lang.startswith(("te", "hi"))
+            and callable(getattr(stt, "transcribe_indic_cloud", None))
+            and os.getenv("LOBO_INDIC_CLOUD_STT", "1").strip().lower() not in ("0", "false", "no")
+        ):
+            cloud_txt = str(stt.transcribe_indic_cloud(audio_f32) or "").strip()
+            if cloud_txt:
+                return cloud_txt
         if hasattr(stt, "transcribe_audio"):
             return str(stt.transcribe_audio(audio_f32) or "").strip()
         if hasattr(stt, "transcribe_pcm16"):
@@ -1167,6 +2198,12 @@ class PCVoiceIslandBridge:
                 return
 
             if (method == "GET" and path == "/health"):
+                esp_ip = str((self.udp_engine.esp32_ip if self.udp_engine else "") or "")
+                wifi_connected = bool(
+                    self._esp32_ws_authenticated
+                    or self.bus.esp32_authenticated_count > 0
+                )
+                pc_ip = self._get_local_lan_ip(esp_ip or "8.8.8.8")
                 await self._send_stt_http_response(
                     writer,
                     200,
@@ -1175,6 +2212,13 @@ class PCVoiceIslandBridge:
                         "ok": True,
                         "whisperLoaded": bool(self.stt is not None),
                         "whisperModel": self.whisper_model,
+                        "esp32Ip": esp_ip,
+                        "esp32WifiConnected": wifi_connected,
+                        "esp32Connected": bool(
+                            wifi_connected or self.bus.ble_relay_connected
+                        ),
+                        "bleRelayConnected": bool(self.bus.ble_relay_connected),
+                        "pcLanIp": pc_ip,
                     },
                     allowed_origin=allowed_origin,
                 )
@@ -1193,20 +2237,24 @@ class PCVoiceIslandBridge:
                 )
                 return
 
-            if method == "POST" and path in ("/stt", "/hermes/execute"):
+            if (method == "GET" and path == "/hermes/status") or (
+                method == "POST" and path in ("/stt", "/hermes/execute", "/hermes/cancel")
+            ):
                 expected_token = (
                     os.getenv("PETBOT_HERMES_BRIDGE_TOKEN", "").strip()
                     or os.getenv("PC_STT_AUTH_TOKEN", "").strip()
                 )
-                if path == "/hermes/execute":
-                    try:
-                        ip_obj = ipaddress.ip_address(peer_host.split("%", 1)[0])
-                        is_loopback_peer = ip_obj.is_loopback
-                    except ValueError:
-                        is_loopback_peer = peer_host in ("localhost", "127.0.0.1", "::1")
-                    if not is_loopback_peer and not expected_token:
-                        unread_body = has_pending_body
-                        raise _SttHttpError(403, "Forbidden", "Hermes HTTP execution restricted to loopback peers")
+                is_loopback_peer = _is_loopback_host(peer_host)
+                if path in ("/hermes/status", "/hermes/cancel") and not is_loopback_peer:
+                    unread_body = has_pending_body
+                    raise _SttHttpError(403, "Forbidden", "Hermes status/cancel restricted to loopback peers")
+                if path == "/hermes/execute" and not is_loopback_peer and not expected_token:
+                    unread_body = has_pending_body
+                    raise _SttHttpError(403, "Forbidden", "Hermes HTTP execution restricted to loopback peers")
+                allow_unauth_lan_stt = os.getenv("LOBO_ALLOW_UNAUTH_LAN_STT", "").strip().lower() in ("1", "true", "yes")
+                if path == "/stt" and not is_loopback_peer and not expected_token and not allow_unauth_lan_stt:
+                    unread_body = has_pending_body
+                    raise _SttHttpError(401, "Unauthorized", "Configure PC_STT_AUTH_TOKEN or PETBOT_HERMES_BRIDGE_TOKEN for non-loopback /stt")
                 if expected_token:
                     provided_token = _extract_stt_auth_token(headers)
                     if not provided_token or not hmac.compare_digest(
@@ -1214,6 +2262,17 @@ class PCVoiceIslandBridge:
                     ):
                         unread_body = has_pending_body
                         raise _SttHttpError(401, "Unauthorized", "Missing or invalid bridge auth token")
+
+            if method == "GET" and path == "/hermes/status":
+                status_payload = self.router.get_hermes_status()
+                await self._send_stt_http_response(
+                    writer,
+                    200,
+                    "OK",
+                    {"ok": True, **status_payload},
+                    allowed_origin=allowed_origin,
+                )
+                return
 
             body = b""
             if "chunked" in te:
@@ -1278,6 +2337,39 @@ class PCVoiceIslandBridge:
                 )
                 return
 
+            if method == "POST" and path == "/hermes/cancel":
+                reason = "Cancelled via HTTP /hermes/cancel"
+                if body:
+                    try:
+                        cancel_obj = json.loads(body.decode("utf-8"))
+                        if isinstance(cancel_obj, dict) and str(cancel_obj.get("reason") or "").strip():
+                            reason = str(cancel_obj["reason"]).strip()
+                    except Exception:
+                        pass
+                self._turn_epoch += 1
+                if self._route_cancel_event is not None:
+                    self._route_cancel_event.set()
+                if self._route_task and not self._route_task.done():
+                    self._route_task.cancel()
+                cancel_res = self.router.cancel_hermes(reason=reason)
+                if cancel_res.get("was_active"):
+                    await self.bus.broadcast_ui(
+                        {
+                            "type": "hermes_cancelled",
+                            "run_id": cancel_res.get("run_id", ""),
+                            "reason": reason,
+                        }
+                    )
+                    await self.bus.set_state("IDLE", "Cancelled")
+                await self._send_stt_http_response(
+                    writer,
+                    200,
+                    "OK",
+                    cancel_res,
+                    allowed_origin=allowed_origin,
+                )
+                return
+
             if method == "POST" and path == "/hermes/execute":
                 if not body:
                     raise _SttHttpError(400, "Bad Request", "Empty Hermes command payload")
@@ -1287,15 +2379,24 @@ class PCVoiceIslandBridge:
                     raise _SttHttpError(400, "Bad Request", "Invalid JSON payload") from exc
                 cmd_text = str((req_obj or {}).get("command") or (req_obj or {}).get("prompt") or "").strip()
                 reset_hist = bool((req_obj or {}).get("resetHistory", False))
+                raw_ai = (req_obj or {}).get("aiConfig")
+                ai_cfg = (
+                    {str(k): str(v) for k, v in raw_ai.items() if isinstance(k, str) and v}
+                    if isinstance(raw_ai, dict)
+                    else None
+                )
                 if not cmd_text:
                     raise _SttHttpError(400, "Bad Request", "command is required")
 
                 t0 = time.perf_counter()
                 self.ctx.loop = asyncio.get_running_loop()
+                run_kwargs: dict[str, Any] = {"reset_history": reset_hist}
+                if ai_cfg:
+                    run_kwargs["ai_config"] = ai_cfg
                 hermes_res = await asyncio.to_thread(
                     self.router.run_hermes_detailed_sync,
                     cmd_text,
-                    reset_history=reset_hist,
+                    **run_kwargs,
                 )
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 hermes_res["durationMs"] = round(elapsed_ms, 1)
@@ -1308,7 +2409,7 @@ class PCVoiceIslandBridge:
                 )
                 return
 
-            if path in ("/health", "/hermes/health", "/stt", "/hermes/execute"):
+            if path in ("/health", "/hermes/health", "/hermes/status", "/hermes/cancel", "/stt", "/hermes/execute"):
                 raise _SttHttpError(405, "Method Not Allowed", f"Method {method} not allowed for {path}")
             raise _SttHttpError(404, "Not Found", f"Unknown path {path}")
         except _SttHttpError as err:
@@ -1374,6 +2475,8 @@ class PCVoiceIslandBridge:
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
         self.ctx.loop = loop
+        if hasattr(self.consent_gate, "set_event_loop"):
+            self.consent_gate.set_event_loop(loop)
 
         self.bus.on_text_command = self._on_command
         self.bus.on_voice_trigger = self._on_wake_only
@@ -1386,11 +2489,16 @@ class PCVoiceIslandBridge:
 
             await self._start_stt_http_server()
 
+            def _is_route_busy() -> bool:
+                return bool(self._route_task and not self._route_task.done())
+
             self.udp_engine = UdpVoiceEngine(
                 stt=self.stt,
                 on_wake_only=self._on_wake_only,
                 on_command=self._on_command,
                 on_barge_in=self._on_barge_in,
+                is_busy_fn=_is_route_busy,
+                on_command_timeout=self._on_command_timeout,
                 loop=loop,
                 lock_host=self.lock_host,
             )
@@ -1407,14 +2515,21 @@ class PCVoiceIslandBridge:
                     on_wake_only=self._on_wake_only,
                     on_command=self._on_command,
                     on_barge_in=self._on_barge_in,
+                    is_busy_fn=_is_route_busy,
                     on_command_timeout=self._on_command_timeout,
                     loop=loop,
-                    is_speaking_fn=lambda: bool(self.udp_engine and self.udp_engine.is_speaking_to_esp),
+                    is_speaking_fn=lambda: bool(
+                        self._is_speaking_local
+                        or self._is_synthesizing_tts
+                        or self._is_ble_audio_streaming
+                        or time.monotonic() < self._local_speak_cooldown_until
+                        or (self.udp_engine and self.udp_engine.is_speaking_to_esp)
+                    ),
                 )
                 using_desktop_mic = self.desktop_mic_engine.start()
                 if using_desktop_mic:
                     self.mic_source = "desktop"
-                    logger.info("Using Desktop PC microphone for 'Hey Lobo' wake & commands (ESP32 mic off)")
+                    logger.info("Using Desktop PC microphone for 'Hey Max' wake & commands (ESP32 mic off)")
                 else:
                     self.desktop_mic_engine = None
                     if self.mic_source == "auto":
@@ -1427,19 +2542,46 @@ class PCVoiceIslandBridge:
                 self.udp_engine.start()
             asyncio.create_task(self._maintain_esp32_ws_client())
             asyncio.create_task(self._telemetry_sync_loop())
+            asyncio.create_task(asyncio.to_thread(prewarm_hermes_runtime))
+            if self.tts is not None:
+                def _prewarm_tts() -> None:
+                    try:
+                        assert self.tts is not None
+                        self.tts.synthesize("Ready.", voice=self.kokoro_voice, speed=self.voice_speed, lang="en-us")
+                        logger.info("Kokoro TTS + espeak phonemizer pre-warmed.")
+                    except Exception as exc:
+                        logger.debug("TTS prewarm skipped: %s", exc)
+                asyncio.create_task(asyncio.to_thread(_prewarm_tts))
             if self.launch_island:
                 asyncio.create_task(self._supervise_dynamic_island())
             else:
                 asyncio.create_task(self._poll_winrt_headless())
 
+            mic_desc = (
+                "desktop (direct PC mic; ESP32 UDP audio :8445 OFF)"
+                if self.mic_source == "desktop"
+                else self.mic_source
+            )
             logger.info(
                 "LOBO PC Offline Voice & Dynamic Island READY (mic=%s, UDP Ctrl :8446, STT HTTP :%d, UI WS :8765)",
-                self.mic_source,
+                mic_desc,
                 self.bound_stt_http_port,
             )
             await asyncio.Event().wait()
         finally:
             self._stop_requested = True
+            self._turn_epoch += 1
+            if self._route_cancel_event is not None:
+                self._route_cancel_event.set()
+            if hasattr(self.router, "cancel_hermes"):
+                try:
+                    self.router.cancel_hermes(reason="Bridge shutdown")
+                except Exception:
+                    pass
+            if self._route_task and not self._route_task.done():
+                self._route_task.cancel()
+            if self._speak_task and not self._speak_task.done():
+                self._speak_task.cancel()
             await self._stop_stt_http_server()
             if self.desktop_mic_engine:
                 self.desktop_mic_engine.stop()
@@ -1456,8 +2598,8 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="LOBO PC Offline Voice + Kokoro TTS + Dynamic Island")
     parser.add_argument("--esp32-ip", default=None, help="Optional ESP32-S3 IP (otherwise auto-discovered)")
-    parser.add_argument("--whisper-model", default=os.getenv("WHISPER_MODEL", "base.en"))
-    parser.add_argument("--whisper-language", default=os.getenv("WHISPER_LANGUAGE", "auto"))
+    parser.add_argument("--whisper-model", default=resolve_default_whisper_model())
+    parser.add_argument("--whisper-language", default=None)
     parser.add_argument("--voice", default=os.getenv("KOKORO_VOICE", "af_heart"))
     parser.add_argument("--stt-http-port", type=int, default=_resolve_stt_http_port())
     parser.add_argument("--lock-host", action="store_true", help="Lock ESP32 UDP stream to this PC")
@@ -1468,17 +2610,33 @@ def main() -> None:
         help="Preferred microphone source (default: desktop; use esp32 or auto fallback)",
     )
     parser.add_argument("--no-island", action="store_true", help="Run voice bridge without launching Dynamic Island UI")
+    parser.add_argument("--local-only", action="store_true", help="Bind all bridge WS/HTTP listeners to 127.0.0.1 only")
     args = parser.parse_args()
+
+    selected_lang = (args.whisper_language or os.getenv("WHISPER_LANGUAGE") or "").strip().lower()
+    if not selected_lang:
+        lang_file = REPO_ROOT / "storage" / "ui_language.json"
+        if lang_file.is_file():
+            try:
+                saved = json.loads(lang_file.read_text(encoding="utf-8"))
+                cand = str((saved or {}).get("language") or "").strip().lower()
+                if cand in ("en", "te", "hi"):
+                    selected_lang = cand
+            except Exception:
+                pass
+    if not selected_lang:
+        selected_lang = "en"
 
     bridge = PCVoiceIslandBridge(
         esp32_host=args.esp32_ip,
         whisper_model=args.whisper_model,
-        whisper_language=args.whisper_language,
+        whisper_language=selected_lang,
         kokoro_voice=args.voice,
         launch_island=not args.no_island,
         lock_host=args.lock_host,
         mic_source=args.mic_source,
         stt_http_port=args.stt_http_port,
+        local_only=args.local_only,
     )
     try:
         asyncio.run(bridge.run())

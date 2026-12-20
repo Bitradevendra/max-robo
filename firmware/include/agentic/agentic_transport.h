@@ -42,8 +42,8 @@ struct TransportConfig {
     const char* bleCharRxUuid{PETBOT_BLE_CHAR_RX_UUID};
     const char* bleCharTxUuid{PETBOT_BLE_CHAR_TX_UUID};
     size_t ringBufferBytes{256 * 1024}; // 256KB Octal PSRAM ring buffer
-    uint32_t heartbeatIntervalMs{3000}; // Send heartbeat every 3000ms
-    uint32_t heartbeatTimeoutMs{6000};  // Host drop timeout: 6 seconds
+    uint32_t heartbeatIntervalMs{2500}; // Send heartbeat every 2500ms
+    uint32_t heartbeatTimeoutMs{7000};  // Host drop timeout: 7 seconds (<10s recovery)
     uint8_t initialBatteryPct{100};
     bool autoReconnectWifi{true};
 };
@@ -183,8 +183,9 @@ public:
     /**
      * BLE GATT Internal Callbacks (invoked by NimBLE)
      */
+    static constexpr uint8_t kBleClientId = 0xFE;
     void handleBleRxWrite(const uint8_t* data, size_t len);
-    void handleBleClientConnected();
+    void handleBleClientConnected(uint16_t connHandle = 0xFFFF);
     void handleBleClientDisconnected();
 
 private:
@@ -205,6 +206,8 @@ private:
     // BLE Beacon & GATT helpers
     void updateBleBeacon();
     void notifyBleTxStatus(const char* jsonStatus);
+    void processPendingBleEvents();
+    void processBleJsonPayload(const std::string& jsonSnapshot);
 
     // Frame Parsing & Dispatching
     bool dispatchIncomingRawPacket(const uint8_t* data, size_t length, uint8_t clientId, bool isOutbound);
@@ -231,10 +234,12 @@ private:
     void sendHandshakeResponse(
         uint16_t reqSeqId,
         const char* hostDeviceId = nullptr,
-        const char* authChallengeNonce = nullptr
+        const char* authChallengeNonce = nullptr,
+        uint8_t clientId = 0,
+        bool isOutbound = false
     );
     void sendHeartbeatPing();
-    void sendHeartbeatPong(uint16_t reqSeqId);
+    void sendHeartbeatPong(uint16_t reqSeqId, uint8_t clientId = 0, bool isOutbound = false);
     void transitionToMode(RobotMode newMode);
     void tickHeartbeatWatchdog();
 
@@ -274,11 +279,16 @@ private:
     NimBLECharacteristic* m_bleTxChar{nullptr};
     NimBLEAdvertising* m_bleAdvertising{nullptr};
     BleAdvBeaconPayload m_beaconPayload{};
-    bool m_bleClientConnected{false};
+    std::atomic<bool> m_bleClientConnected{false};
+    std::atomic<uint16_t> m_blePeerConnHandle{0xFFFF};
+    std::atomic<bool> m_bleConnectCoexPending{false};
+    std::atomic<bool> m_bleDisconnectPending{false};
     bool m_bleProvisionPendingNotify{false};
     bool m_bleJsonPending{false};
     std::string m_bleJsonRxBuf{};
     std::vector<uint8_t> m_bleRxAccumulator{};
+    std::vector<std::string> m_pendingBleJson{};
+    std::vector<std::vector<uint8_t>> m_pendingBleFrames{};
 
     struct PendingWsPacket {
         std::vector<uint8_t> data;
@@ -306,6 +316,7 @@ private:
     bool m_outboundConfigured{false};
     bool m_outboundTcpReady{false};
     uint32_t m_lastOutboundProbeMs{0};
+    uint32_t m_outboundRetryIntervalMs{2000};
     uint32_t m_outboundConnectStartMs{0};
 
     // PSRAM Ring Buffers

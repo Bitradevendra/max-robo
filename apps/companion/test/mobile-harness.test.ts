@@ -1324,7 +1324,7 @@ describe("Native Mobile Partner Harness", () => {
             setUdpCommandMode: setUdpCmdSpy,
             httpPostJson: async () => {
               fetchCall++;
-              const transcript = fetchCall === 1 ? "background fan noise" : "Hey Lobo";
+              const transcript = fetchCall === 1 ? "background fan noise" : "Hey Max";
               return {
                 ok: true,
                 status: 200,
@@ -2040,7 +2040,7 @@ describe("Native Mobile Partner Harness", () => {
         return new Response(
           JSON.stringify({
             ok: true,
-            transcript: "Hey Lobo play F1 show",
+            transcript: "Hey Max play F1 show",
             wakeMatched: true,
             wakeOnly: false,
             isStop: false,
@@ -2056,7 +2056,7 @@ describe("Native Mobile Partner Harness", () => {
         expect(calls[0]).toBe("http://192.168.1.50:8447/stt?convActive=0");
         expect(res).toEqual({
           ok: true,
-          transcript: "Hey Lobo play F1 show",
+          transcript: "Hey Max play F1 show",
           wakeMatched: true,
           wakeOnly: false,
           isStop: false,
@@ -2113,15 +2113,15 @@ describe("Native Mobile Partner Harness", () => {
         await nativeBridge.pausePhoneMicWake(1500);
         await nativeBridge.stopContinuousPhoneWake();
 
-        listeners["phoneWakeEvent"]?.({ type: "wake_partial", transcript: "Hey Lobo" });
-        listeners["phoneWakeEvent"]?.({ type: "final", transcript: "Hey Lobo turn on torch" });
+        listeners["phoneWakeEvent"]?.({ type: "wake_partial", transcript: "Hey Max" });
+        listeners["phoneWakeEvent"]?.({ type: "final", transcript: "Hey Max turn on torch" });
 
         expect(startSpy).toHaveBeenCalledTimes(1);
         expect(pauseSpy).toHaveBeenCalledWith({ durationMs: 1500 });
         expect(stopSpy).toHaveBeenCalledTimes(1);
         expect(events).toEqual([
-          { type: "wake_partial", transcript: "Hey Lobo" },
-          { type: "final", transcript: "Hey Lobo turn on torch" },
+          { type: "wake_partial", transcript: "Hey Max" },
+          { type: "final", transcript: "Hey Max turn on torch" },
         ]);
         unsub();
       } finally {
@@ -2555,7 +2555,7 @@ describe("Native Mobile Partner Harness", () => {
       };
 
       const lanTranscripts: Array<{ transcript: string; wakeMatched: boolean; wakeOnly: boolean; commandText: string }> = [
-        { transcript: "Hey Lobo", wakeMatched: true, wakeOnly: true, commandText: "" },
+        { transcript: "Hey Max", wakeMatched: true, wakeOnly: true, commandText: "" },
         { transcript: "open chrome", wakeMatched: true, wakeOnly: false, commandText: "open chrome" },
       ];
       (globalThis as any).fetch = vi.fn(async () => {
@@ -2619,7 +2619,7 @@ describe("Native Mobile Partner Harness", () => {
       const pcm = new Uint8Array(6400); // 200ms @ 16kHz PCM16
       const base64Pcm = Buffer.from(pcm).toString("base64");
 
-      // Emit "Hey Lobo" wake-only -> MUST wake Lobo screen silently without phone TTS "Yes?" or status popup!
+      // Emit "Hey Max" wake-only -> MUST wake Lobo screen silently without phone TTS "Yes?" or status popup!
       listeners["phoneMicUtterance"]!({
         base64Pcm,
         durationMs: 200,

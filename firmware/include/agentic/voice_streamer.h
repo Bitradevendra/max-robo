@@ -90,7 +90,7 @@ public:
 
     /**
      * Feeds 16kHz audio samples into the on-chip ESP-SR WakeNet detection engine.
-     * @return true if wake-word ("Hey Lobo") is recognized.
+     * @return true if wake-word ("Hey Max") is recognized.
      */
     bool checkWakeWord(const int16_t* samples, size_t sampleCount);
 
@@ -234,8 +234,8 @@ private:
         uint16_t seq = 0
     );
 
-    // Built-in ESP32-S3 WakeNet Engine (strictly locked to "Hey Lobo")
-    char m_wakeWordPhrase[32]{"Hey Lobo"};
+    // Built-in ESP32-S3 WakeNet Engine (strictly locked to "Hey Max")
+    char m_wakeWordPhrase[32]{"Hey Max"};
     bool m_wakeNetInitialized{false};
     uint32_t m_lastWakeTriggerMs{0};
     uint32_t m_wakeWindowStartMs{0};

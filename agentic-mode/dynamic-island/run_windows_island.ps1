@@ -9,7 +9,8 @@ if ([string]::IsNullOrWhiteSpace($BrainUrl)) {
     if (-not [string]::IsNullOrWhiteSpace($env:BRAIN_WS_URL)) {
         $BrainUrl = $env:BRAIN_WS_URL
     } else {
-        $BrainUrl = "ws://192.168.122.1:8765"
+        $WsPort = if (-not [string]::IsNullOrWhiteSpace($env:LOBO_WS_PORT)) { $env:LOBO_WS_PORT } else { "8765" }
+        $BrainUrl = "ws://127.0.0.1:$WsPort"
     }
 }
 

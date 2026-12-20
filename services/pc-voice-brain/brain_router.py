@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import quote_plus
 
 import psutil
@@ -91,7 +91,7 @@ def _tool_error_msg(res: Any, default: str) -> str:
 # Compatibility export only. NVIDIA credentials must be configured explicitly.
 DEFAULT_NVIDIA_API_KEY = ""
 DEFAULT_NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
 _SINGLE_PHRASE_IDIOMS_RE = re.compile(
     r"\b(?:time\s+(?:and|&)\s+date|date\s+(?:and|&)\s+time|"
@@ -104,11 +104,11 @@ _COMPOUND_CONNECTOR_RE = re.compile(
     re.IGNORECASE,
 )
 _OPEN_CMD_RE = re.compile(
-    r"^(?:hey\s+lobo\s+|lobo\s+)?(?:please\s+)?(?:open|launch|start)\s+(.+)$",
+    r"^(?:(?:hey|hi|ok|okay)\s+(?:lobo|max)[\s,:;!-]+|(?:lobo|max)[\s,:;!-]+)?(?:please\s+)?(?:open|launch|start)\s+(.+)$",
     re.IGNORECASE,
 )
 _OPEN_QUALIFIER_RE = re.compile(
-    r"\b(?:tabs?|files?\s+in\s+|file\s+|folder\s+|directory\s+|with\s+debug|debugging|search\s+for|navigate\s+to)\b",
+    r"\b(?:tabs?|files?\s+in\s+|file\s+(?!explorer\b|manager\b)|folder\s+|directory\s+|with\s+debug|debugging|search\s+for|navigate\s+to)\b",
     re.IGNORECASE,
 )
 
@@ -133,10 +133,12 @@ class PCBrainRouter:
         self.last_route: str = ""
         self.last_executed_tools: list[dict[str, Any]] = []
         self.last_emotion_id: int = 5
+        self.last_needs_clarification: bool = False
         self.last_plan: Optional[PlanState] = None
         self._pending_session: Optional[PendingPlanSession] = None
         self._ollama_probe_cache: dict[str, tuple[float, str]] = {}
         self._hermes_harness: Any = None
+        self.on_hermes_step: Optional[Callable[[dict[str, Any]], None]] = None
 
     async def route(
         self,
@@ -147,9 +149,18 @@ class PCBrainRouter:
         raw = (user_text or "").strip()
         if not raw:
             return ""
+        stripped_wake = re.sub(
+            r"^(?:(?:hey|hi|ok|okay)\s+(?:lobo|max|marks|mux)|(?:lobo|max)|హే\s*మాక్స్|హేయ్\s*మాక్స్|హే\s*మార్క్స్|హే\s*మ్యాక్స్|హై\s*మాక్స్|ఈ\s*మాక్స్|हे\s*मैक्स|हे\s*माक्स|हे\s*मॅक्स)[\s,:;!-]+",
+            "",
+            raw,
+            flags=re.IGNORECASE,
+        ).strip()
+        if stripped_wake:
+            raw = stripped_wake
 
         self.last_executed_tools = []
         self.last_emotion_id = 5
+        self.last_needs_clarification = False
         self._pending_turn_ctx = {}
         if cancel_event is not None:
             self.ctx.cancel_event = cancel_event
@@ -173,6 +184,13 @@ class PCBrainRouter:
                     return clean
 
             # ── TIER 1: 0ms Zero-Token Deterministic Fast-Path ─────────────────
+            status_combo = self._try_combined_status_fast_path(low)
+            if status_combo is not None:
+                self.last_route = "local"
+                self._record_turn(raw, status_combo)
+                clean = sanitize_for_speech(status_combo)
+                self.last_emotion_id = infer_speech_emotion(clean, self.last_executed_tools)
+                return clean
             if not is_compound:
                 fast_reply = await self._try_tier1_fast_path(raw, low)
                 if fast_reply is not None:
@@ -182,32 +200,72 @@ class PCBrainRouter:
                     self.last_emotion_id = infer_speech_emotion(clean, self.last_executed_tools)
                     return clean
 
-            # ── TIER 2 / TIER 3: LLM Light Chat OR Multi-Step Agentic Loop ─────
+            # ── TIER 2 / TIER 3: Agent-First Routing (Hermes with full tools by default!) ─────
+            # Only route pure general-knowledge/small-talk utterances to zero-tool light chat;
+            # every imperative, follow-up, screen/UI/app/non-English task defaults to Hermes agent.
+            _PURE_CHAT_RE = re.compile(
+                r"^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening|night)|thanks|thank\s+you|"
+                r"how\s+are\s+you|who\s+are\s+you|what\s+(?:is|are|was|were)\b|who\s+(?:is|was|were)\b|"
+                r"why\s+(?:is|are|does|do)\b|when\s+(?:is|was|did)\b|where\s+is\b|"
+                r"explain\b|define\b|tell\s+me\s+(?:a\s+joke|a\s+story|about)\b|meaning\s+of\b)",
+                re.IGNORECASE,
+            )
+            _NON_CHAT_HINT_RE = re.compile(
+                r"\b(?:my\s+(?:pc|laptop|computer|screen|desktop|browser|chrome|phone|app|file|folder|tab|window|downloads|documents)|"
+                r"this\s+(?:app|window|page|tab|screen|video|file|folder)|"
+                r"on\s+screen|open|close|exit|launch|start|stop|play|pause|resume|click|tap|press|type|enter|submit|"
+                r"draw|paint|sketch|drag|drop|hover|scroll|move|resize|maximize|minimize|focus|switch|"
+                r"find|search|create|write|edit|save|delete|remove|rename|copy|paste|cut|send|reply|"
+                r"set|change|toggle|enable|disable|turn\s+(?:on|off)|connect|disconnect|run|execute|fix|check|look|see|show|try)\b",
+                re.IGNORECASE,
+            )
             if is_compound:
                 route_kind = "agent"
             else:
                 route_kind = classify_prompt_route(raw, "en-us")
-                if route_kind == "local":
+                if route_kind != "chat":
                     route_kind = "agent"
-                elif route_kind == "chat" and re.search(
-                    r"\b(?:brightness|volume|downloads|desktop|documents|lock\s+(?:pc|computer|screen|workstation)|"
-                    r"clipboard|notification|habit|note|timer|pomodoro|widget|youtube|google|focus|close|"
-                    r"screenshot|rename|whatsapp|telegram|slack|email|reply|send|tell\s+(?!me\b)\S+|"
-                    r"phone|mobile|android|fetch|web|url|script|python|window|click|type|undo|learn|plan|verify)\b",
+                elif not _PURE_CHAT_RE.search(low) or _NON_CHAT_HINT_RE.search(low):
+                    route_kind = "agent"
+
+            # Optional Phase-2 strict five-action policy (open_app, timer, reminder, music, lock_screen
+            # + hardware-signed shutdown/delete); disabled by default so full owner Hermes mode stays intact.
+            if (
+                os.getenv("LOBO_STRICT_PHASE2_POLICY", "0").strip().lower() in ("1", "true", "yes")
+                and route_kind == "agent"
+                and not re.search(
+                    r"\b(?:open|launch|start|timer|pomodoro|focus|remind|reminder|play|pause|resume|next|previous|skip|music|volume|mute|unmute|lock|shutdown|shut\s+down|restart|reboot|delete|remove|notification|time|date|battery|cpu|ram)\b",
                     low,
-                ):
-                    route_kind = "agent"
+                )
+            ):
+                blocked_msg = "Strict Phase-2 policy allows open app, timer, reminder, music, and lock screen only."
+                self.last_route = "policy_blocked"
+                self.last_emotion_id = 4
+                return blocked_msg
 
             self.last_route = route_kind
             if route_kind == "chat":
                 reply = await asyncio.to_thread(self._ask_light_chat_sync, raw)
+                # Safety net: never speak a "text-based / cannot control screen" refusal — escalate to Hermes tools.
+                if re.search(
+                    r"\b(?:text[- ]?based|cannot control|can'?t control|don'?t have (?:the )?(?:ability|access|tools)|"
+                    r"unable to (?:control|interact|see|access|open)|no access to (?:your )?(?:screen|computer|desktop|apps))\b",
+                    reply,
+                    re.IGNORECASE,
+                ):
+                    logger.info("Escalating light-chat refusal to full Hermes desktop agent.")
+                    self.last_route = "agent"
+                    reply = await asyncio.to_thread(self._run_agentic_loop_sync, raw)
             else:
                 reply = await asyncio.to_thread(self._run_agentic_loop_sync, raw)
             clean = sanitize_for_speech(reply)
             self.last_emotion_id = infer_speech_emotion(clean, self.last_executed_tools)
+            if self._pending_session is not None or clean.rstrip().endswith("?"):
+                self.last_needs_clarification = True
             return clean
         finally:
-            self.ctx.cancel_event = None
+            if cancel_event is None or self.ctx.cancel_event is cancel_event:
+                self.ctx.cancel_event = None
 
     def _record_tier1_tool(self, tool: str, args: dict[str, Any], res: dict[str, Any]) -> None:
         succeeded = _tool_succeeded(res)
@@ -301,6 +359,69 @@ class PCBrainRouter:
         )
         return ok
 
+    def _try_combined_status_fast_path(self, low: str) -> Optional[str]:
+        """Handle single or combined date/time/battery/CPU/RAM queries in <50ms without Hermes."""
+        cleaned = re.sub(r"[^\w\s&]", " ", (low or "").lower())
+        tokens = cleaned.split()
+        if not tokens or len(tokens) > 16:
+            return None
+        allowed_words = frozenset(
+            {
+                "what", "whats", "is", "are", "the", "current", "present", "now", "today", "todays",
+                "tell", "me", "give", "show", "check", "my", "pc", "laptop", "system", "computer",
+                "status", "level", "percentage", "percent", "usage", "charging", "and", "under",
+                "with", "also", "then", "of", "on", "in", "at", "right", "please", "day", "date",
+                "time", "battery", "cpu", "ram", "memory", "&",
+            }
+        )
+        if any(tok not in allowed_words for tok in tokens):
+            return None
+        # Let explicit ESP32 display commands ("show time", "show date", "show cpu/ram") switch Max Lobo's screen.
+        if (
+            self.ctx.esp32_rpc is not None
+            and any(p in low for p in ("show time", "show the time", "show date", "display time", "display date", "show cpu", "show gpu", "show ram"))
+            and not any(w in tokens for w in ("usage", "percentage", "percent", "level", "what", "whats"))
+        ):
+            return None
+        want_time = "time" in tokens
+        want_date = "date" in tokens or "day" in tokens
+        want_bat = "battery" in tokens or "charging" in tokens
+        want_cpu = "cpu" in tokens
+        want_ram = "ram" in tokens or "memory" in tokens
+        want_sys = "status" in tokens and "system" in tokens
+        count = sum((want_time, want_date, want_bat, want_cpu, want_ram, want_sys))
+        if count == 0:
+            return None
+        parts: list[str] = []
+        now = datetime.datetime.now()
+        if want_time and want_date:
+            parts.append(f"It is {now.strftime('%I:%M %p').lstrip('0')} on {now.strftime('%A, %B %d, %Y')}.")
+        elif want_time:
+            parts.append(f"It is {now.strftime('%I:%M %p').lstrip('0')}.")
+        elif want_date:
+            parts.append(f"Today is {now.strftime('%A, %B %d, %Y')}.")
+        if want_bat or want_cpu or want_ram or want_sys:
+            args_stats = {"include_processes": False}
+            res = execute_unified_tool("system_stats", args_stats, self.ctx)
+            self._record_tier1_tool("system_stats", args_stats, res)
+            if not res.get("ok"):
+                parts.append(str(res.get("error") or "Could not read system status."))
+            else:
+                if want_cpu or want_sys:
+                    parts.append(f"CPU is at {res['cpuPercent']} percent.")
+                if want_ram or want_sys:
+                    parts.append(f"Memory is at {res['ramPercent']} percent.")
+                if want_bat or want_sys:
+                    bat_pct = res.get("batteryPercent")
+                    if bat_pct is not None:
+                        parts.append(
+                            f"Battery is at {bat_pct} percent"
+                            + (" and charging." if res.get("charging") else ".")
+                        )
+                    else:
+                        parts.append("Battery percentage is unavailable on this desktop.")
+        return " ".join(parts)
+
     async def _try_tier1_fast_path(self, raw: str, low: str) -> Optional[str]:
         # 1. Instant Local Time / Date
         if any(p in low for p in ("time and date", "date and time", "time & date", "date & time")):
@@ -349,13 +470,8 @@ class PCBrainRouter:
             verb = m_media_follow.group(1)
             recent_media = self._get_recent_context_value("media_query")
             if verb == "play" and "again" in low and recent_media:
-                args_yt = {"action": "search_youtube", "target": recent_media}
-                res = await asyncio.to_thread(execute_unified_tool, "chrome_control", args_yt, self.ctx)
-                self._record_tier1_tool("chrome_control", args_yt, res)
-                if _tool_succeeded(res):
-                    self._set_turn_context(media_query=recent_media, url=str(res.get("url") or ""))
-                    return f"Playing {recent_media} on YouTube."
-                return _tool_error_msg(res, f"Could not play {recent_media}.")
+                # Route dynamically to the autonomous Hermes agent instead of faking playback with a search URL.
+                return None
             args_pp = {"action": "play_pause"}
             res = await asyncio.to_thread(execute_unified_tool, "os_media_control", args_pp, self.ctx)
             self._record_tier1_tool("os_media_control", args_pp, res)
@@ -366,16 +482,16 @@ class PCBrainRouter:
         for phrases, media_act, ok_msg, fail_msg in (
             (("next song", "next track", "skip song", "skip track"), "next", "Skipped to next track.", "Could not skip to next track."),
             (("previous song", "previous track", "last song"), "prev", "Going back to previous track.", "Could not go back to previous track."),
-            (("volume up", "turn it up", "louder"), "volume_up", "Turned volume up.", "Could not turn volume up."),
-            (("volume down", "turn it down", "quieter"), "volume_down", "Turned volume down.", "Could not turn volume down."),
+            (("volume up", "increase volume", "raise volume", "turn it up", "louder"), "volume_up", "Turned volume up.", "Could not turn volume up."),
+            (("volume down", "decrease volume", "lower volume", "turn it down", "quieter"), "volume_down", "Turned volume down.", "Could not turn volume down."),
         ):
             if any(p in low for p in phrases):
                 args_m = {"action": media_act}
                 res = await asyncio.to_thread(execute_unified_tool, "os_media_control", args_m, self.ctx)
                 self._record_tier1_tool("os_media_control", args_m, res)
                 return ok_msg if _tool_succeeded(res) else _tool_error_msg(res, fail_msg)
-        if low in ("mute", "mute audio", "mute pc", "unmute"):
-            mute_act = "unmute" if low == "unmute" else "mute"
+        if low in ("mute", "mute audio", "mute pc", "mute volume", "mute sound", "unmute", "unmute audio", "unmute pc", "unmute volume", "unmute sound"):
+            mute_act = "unmute" if low.startswith("unmute") else "mute"
             args_mu = {"action": mute_act}
             res = await asyncio.to_thread(execute_unified_tool, "os_media_control", args_mu, self.ctx)
             self._record_tier1_tool("os_media_control", args_mu, res)
@@ -401,7 +517,7 @@ class PCBrainRouter:
                 return f"Set brightness to {pct} percent."
             return _tool_error_msg(res, "Could not change brightness.")
 
-        # 4. Notifications Check
+        # 4. Notifications Summary (groups multiple toasts by app, highlights latest)
         if "notification" in low:
             res = execute_unified_tool("read_notifications", {}, self.ctx)
             self._record_tier1_tool("read_notifications", {}, res)
@@ -410,10 +526,23 @@ class PCBrainRouter:
             notifs = res.get("notifications") or []
             if not notifs:
                 return "You have no recent Windows notifications."
+            if len(notifs) == 1:
+                latest = notifs[-1]
+                return sanitize_for_speech(
+                    f"Latest from {latest.get('app', 'App')}: {latest.get('title', '')}. {latest.get('body', '')}"
+                )[:220]
+            app_counts: dict[str, int] = {}
+            for item in notifs:
+                app_name = str(item.get("app") or "App").strip() or "App"
+                app_counts[app_name] = app_counts.get(app_name, 0) + 1
+            breakdown = ", ".join(
+                f"{cnt} from {name}" for name, cnt in sorted(app_counts.items(), key=lambda kv: -kv[1])[:4]
+            )
             latest = notifs[-1]
+            latest_part = f"Latest from {latest.get('app', 'App')}: {latest.get('title', '')}."
             return sanitize_for_speech(
-                f"Latest from {latest.get('app', 'App')}: {latest.get('title', '')}. {latest.get('body', '')}"
-            )[:220]
+                f"You have {len(notifs)} notifications: {breakdown}. {latest_part}"
+            )[:280]
 
         live_hermes_active = (
             "_post_chat_completion" not in self.__dict__
@@ -421,7 +550,7 @@ class PCBrainRouter:
             and bool(self._resolve_llm_endpoints())
         )
 
-        # 5. Direct Web Searches (Google / YouTube) & Chrome Tabs (offline fallback only; live mode uses Hermes)
+        # 5. Direct Web Searches (offline fallback only; live mode uses dynamic Hermes with batch UI steps + delta)
         m_yt = re.match(r"^(?:search\s+(?:on\s+)?youtube\s+(?:for\s+)?|youtube\s+search\s+)(.+)$", low) if not live_hermes_active else None
         if m_yt:
             q = m_yt.group(1).strip()
@@ -430,7 +559,7 @@ class PCBrainRouter:
             self._record_tier1_tool("chrome_control", args_yt, res)
             if _tool_succeeded(res):
                 self._set_turn_context(media_query=q, url=str(res.get("url") or f"https://www.youtube.com/results?search_query={quote_plus(q)}"))
-                return f"Searching YouTube for {q}."
+                return f"Opened YouTube search for {q}."
             if not res.get("blocked"):
                 fb_url = f"https://www.youtube.com/results?search_query={quote_plus(q)}"
                 res_fb = await asyncio.to_thread(execute_unified_tool, "chrome_control", {"action": "open_url", "target": fb_url}, self.ctx)
@@ -475,7 +604,7 @@ class PCBrainRouter:
             return f"You have {res.get('count', len(tabs))} tabs open" + (f", including {titles}." if titles else ".")
 
         # 6. Touch-2FA Protected Direct PC Commands (runs inside worker thread cleanly!)
-        if re.match(r"^(?:lock\s+(?:my\s+)?(?:pc|computer|laptop|screen|workstation)|lock\s+workstation)$", low):
+        if re.match(r"^(?:lock\s+(?:my\s+|the\s+)?(?:pc|computer|laptop|screen|workstation)|lock\s+workstation)$", low):
             res = await asyncio.to_thread(execute_unified_tool, "os_lock_workstation", {}, self.ctx)
             self._record_tier1_tool("os_lock_workstation", {}, res)
             return "Locking your PC." if _tool_succeeded(res) else _tool_error_msg(res, "Lock request denied.")
@@ -487,10 +616,82 @@ class PCBrainRouter:
                 return f"Organized {res.get('movedCount', 0)} files in Downloads."
             return _tool_error_msg(res, "Downloads cleanup was denied.")
 
-        # 7. ESP32 Hardware Controls (Timer, Notes, Habits, Widgets, Expressions)
+        # 7. ESP32 Hardware Controls (Timer, Notes, Habits, Widgets, Expressions — English + Telugu)
         if self.ctx.esp32_rpc is not None:
-            m_timer = re.search(r"(\d+)\s*(?:min|minute|minutes)", low)
-            if any(k in low for k in ("pomodoro", "focus timer", "start timer", "timer")):
+            _is_te = str(getattr(self.ctx, "language", "en") or "en").strip().lower().startswith("te")
+            _not_conn = "ESP32 రోబో కనెక్ట్ కాలేదు." if _is_te else "ESP32 robot is not connected right now."
+
+            def _esp_msg(en: str, te: str) -> str:
+                return te if _is_te else en
+
+            # Focus / Pomodoro timer controls (start, pause, resume, break, reset)
+            if any(
+                k in low
+                for k in (
+                    "pause timer",
+                    "pause focus",
+                    "pause pomodoro",
+                    "టైమర్ పాజ్",
+                    "ఫోకస్ పాజ్",
+                )
+            ):
+                ok = await self._call_esp32_tier1("start_timer", {"action": "pause", "navigate": True}, "robot_timer")
+                return _esp_msg("Paused the focus timer on Max.", "మ్యాక్స్‌లో ఫోకస్ టైమర్ పాజ్ చేశాను.") if ok else _not_conn
+
+            if any(
+                k in low
+                for k in (
+                    "resume timer",
+                    "resume focus",
+                    "continue timer",
+                    "continue focus",
+                    "టైమర్ కొనసాగించు",
+                )
+            ):
+                ok = await self._call_esp32_tier1("start_timer", {"action": "resume", "navigate": True}, "robot_timer")
+                return _esp_msg("Resumed the focus timer on Max.", "మ్యాక్స్‌లో ఫోకస్ టైమర్ కొనసాగించాను.") if ok else _not_conn
+
+            if any(
+                k in low
+                for k in (
+                    "stop timer",
+                    "reset timer",
+                    "stop focus",
+                    "stop focus mode",
+                    "end focus",
+                    "end focus mode",
+                    "cancel timer",
+                    "టైమర్ ఆపు",
+                    "ఫోకస్ ఆపు",
+                    "టైమర్ రీసెట్",
+                )
+            ):
+                ok = await self._call_esp32_tier1("start_timer", {"action": "reset", "navigate": True}, "robot_timer")
+                return _esp_msg("Stopped and reset the focus timer on Max.", "మ్యాక్స్‌లో ఫోకస్ టైమర్ ఆపి రీసెట్ చేశాను.") if ok else _not_conn
+
+            if any(k in low for k in ("long break", "15 minute break", "15 min break")):
+                ok = await self._call_esp32_tier1("start_timer", {"action": "long_break", "navigate": True}, "robot_timer")
+                return _esp_msg("Started a 15 minute break on Max.", "మ్యాక్స్‌లో 15 నిమిషాల బ్రేక్ స్టార్ట్ చేశాను.") if ok else _not_conn
+
+            if any(k in low for k in ("short break", "take a break", "start break", "break time", "5 minute break", "5 min break")):
+                ok = await self._call_esp32_tier1("start_timer", {"action": "short_break", "navigate": True}, "robot_timer")
+                return _esp_msg("Started a 5 minute break on Max.", "మ్యాక్స్‌లో 5 నిమిషాల బ్రేక్ స్టార్ట్ చేశాను.") if ok else _not_conn
+
+            m_timer = re.search(r"(\d+)\s*(?:min|minute|minutes|నిమిషాలు|నిమిషం)", low)
+            if any(
+                k in low
+                for k in (
+                    "pomodoro",
+                    "focus mode",
+                    "start focus",
+                    "focus timer",
+                    "start timer",
+                    "timer",
+                    "ఫోకస్ మోడ్",
+                    "ఫోకస్ స్టార్ట్",
+                    "టైమర్ స్టార్ట్",
+                )
+            ):
                 mins = int(m_timer.group(1)) if m_timer else 25
                 ok = await self._call_esp32_tier1(
                     "start_timer",
@@ -498,8 +699,11 @@ class PCBrainRouter:
                     "robot_timer",
                 )
                 if not ok:
-                    return "ESP32 robot is not connected right now."
-                return f"Starting a {mins} minute focus timer on Lobo."
+                    return _not_conn
+                return _esp_msg(
+                    f"Starting a {mins} minute focus timer on Lobo.",
+                    f"లోబోలో {mins} నిమిషాల ఫోకస్ టైమర్ స్టార్ట్ చేశాను.",
+                )
 
             m_note = re.match(r"^(?:add|take|save|create)\s+(?:a\s+)?note(?:\s+(?:saying|that|:))?\s+(.+)$", raw, re.IGNORECASE)
             if m_note:
@@ -537,9 +741,180 @@ class PCBrainRouter:
                     return "ESP32 robot is not connected right now."
                 return f"Marked {title or 'habit'} complete on Lobo."
 
+            # Clock style / face voice switcher (all 13 HTML studio concepts)
+            clock_styles = (
+                ("phosphor grid", "phosphor"),
+                ("phosphor", "phosphor"),
+                ("mercury flow", "mercury"),
+                ("mercury", "mercury"),
+                ("kinetik grid", "kinetik"),
+                ("kinetik", "kinetik"),
+                ("quantum grain", "quantum"),
+                ("quantum", "quantum"),
+                ("chroma depth", "chroma"),
+                ("chroma", "chroma"),
+                ("apex telemetry", "apex"),
+                ("pulse roller", "pulse"),
+                ("cyber minimal", "cyber"),
+                ("orbita", "orbita"),
+                ("kinetic drum", "kinetic_drum"),
+                ("horizon", "horizon"),
+                ("chromatic sector", "chromatic"),
+                ("chromatic", "chromatic"),
+                ("magnetic squircle", "squircle"),
+                ("squircle", "squircle"),
+            )
+            for kw, style_id in clock_styles:
+                if kw in low and any(w in low for w in ("clock", "watch", "face", "style", "switch", "set", "show", "open", "use")):
+                    ok = await self._call_esp32_tier1(
+                        "widget_config",
+                        {"clockStyle": style_id, "digitalTimerMode": False, "navigatePage": "clock"},
+                        "robot_widget",
+                    )
+                    if not ok:
+                        return "ESP32 robot is not connected right now."
+                    return f"Switched Max clock face to {kw}."
+
+            if any(
+                k in low
+                for k in (
+                    "log water",
+                    "drink water",
+                    "drank water",
+                    "add a cup",
+                    "add water",
+                    "cup of water",
+                    "glass of water",
+                    "log a cup",
+                    "log a glass",
+                )
+            ):
+                ok = await self._call_esp32_tier1(
+                    "hydration_manage",
+                    {"action": "add", "navigate": True},
+                    "robot_hydration",
+                )
+                if not ok:
+                    return "ESP32 robot is not connected right now."
+                return "Logged a cup of water on Max Hydration Studio."
+
+            if any(k in low for k in ("next quote", "change quote", "new quote")):
+                ok = await self._call_esp32_tier1(
+                    "quote_manage",
+                    {"action": "next", "navigate": True},
+                    "robot_quotes",
+                )
+                if not ok:
+                    return "ESP32 robot is not connected right now."
+                return "Switched to the next quote on Max."
+
+            if any(k in low for k in ("aether ferro", "ferro kinetic", "ferrofluid", "open ferro", "show ferro")):
+                ok = await self._call_esp32_tier1(
+                    "widget_config",
+                    {"telemetryStyle": "aether_ferro", "navigatePage": "pc_telemetry"},
+                    "robot_widget",
+                )
+                if not ok:
+                    return "ESP32 robot is not connected right now."
+                return "Switched Max telemetry HUD to Aether Ferro-Kinetic."
+
+            if any(k in low for k in ("m apex", "m-apex", "bmw m", "apex telemetry", "bmw telemetry")):
+                ok = await self._call_esp32_tier1(
+                    "widget_config",
+                    {"telemetryStyle": "m_apex", "navigatePage": "pc_telemetry"},
+                    "robot_widget",
+                )
+                if not ok:
+                    return "ESP32 robot is not connected right now."
+                return "Switched Max telemetry HUD to BMW M Apex."
+
+            if any(k in low for k in ("analog clock", "analog watch")):
+                ok = await self._call_esp32_tier1(
+                    "navigate_widget",
+                    {"pageId": "clock", "clockMode": "analog"},
+                    "robot_widget",
+                )
+                if not ok:
+                    return _not_conn
+                return _esp_msg("Showing analog clock on Max.", "మ్యాక్స్‌లో అనలాగ్ గడియారం చూపిస్తున్నాను.")
+
+            if any(k in low for k in ("digital clock", "digital watch")):
+                ok = await self._call_esp32_tier1(
+                    "navigate_widget",
+                    {"pageId": "clock", "clockMode": "digital"},
+                    "robot_widget",
+                )
+                if not ok:
+                    return _not_conn
+                return _esp_msg("Showing digital clock on Max.", "మ్యాక్స్‌లో డిజిటల్ గడియారం చూపిస్తున్నాను.")
+
+            # Direct Max Lobo face/expression static commands
+            for expr_phrases, expr_id, expr_en, expr_te in (
+                (("happy face", "be happy", "smile", "సంతోషంగా ఉండు"), "HAPPY", "Showing happy face on Max.", "మ్యాక్స్‌లో సంతోష ముఖం చూపిస్తున్నాను."),
+                (("sleepy face", "be sleepy", "go to sleep", "నిద్రపో"), "SLEEPY", "Setting Max to sleepy mode.", "మ్యాక్స్‌ను స్లీపీ మోడ్‌లో పెట్టాను."),
+                (("curious face", "be curious"), "CURIOUS", "Showing curious face on Max.", "మ్యాక్స్‌లో క్యూరియస్ ముఖం చూపిస్తున్నాను."),
+                (("focused face", "be focused"), "FOCUSED", "Showing focused face on Max.", "మ్యాక్స్‌లో ఫోకస్డ్ ముఖం చూపిస్తున్నాను."),
+                (("alert face", "be alert"), "ALERT", "Showing alert face on Max.", "మ్యాక్స్‌లో అలర్ట్ ముఖం చూపిస్తున్నాను."),
+                (("normal face", "idle face", "reset face"), "IDLE", "Reset Max face to idle.", "మ్యాక్స్ ముఖాన్ని సాధారణ స్థితికి మార్చాను."),
+            ):
+                if any(p in low for p in expr_phrases):
+                    ok = await self._call_esp32_tier1(
+                        "set_expression",
+                        {"emotion": expr_id, "navigate": True},
+                        "robot_expression",
+                    )
+                    if not ok:
+                        return _not_conn
+                    return _esp_msg(expr_en, expr_te)
+
+            # Direct ESP32 display screen static triggers (English + Telugu)
+            _te_screen_map: tuple[tuple[tuple[str, ...], str, str, str], ...] = (
+                (("సమయం చూపించు", "టైమ్ చూపించు", "గడియారం చూపించు", "క్లాక్ చూపించు"), "clock", "clock", "మ్యాక్స్‌లో గడియారం చూపిస్తున్నాను."),
+                (("వాతావరణం చూపించు", "వెదర్ చూపించు"), "clock", "weather", "మ్యాక్స్‌లో వాతావరణం చూపిస్తున్నాను."),
+                (("హోమ్ చూపించు", "ముఖం చూపించు", "ఫేస్ చూపించు"), "home", "home", "మ్యాక్స్‌లో హోమ్ ముఖం చూపిస్తున్నాను."),
+                (("నోట్స్ చూపించు",), "notes", "notes", "మ్యాక్స్‌లో నోట్స్ చూపిస్తున్నాను."),
+                (("హాబిట్స్ చూపించు", "అలవాట్లు చూపించు"), "habits", "habits", "మ్యాక్స్‌లో అలవాట్లు చూపిస్తున్నాను."),
+                (("వాటర్ చూపించు", "హైడ్రేషన్"), "hydration", "hydration", "మ్యాక్స్‌లో హైడ్రేషన్ చూపిస్తున్నాను."),
+                (("కోట్స్ చూపించు", "కోట్ చూపించు"), "quotes", "quotes", "మ్యాక్స్‌లో కోట్స్ చూపిస్తున్నాను."),
+                (("పీసీ మానిటర్", "సిస్టమ్ స్టేటస్", "సీపీయూ చూపించు"), "pc_telemetry", "PC monitor", "మ్యాక్స్‌లో పీసీ మానిటర్ చూపిస్తున్నాను."),
+            )
+            for te_phrases, page_id, page_en, page_te in _te_screen_map:
+                if any(p in low for p in te_phrases):
+                    ok = await self._call_esp32_tier1(
+                        "navigate_widget",
+                        {"pageId": page_id},
+                        "robot_widget",
+                    )
+                    if not ok:
+                        return _not_conn
+                    return _esp_msg(f"Showing {page_en} on Max.", page_te)
+
+            # Static English display triggers (supports show/open/display/go to/switch to/<page> screen/on max/on lobo)
+            _static_screen_phrases: tuple[tuple[tuple[str, ...], str, str, str], ...] = (
+                (("show time", "show the time", "display time", "time screen", "time on screen", "time on max", "time on lobo", "time on esp", "show date", "display date"), "clock", "clock", "మ్యాక్స్‌లో సమయం చూపిస్తున్నాను."),
+                (("show face", "show max face", "show lobo face", "pet face", "lobo face", "max face", "home screen"), "home", "home", "మ్యాక్స్‌లో హోమ్ ముఖం చూపిస్తున్నాను."),
+                (("pc monitor", "pc stats", "system monitor", "show cpu", "show gpu", "show ram", "telemetry screen", "monitor screen"), "pc_telemetry", "PC monitor", "మ్యాక్స్‌లో పీసీ మానిటర్ చూపిస్తున్నాను."),
+                (("hydration tracker", "water tracker", "water screen"), "hydration", "hydration", "మ్యాక్స్‌లో హైడ్రేషన్ చూపిస్తున్నాను."),
+                (("timer screen", "focus screen"), "pomodoro", "focus timer", "మ్యాక్స్‌లో ఫోకస్ టైమర్ చూపిస్తున్నాను."),
+            )
+            for phrases, page_id, label_en, label_te in _static_screen_phrases:
+                if any(p in low for p in phrases):
+                    ok = await self._call_esp32_tier1(
+                        "navigate_widget",
+                        {"pageId": page_id},
+                        "robot_widget",
+                    )
+                    if not ok:
+                        return _not_conn
+                    return _esp_msg(f"Showing {label_en} on Max.", label_te)
+
             for page_kw, page_id in (
                 ("clock", "clock"),
                 ("weather", "clock"),
+                ("hydration", "hydration"),
+                ("water", "hydration"),
+                ("quotes", "quotes"),
+                ("quote", "quotes"),
                 ("notes", "notes"),
                 ("habits", "habits"),
                 ("monitor", "pc_telemetry"),
@@ -547,15 +922,22 @@ class PCBrainRouter:
                 ("pomodoro", "pomodoro"),
                 ("home", "home"),
             ):
-                if f"open {page_kw}" in low or f"show {page_kw}" in low:
+                if (
+                    f"open {page_kw}" in low
+                    or f"show {page_kw}" in low
+                    or f"display {page_kw}" in low
+                    or f"go to {page_kw}" in low
+                    or f"switch to {page_kw}" in low
+                    or f"{page_kw} screen" in low
+                ):
                     ok = await self._call_esp32_tier1(
                         "navigate_widget",
                         {"pageId": page_id},
                         "robot_widget",
                     )
                     if not ok:
-                        return "ESP32 robot is not connected right now."
-                    return f"Showing {page_kw} on Lobo."
+                        return _not_conn
+                    return _esp_msg(f"Showing {page_kw} on Max.", f"మ్యాక్స్‌లో {page_kw} చూపిస్తున్నాను.")
 
         # 8b. Capabilities, Scripts, Automations & Workflows direct fast-paths (real verification!)
         if re.match(r"^(?:what\s+can\s+you\s+do|list\s+(?:your\s+)?capabilities|check\s+capabilities|status)$", low):
@@ -667,12 +1049,22 @@ class PCBrainRouter:
         if m_open:
             target = m_open.group(1).strip()
             target = re.sub(r"^(?:the|my|app|website|site)\s+", "", target, flags=re.IGNORECASE).strip()
+            target = re.sub(r"\s+(?:tab|website|site|page)$", "", target, flags=re.IGNORECASE).strip()
             if target and not _OPEN_QUALIFIER_RE.search(target):
                 t_low = target.lower()
+                app_aliases = {
+                    "visual studio code": "vscode",
+                    "vs code": "vscode",
+                    "file explorer": "explorer",
+                    "windows explorer": "explorer",
+                    "task manager": "taskmgr",
+                }
+                canonical_app = app_aliases.get(t_low, t_low)
                 app_map = WINDOWS_APP_BINARIES if sys.platform == "win32" else APP_BINARIES
                 resolved_url = resolve_quick_url(target)
-                if t_low in app_map or t_low in APP_BINARIES:
-                    args_app = {"action": "launch", "app_name": t_low}
+                if t_low in app_map or canonical_app in app_map or t_low in APP_BINARIES or canonical_app in APP_BINARIES:
+                    chosen_app = canonical_app if (canonical_app in app_map or canonical_app in APP_BINARIES) else t_low
+                    args_app = {"action": "launch", "app_name": chosen_app}
                     res = await asyncio.to_thread(execute_unified_tool, "desktop_app", args_app, self.ctx)
                     self._record_tier1_tool("desktop_app", args_app, res)
                     if _tool_succeeded(res):
@@ -702,7 +1094,7 @@ class PCBrainRouter:
 
         return None
 
-    def _record_turn(self, user_text: str, reply: str) -> None:
+    def _record_turn(self, user_text: str, reply: str, *, sync_hermes: bool = True) -> None:
         self._history.append({"role": "user", "content": user_text})
         self._history.append({"role": "assistant", "content": reply})
         if len(self._history) > 12:
@@ -718,6 +1110,8 @@ class PCBrainRouter:
         }
         self._recent_turns.append(turn_entry)
         self._pending_turn_ctx = {}
+        if sync_hermes and self._hermes_harness is not None and hasattr(self._hermes_harness, "record_external_turn"):
+            self._hermes_harness.record_external_turn(user_text, reply)
 
     def _resolve_llm_endpoints(self) -> list[dict[str, str]]:
         """Ordered LLM backends: Explicit NVIDIA / Gemini / OpenRouter / OpenAI, then built-in default NVIDIA."""
@@ -729,9 +1123,10 @@ class PCBrainRouter:
             for nv_mod in dict.fromkeys(
                 [
                     nv_primary,
+                    "nvidia/nemotron-3.5-super-vl-120b-a12b",
                     "nvidia/nemotron-3-ultra-550b-a55b",
-                    "minimaxai/minimax-m3.1-flash",
-                    "nvidia/nemotron-3.5-bolt-e4b",
+                    "nvidia/nemotron-3.5-lightning-30b-a3b",
+                    "qwen/qwen4-35b-a3b",
                 ]
             ):
                 endpoints.append(
@@ -840,10 +1235,10 @@ class PCBrainRouter:
             headers["Authorization"] = f"Bearer {endpoint['key']}"
 
         try:
-            default_t = "8.0" if tools is None else "12.0"
+            default_t = "14.0" if tools is None else "18.0"
             llm_timeout = max(3.0, float(os.getenv("LOBO_LLM_TIMEOUT_SEC", default_t)))
         except Exception:
-            llm_timeout = 8.0 if tools is None else 12.0
+            llm_timeout = 14.0 if tools is None else 18.0
 
         req = urllib.request.Request(
             endpoint["url"],
@@ -884,9 +1279,33 @@ class PCBrainRouter:
         if not endpoints:
             return self._offline_help_reply()
 
+        now_m = time.monotonic()
+        try:
+            from hermes_desktop_harness import _GLOBAL_ENDPOINT_COOLDOWNS as _shared_cd
+        except Exception:
+            _shared_cd = {}
+        if not hasattr(self, "_chat_cooldowns"):
+            self._chat_cooldowns: dict[tuple[str, str], float] = _shared_cd
+        healthy = [
+            ep for ep in endpoints
+            if now_m >= max(
+                self._chat_cooldowns.get((str(ep.get("provider") or ""), str(ep.get("model") or "")), 0.0),
+                _shared_cd.get((str(ep.get("provider") or ""), str(ep.get("model") or "")), 0.0),
+            )
+        ]
+        eps_to_try = healthy or endpoints
+
+        active_lang = str(getattr(self.ctx, "language", "en") or "en").strip().lower()
+        lang_rule = ""
+        if active_lang.startswith("te"):
+            lang_rule = " Reply strictly in natural Telugu script (తెలుగు)."
+        elif active_lang.startswith("hi"):
+            lang_rule = " Reply strictly in natural Hindi Devanagari script (हिन्दी)."
         sys_prompt = (
-            "You are LOBO, a friendly desktop robot assistant. "
-            "Reply in 1 to 2 short plain spoken sentences with zero Markdown, asterisks, or code blocks."
+            "You are Max, an autonomous Windows desktop-controlling AI agent with real mouse, keyboard, UI, vision, browser, shell, and file tools. "
+            "Never say you are a text-based assistant or cannot control the screen. "
+            "Reply concisely in 1 to 2 short plain spoken sentences with zero Markdown, asterisks, or code blocks."
+            + lang_rule
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}, *self._history[-6:], {"role": "user", "content": prompt}]
 
@@ -895,7 +1314,7 @@ class PCBrainRouter:
         except Exception:
             light_tokens = 1024
 
-        for ep in endpoints:
+        for ep in eps_to_try:
             try:
                 data = self._post_chat_completion(ep, msgs, tools=None, max_tokens=light_tokens)
                 choices = data.get("choices") or []
@@ -906,6 +1325,10 @@ class PCBrainRouter:
                         self._record_turn(prompt, content)
                         return content
             except Exception as exc:
+                err_s = str(exc)
+                if any(tok in err_s.lower() for tok in ("400", "410", "503", "degraded", "timed out", "readtimeout", "timeouterror")):
+                    _cd_sec = 180.0 if any(t in err_s.lower() for t in ("400", "410", "degraded")) else 120.0
+                    self._chat_cooldowns[(str(ep.get("provider") or ""), str(ep.get("model") or ""))] = time.monotonic() + _cd_sec
                 logger.warning("Light chat failed on %s: %s", ep["provider"], exc)
         return self._offline_help_reply()
 
@@ -984,52 +1407,111 @@ class PCBrainRouter:
             max_steps=max(4, min(MAX_TOOL_ITERATIONS, session.remaining_iterations)),
         )
 
+    def _forward_hermes_step(self, event: dict[str, Any]) -> None:
+        cb = self.on_hermes_step
+        if callable(cb):
+            try:
+                cb(event)
+            except Exception as exc:
+                logger.debug("on_hermes_step callback error: %s", exc)
+
     def _ensure_hermes_harness(self) -> Any:
         if self._hermes_harness is None:
+            from harness_tool_bridge import resolve_loopback_token
             from hermes_desktop_harness import HermesDesktopHarness, HermesTurnBridgeContext
 
             self._hermes_harness = HermesDesktopHarness(
                 context=HermesTurnBridgeContext(
-                    harness_http_url=self.ctx.harness_http_url,
-                    harness_http_token=self.ctx.harness_http_token,
+                    harness_http_url=getattr(self.ctx, "harness_http_url", "http://127.0.0.1:8788"),
+                    harness_http_token=resolve_loopback_token(self.ctx),
                     esp32_rpc=self.ctx.esp32_rpc,
                     consent_gate=self.ctx.consent_gate,
                     event_loop=self.ctx.loop,
                     scripts_dir=self.ctx.scripts_dir,
                     learnings_path=self.ctx.learnings_path,
                     undo_dir=self.ctx.undo_dir,
+                    step_observer=self._forward_hermes_step,
                 )
             )
         else:
-            # Keep live event loop / cancel_event synchronized across turns
+            # Keep live event loop / step_observer synchronized across turns
+            from harness_tool_bridge import resolve_loopback_token
+
+            self._hermes_harness.context.harness_http_token = resolve_loopback_token(self.ctx)
             self._hermes_harness.context.event_loop = self.ctx.loop
             self._hermes_harness.context.esp32_rpc = self.ctx.esp32_rpc
             self._hermes_harness.context.consent_gate = self.ctx.consent_gate
+            self._hermes_harness.context.step_observer = self._forward_hermes_step
         return self._hermes_harness
 
-    def run_hermes_detailed_sync(self, prompt: str, *, reset_history: bool = False) -> dict[str, Any]:
-        """Run a full desktop goal directly on cloned Hermes Agent and return structured outcome."""
-        endpoints = self._resolve_llm_endpoints()
-        hermes_eps = [
-            {
-                "provider": str(ep.get("provider") or "auto"),
-                "base_url": re.sub(r"/chat/completions/?$", "", str(ep.get("url") or "").strip()),
-                "api_key": str(ep.get("key") or "ollama"),
-                "model": str(ep.get("model") or ""),
+    def get_hermes_status(self) -> dict[str, Any]:
+        """Return live active/recent Hermes run observability snapshot."""
+        if self._hermes_harness is None:
+            return {
+                "active": False,
+                "run_id": "",
+                "prompt": "",
+                "started_at": None,
+                "elapsed_sec": 0.0,
+                "current_tool": "",
+                "recent_steps": [],
+                "last_result": None,
+                "cancel_requested": False,
             }
-            for ep in endpoints
-            if ep.get("url")
-        ]
+        return self._hermes_harness.get_status()
+
+    def cancel_hermes(self, reason: str = "User cancelled active Hermes task") -> dict[str, Any]:
+        """Cancel any active Hermes run and interrupt the underlying AIAgent."""
+        if self.ctx.cancel_event is not None:
+            self.ctx.cancel_event.set()
+        if self._hermes_harness is None:
+            return {
+                "ok": True,
+                "cancelled": bool(self.ctx.cancel_event is not None),
+                "was_active": False,
+                "run_id": "",
+                "agent_interrupted": False,
+            }
+        return self._hermes_harness.cancel_active(reason=reason)
+
+    def run_hermes_detailed_sync(
+        self,
+        prompt: str,
+        *,
+        reset_history: bool = False,
+        ai_config: Optional[dict[str, str]] = None,
+    ) -> dict[str, Any]:
+        """Run a full desktop goal directly on cloned Hermes Agent and return structured outcome."""
+        from hermes_desktop_harness import resolve_hermes_endpoints
+
+        if ai_config:
+            hermes_eps = resolve_hermes_endpoints(ai_config=ai_config)
+        else:
+            endpoints = self._resolve_llm_endpoints()
+            hermes_eps = [
+                {
+                    "provider": str(ep.get("provider") or "auto"),
+                    "base_url": re.sub(r"/chat/completions/?$", "", str(ep.get("url") or "").strip()),
+                    "api_key": str(ep.get("key") or "ollama"),
+                    "model": str(ep.get("model") or ""),
+                }
+                for ep in endpoints
+                if ep.get("url")
+            ]
         harness = self._ensure_hermes_harness()
+        if getattr(harness, "context", None) is not None:
+            harness.context.language = str(getattr(self.ctx, "language", "en") or "en")
         run_res = harness.run_task(
             prompt,
             cancel_event=self.ctx.cancel_event,
-            endpoints=hermes_eps,
+            endpoints=hermes_eps or None,
             reset_history=reset_history,
+            ai_config=ai_config,
         )
         self.last_executed_tools = list(run_res.executed_tools)
         self.last_route = "agent"
         self.last_emotion_id = 1 if run_res.ok else 4
+        self.last_needs_clarification = bool(getattr(run_res, "needs_clarification", False))
         return run_res.to_dict()
 
     def _run_hermes_harness_sync(self, prompt: str, endpoints: Optional[list[dict[str, str]]] = None) -> str:
@@ -1044,12 +1526,17 @@ class PCBrainRouter:
             if ep.get("url")
         ]
         harness = self._ensure_hermes_harness()
+        if getattr(harness, "context", None) is not None:
+            harness.context.language = str(getattr(self.ctx, "language", "en") or "en")
         run_res = harness.run_task(prompt, cancel_event=self.ctx.cancel_event, endpoints=hermes_eps)
         self.last_executed_tools = list(run_res.executed_tools)
         self.last_route = "agent"
         self.last_emotion_id = 1 if run_res.ok else 4
         reply = run_res.spoken_reply or run_res.final_response
-        self._record_turn(prompt, reply)
+        self.last_needs_clarification = bool(
+            getattr(run_res, "needs_clarification", False) or str(reply or "").rstrip().endswith("?")
+        )
+        self._record_turn(prompt, reply, sync_hermes=False)
         return reply
 
     def _run_agentic_loop_sync(self, prompt: str) -> str:
@@ -1092,7 +1579,9 @@ class PCBrainRouter:
             "3. Choose the FASTEST reliable tool for the job: direct typed tools (`desktop_app`, `browser_open`, `system_info`, `file_*`, `web_fetch`, `mobile_action`) first; "
             "`run_powershell` for fast shell/CLI tasks; `script_create` + `script_run`/`script_run_async` (poll with `script_job_status(waitSeconds=5)`) for heavy multi-step logic; "
             "`win_ui`/`browser_action` ONLY when interactive GUI control is genuinely needed.\n"
-            "4. If an approach fails or errors, diagnose WHY and dynamically pivot to another strategy. Use `undo_action` if an intermediate file edit needs rollback.\n"
+            "4. If an approach fails or seems blocked, audit ALL available tools and execute at least two genuinely different strategies "
+            "(typed tool -> shell/script -> UI/browser) before reporting failure honestly; never bypass Touch 2FA, logins, CAPTCHAs, or UAC. "
+            "Use `undo_action` if an intermediate file edit needs rollback.\n"
             "5. If missing critical input (filename, target app, choice), call `ask_user` instead of guessing; your plan will resume once answered.\n"
             "6. BEFORE saying done, verify EVERY subgoal (`task_plan` update) and compare observed tool outputs against your `predictedOutcome`. "
             "NEVER say done unless verified (`ok=true` and `verified=true`). Optionally call `learnings_record` when you discover a useful fix.\n"

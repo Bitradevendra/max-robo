@@ -98,4 +98,6 @@ export * from "./components/views/StudioView.js";
 export * from "./components/views/VaultView.js";
 export * from "./components/views/VoiceProView.js";
 export * from "./components/modals/Touch2FaModal.js";
+export * from "./components/modals/OnboardingTourModal.js";
+export * from "./i18n.js";
 export { App, default as AppComponent } from "./App.js";

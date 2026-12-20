@@ -13,6 +13,7 @@ import {
   encodeFrame,
   encodeControlPayload,
   decodeControlPayload,
+  decode,
   FrameStreamParser,
   HelloHandshakeSchema,
   ModeTransitionSchema,
@@ -34,7 +35,10 @@ import {
   CryptoVault,
   type PairedDeviceRecord,
   type ActiveChallenge,
+  type DeviceRole,
+  type DeviceAccessRole,
 } from "../security/crypto-vault.js";
+import { SlidingWindowRateLimiter } from "../auth-rbac.js";
 
 export type HarnessHttpHandler = (
   req: http.IncomingMessage,
@@ -46,10 +50,15 @@ export interface HarnessServerOptions {
   host?: string;
   cryptoVault?: CryptoVault;
   allowPairingMode?: boolean;
+  allowLoopbackAutoPair?: boolean;
   pairingToken?: string;
   logger?: pino.Logger;
   bonjourEnabled?: boolean;
   heartbeatIntervalMs?: number;
+  requireCommandHmac?: boolean;
+  commandHmacMaxSkewMs?: number;
+  rpcRateLimitMax?: number;
+  rpcRateLimitWindowMs?: number;
   onHttpRequest?: HarnessHttpHandler | undefined;
 }
 
@@ -65,10 +74,69 @@ export interface PeerSession {
   authenticated: boolean;
   handshakeCompleted: boolean;
   device?: PairedDeviceRecord;
-  role?: "ROBOT" | "COMPANION";
+  role?: DeviceRole;
+  accessRole?: DeviceAccessRole;
+  actorUser?: string;
   connectedAt: number;
   lastFrameAt: number;
   sequenceOut: number;
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item));
+  }
+  if (value && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const child = (value as Record<string, unknown>)[key];
+      if (child !== undefined) {
+        sorted[key] = canonicalizeValue(child);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+const HMAC_META_KEYS = new Set(["sig", "hmac", "ts", "nonce", "_sig", "_hmac", "_ts", "_nonce"]);
+
+function stripHmacMeta(params: Record<string, unknown>): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (!HMAC_META_KEYS.has(k)) {
+      cleaned[k] = v;
+    }
+  }
+  return cleaned;
+}
+
+/**
+ * Computes canonical per-command HMAC-SHA256 hex digest for WS HARNESS_RPC_REQ frames.
+ */
+export function computeCommandHmacHex(
+  sharedHmacSecretHex: string,
+  command: {
+    callId: string;
+    method: string;
+    params: Record<string, unknown>;
+    ts: number;
+    nonce: string;
+  }
+): string {
+  const canonical = JSON.stringify(
+    canonicalizeValue({
+      callId: command.callId,
+      method: command.method,
+      params: stripHmacMeta(command.params),
+      ts: command.ts,
+      nonce: command.nonce,
+    })
+  );
+  return nodeCrypto
+    .createHmac("sha256", Buffer.from(sharedHmacSecretHex, "hex"))
+    .update(canonical, "utf-8")
+    .digest("hex");
 }
 
 interface Pending2Fa {
@@ -92,10 +160,15 @@ export class HarnessServer extends EventEmitter {
   public readonly cryptoVault: CryptoVault;
   private readonly logger: pino.Logger;
   private readonly allowPairingMode: boolean;
+  private readonly allowLoopbackAutoPair: boolean;
   private readonly pairingToken?: string | undefined;
   private pairingWindowExpiresAt = 0;
   private readonly bonjourEnabled: boolean;
   private readonly heartbeatIntervalMs: number;
+  private readonly explicitRequireCommandHmac?: boolean | undefined;
+  private readonly commandHmacMaxSkewMs: number;
+  private readonly rpcRateLimiter: SlidingWindowRateLimiter;
+  private readonly usedCommandNonces = new Map<string, number>();
   private readonly onHttpRequest?: HarnessHttpHandler | undefined;
 
   private wss: WebSocketServer | null = null;
@@ -116,9 +189,19 @@ export class HarnessServer extends EventEmitter {
     this.host = options?.host ?? "0.0.0.0";
     this.cryptoVault = options?.cryptoVault ?? new CryptoVault();
     this.allowPairingMode = options?.allowPairingMode ?? false;
+    this.allowLoopbackAutoPair = options?.allowLoopbackAutoPair ?? false;
     this.pairingToken = options?.pairingToken?.trim() || process.env["HARNESS_PAIRING_TOKEN"]?.trim() || undefined;
     this.bonjourEnabled = options?.bonjourEnabled ?? true;
     this.heartbeatIntervalMs = options?.heartbeatIntervalMs ?? 3000;
+    this.explicitRequireCommandHmac = options?.requireCommandHmac;
+    this.commandHmacMaxSkewMs = options?.commandHmacMaxSkewMs ?? 30_000;
+    const rateLimitMax =
+      options?.rpcRateLimitMax ??
+      (Number.parseInt(process.env["PETBOT_WS_RATE_LIMIT_MAX"] ?? "", 10) || 60);
+    const rateLimitWindowMs =
+      options?.rpcRateLimitWindowMs ??
+      (Number.parseInt(process.env["PETBOT_WS_RATE_LIMIT_WINDOW_MS"] ?? "", 10) || 10_000);
+    this.rpcRateLimiter = new SlidingWindowRateLimiter(rateLimitMax, rateLimitWindowMs);
     this.onHttpRequest = options?.onHttpRequest;
 
     this.logger =
@@ -153,6 +236,15 @@ export class HarnessServer extends EventEmitter {
 
   public isPairingAllowedNow(): boolean {
     return this.allowPairingMode || Date.now() < this.pairingWindowExpiresAt;
+  }
+
+  public getPairingWindowExpiresAt(): number {
+    return this.pairingWindowExpiresAt > Date.now() ? this.pairingWindowExpiresAt : 0;
+  }
+
+  private isLoopbackRemoteAddress(addr: string | undefined): boolean {
+    if (!addr) return false;
+    return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
   }
 
   /**
@@ -203,6 +295,16 @@ export class HarnessServer extends EventEmitter {
         server: this.httpServer,
         perMessageDeflate: false, // Zero compression overhead for low-latency packets
         maxPayload: 1048576, // 1 MiB max WS frame size
+        verifyClient: ({ origin, req }: { origin: string; req: http.IncomingMessage }) => {
+          const rawOrigin = String(origin ?? req.headers.origin ?? "").trim();
+          if (!rawOrigin) {
+            // Non-browser native clients (ESP32-S3, Node, CLI) omit Origin.
+            return true;
+          }
+          return /^(?:https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?|(?:capacitor|ionic|app|tauri):\/\/.+)$/i.test(
+            rawOrigin
+          );
+        },
       });
 
       this.wss.on("connection", (socket: WebSocket, req: http.IncomingMessage) => {
@@ -336,15 +438,33 @@ export class HarnessServer extends EventEmitter {
   }
 
   /**
-   * Broadcasts a binary PetBot frame to all connected and authenticated Companion apps.
+   * Broadcasts a binary PetBot frame to all connected and authenticated Companion/Admin/Owner apps.
    */
   public broadcastToCompanions(frameType: FrameType, payload: Uint8Array): void {
     for (const session of this.sessions.values()) {
       if (
         session.authenticated &&
-        session.role === "COMPANION" &&
+        (session.role === "COMPANION" || session.role === "ADMIN" || session.role === "OWNER") &&
         session.socket.readyState === WebSocket.OPEN
       ) {
+        this.sendFrameToSession(session, frameType, payload);
+      }
+    }
+  }
+
+  /**
+   * Broadcasts sensitive live audit frames strictly to authenticated ADMIN/OWNER sessions.
+   */
+  public broadcastToAdmins(frameType: FrameType, payload: Uint8Array): void {
+    for (const session of this.sessions.values()) {
+      const isPrivileged =
+        session.role === "ADMIN" ||
+        session.role === "OWNER" ||
+        session.accessRole === "admin" ||
+        session.accessRole === "owner" ||
+        session.device?.accessRole === "admin" ||
+        session.device?.accessRole === "owner";
+      if (session.authenticated && isPrivileged && session.socket.readyState === WebSocket.OPEN) {
         this.sendFrameToSession(session, frameType, payload);
       }
     }
@@ -451,13 +571,9 @@ export class HarnessServer extends EventEmitter {
   }
 
   /**
-   * Broadcasts PC telemetry (CPU %, RAM %, GPU %, media, active window) to the robot.
+   * Broadcasts PC telemetry (CPU %, RAM %, GPU %, temps, media, active window) to robot & companions.
    */
   public broadcastTelemetry(telemetry: SystemTelemetry): void {
-    if (!this.activeRobotSession || !this.activeRobotSession.authenticated) {
-      return;
-    }
-
     const rpcReq: HarnessRpcReq = {
       callId: `telemetry_${Date.now()}`,
       method: "telemetry_update",
@@ -465,7 +581,10 @@ export class HarnessServer extends EventEmitter {
     };
 
     const payload = encodeControlPayload(HarnessRpcReqSchema, rpcReq);
-    this.sendToRobot(FrameType.HARNESS_RPC_REQ, payload);
+    if (this.activeRobotSession && this.activeRobotSession.authenticated) {
+      this.sendToRobot(FrameType.HARNESS_RPC_REQ, payload);
+    }
+    this.broadcastToCompanions(FrameType.HARNESS_RPC_REQ, payload);
   }
 
   // --- Internal Connection & Frame Pipeline ---
@@ -633,8 +752,13 @@ export class HarnessServer extends EventEmitter {
 
       case FrameType.HARNESS_RPC_REQ: {
         try {
-          const rpcReq = decodeControlPayload(HarnessRpcReqSchema, frame.payload);
-          this.handleHarnessRpcReq(session, rpcReq, frame.header.seqId);
+          const rawDecoded = decode(frame.payload);
+          const rawObj =
+            rawDecoded && typeof rawDecoded === "object" && !Array.isArray(rawDecoded)
+              ? (rawDecoded as Record<string, unknown>)
+              : {};
+          const rpcReq = HarnessRpcReqSchema.parse(rawDecoded);
+          this.handleHarnessRpcReq(session, rpcReq, frame.header.seqId, rawObj);
         } catch (err) {
           this.logger.error({ err }, "[HarnessServer] Failed to decode HARNESS_RPC_REQ");
         }
@@ -744,8 +868,11 @@ export class HarnessServer extends EventEmitter {
       return;
     }
 
-    if (!record && this.isPairingAllowedNow()) {
-      if (this.pairingToken) {
+    const isLoopbackPeer = this.isLoopbackRemoteAddress(session.remoteAddress);
+    const loopbackAutoPairEligible = this.allowLoopbackAutoPair && isLoopbackPeer;
+
+    if (!record && (this.isPairingAllowedNow() || loopbackAutoPairEligible)) {
+      if (this.pairingToken && !loopbackAutoPairEligible) {
         const providedBuf = Buffer.from(session.pairingTokenProvided ?? "", "utf-8");
         const expectedBuf = Buffer.from(this.pairingToken, "utf-8");
         if (
@@ -771,23 +898,30 @@ export class HarnessServer extends EventEmitter {
         return;
       }
 
-      const isRobot =
+      const claimsRobot =
         peerHandshake.capabilities.includes("screen_128x160") ||
         peerHandshake.capabilities.includes("touch_2fa") ||
         peerHandshake.capabilities.includes("TFT_160X128") ||
         peerHandshake.capabilities.includes("TFT_128X160");
+      // Never allow silent loopback auto-pair to self-assign the privileged ROBOT (2FA signer) role;
+      // ROBOT enrollment requires an explicit pairing window.
+      const isRobot = claimsRobot && this.isPairingAllowedNow() && !loopbackAutoPairEligible;
       const sharedSecretHex = nodeCrypto.randomBytes(32).toString("hex");
 
       record = this.cryptoVault.registerPairedDevice({
         deviceId: peerHandshake.deviceId,
-        deviceName: isRobot ? "Pet Robot" : "Companion App",
+        deviceName: isRobot ? "Pet Robot" : isLoopbackPeer ? "Desktop Companion" : "Companion App",
         role: isRobot ? "ROBOT" : "COMPANION",
         ed25519PublicKeyHex: peerHandshake.ed25519PublicKeyHex,
         sharedHmacSecretHex: sharedSecretHex,
       });
 
       this.logger.info(
-        { deviceId: record.deviceId, role: record.role },
+        {
+          deviceId: record.deviceId,
+          role: record.role,
+          autoPairMode: loopbackAutoPairEligible ? "loopback_ed25519" : "pairing_window",
+        },
         "[HarnessServer] Auto-paired new device after Ed25519 challenge-response verification"
       );
     }
@@ -806,6 +940,14 @@ export class HarnessServer extends EventEmitter {
     session.handshakeCompleted = true;
     session.device = record;
     session.role = record.role;
+    if (record.accessRole) {
+      session.accessRole = record.accessRole;
+    } else if (record.role === "OWNER") {
+      session.accessRole = "owner";
+    } else if (record.role === "ADMIN") {
+      session.accessRole = "admin";
+    }
+    session.actorUser = record.deviceId;
     this.cryptoVault.updateLastSeen(record.deviceId);
 
     this.logger.info(
@@ -814,6 +956,22 @@ export class HarnessServer extends EventEmitter {
     );
 
     if (record.role === "ROBOT") {
+      if (
+        this.activeRobotSession &&
+        this.activeRobotSession !== session &&
+        this.activeRobotSession.socket.readyState === WebSocket.OPEN &&
+        this.activeRobotSession.device?.deviceId !== record.deviceId
+      ) {
+        this.logger.warn(
+          {
+            existingDeviceId: this.activeRobotSession.device?.deviceId,
+            incomingDeviceId: record.deviceId,
+          },
+          "[HarnessServer] Rejected competing ROBOT session while active robot is still connected"
+        );
+        session.socket.close(4409, "Conflict: active ROBOT session already connected");
+        return;
+      }
       this.activeRobotSession = session;
 
       // Emit MODE_TRANSITION to AGENTIC_CONNECTED in <50ms
@@ -836,6 +994,27 @@ export class HarnessServer extends EventEmitter {
   }
 
   private handleTouch2FAResponse(session: PeerSession, response: Touch2FaResponse): void {
+    const hasOpenRobot = Boolean(
+      this.activeRobotSession && this.activeRobotSession.socket.readyState === WebSocket.OPEN
+    );
+    if (
+      !session.authenticated ||
+      !session.device ||
+      (hasOpenRobot && (session !== this.activeRobotSession || session.role !== "ROBOT")) ||
+      (!hasOpenRobot && session.role !== "ROBOT" && session.role !== "OWNER" && session.role !== "ADMIN" && session.role !== "COMPANION")
+    ) {
+      this.logger.warn(
+        {
+          challengeId: response.challengeId,
+          role: session.role,
+          deviceId: session.device?.deviceId,
+          hasOpenRobot,
+        },
+        "[HarnessServer] Ignored Touch 2FA response from unauthorized or non-active ROBOT session"
+      );
+      return;
+    }
+
     const pending = this.pending2Fa.get(response.challengeId);
     if (!pending) {
       this.logger.warn(
@@ -845,19 +1024,21 @@ export class HarnessServer extends EventEmitter {
       return;
     }
 
-    clearTimeout(pending.timer);
-    this.pending2Fa.delete(response.challengeId);
-
-    if (!session.authenticated || !session.device) {
-      pending.resolve(false);
-      return;
-    }
-
     const isVerified = this.cryptoVault.verifyTouch2FAResponse(
       pending.challenge,
       response,
       session.device
     );
+    if (!isVerified) {
+      this.logger.warn(
+        { challengeId: response.challengeId, deviceId: session.device.deviceId },
+        "[HarnessServer] Rejected invalid Touch 2FA signature without consuming pending challenge"
+      );
+      return;
+    }
+
+    clearTimeout(pending.timer);
+    this.pending2Fa.delete(response.challengeId);
 
     this.logger.info(
       { challengeId: response.challengeId, decision: response.decision, verified: isVerified },
@@ -867,31 +1048,153 @@ export class HarnessServer extends EventEmitter {
     pending.resolve(isVerified);
   }
 
-  private handleHarnessRpcReq(session: PeerSession, req: HarnessRpcReq, seqId: number): void {
+  private isCommandHmacRequired(): boolean {
+    if (this.explicitRequireCommandHmac !== undefined) {
+      return this.explicitRequireCommandHmac;
+    }
+    return process.env["PETBOT_REQUIRE_COMMAND_HMAC"] === "1";
+  }
+
+  private pruneExpiredCommandNonces(now: number): void {
+    const ttlMs = this.commandHmacMaxSkewMs * 2;
+    for (const [nonceKey, ts] of this.usedCommandNonces.entries()) {
+      if (now - ts > ttlMs) {
+        this.usedCommandNonces.delete(nonceKey);
+      }
+    }
+  }
+
+  private verifyRpcCommandHmac(
+    session: PeerSession,
+    req: HarnessRpcReq,
+    rawObj: Record<string, unknown>
+  ): { ok: true; cleanParams: Record<string, any> } | { ok: false; error: string } {
+    const params = req.params ?? {};
+    const rawSig = rawObj["sig"] ?? rawObj["hmac"] ?? params["sig"] ?? params["hmac"] ?? params["_sig"] ?? params["_hmac"];
+    const rawTs = rawObj["ts"] ?? rawObj["timestamp"] ?? params["ts"] ?? params["_ts"];
+    const rawNonce = rawObj["nonce"] ?? params["nonce"] ?? params["_nonce"];
+    const hasAnyAuthField = rawSig !== undefined || rawTs !== undefined || rawNonce !== undefined;
+
+    if (!this.isCommandHmacRequired() && !hasAnyAuthField) {
+      return { ok: true, cleanParams: params };
+    }
+
+    if (typeof rawSig !== "string" || !/^[0-9a-fA-F]{64}$/.test(rawSig)) {
+      return { ok: false, error: "COMMAND_HMAC_REQUIRED: Missing or malformed 32-byte HMAC-SHA256 signature" };
+    }
+    const tsNum = typeof rawTs === "number" ? rawTs : typeof rawTs === "string" ? Number(rawTs) : NaN;
+    if (!Number.isFinite(tsNum)) {
+      return { ok: false, error: "COMMAND_HMAC_REQUIRED: Missing or invalid command timestamp (ts)" };
+    }
+    if (typeof rawNonce !== "string" || rawNonce.trim().length < 4) {
+      return { ok: false, error: "COMMAND_HMAC_REQUIRED: Missing or invalid one-time command nonce" };
+    }
+
+    const now = Date.now();
+    if (Math.abs(now - tsNum) > this.commandHmacMaxSkewMs) {
+      return { ok: false, error: "COMMAND_HMAC_EXPIRED: Command timestamp outside freshness window" };
+    }
+
+    const nonceKey = `${session.device?.deviceId ?? session.id}:${rawNonce.trim()}`;
+    this.pruneExpiredCommandNonces(now);
+    if (this.usedCommandNonces.has(nonceKey)) {
+      return { ok: false, error: "COMMAND_HMAC_REPLAY: Duplicate command nonce rejected" };
+    }
+
+    const secretHex = session.device?.sharedHmacSecretHex;
+    if (!secretHex || !/^[0-9a-fA-F]{64}$/.test(secretHex)) {
+      return { ok: false, error: "COMMAND_HMAC_INVALID: Device has no valid shared HMAC secret" };
+    }
+
+    const expectedHex = computeCommandHmacHex(secretHex, {
+      callId: req.callId,
+      method: req.method,
+      params,
+      ts: tsNum,
+      nonce: rawNonce.trim(),
+    });
+    const providedBuf = Buffer.from(rawSig.toLowerCase(), "hex");
+    const expectedBuf = Buffer.from(expectedHex, "hex");
+    if (providedBuf.length !== expectedBuf.length || !nodeCrypto.timingSafeEqual(providedBuf, expectedBuf)) {
+      return { ok: false, error: "COMMAND_HMAC_INVALID: Command HMAC-SHA256 verification failed" };
+    }
+
+    this.usedCommandNonces.set(nonceKey, now);
+    return { ok: true, cleanParams: stripHmacMeta(params) };
+  }
+
+  private handleHarnessRpcReq(
+    session: PeerSession,
+    req: HarnessRpcReq,
+    seqId: number,
+    rawObj: Record<string, unknown> = {}
+  ): void {
     this.logger.info({ method: req.method, callId: req.callId }, "[HarnessServer] Incoming RPC request");
+
+    const sendRpcReply = (res: HarnessRpcRes): void => {
+      const payload = encodeControlPayload(HarnessRpcResSchema, res);
+      this.sendFrameToSession(session, FrameType.HARNESS_RPC_RES, payload, 0, seqId);
+    };
+
+    // 1. Sliding-window rate limit per device/session
+    const rateKey = session.device?.deviceId ?? session.id;
+    const rateDecision = this.rpcRateLimiter.check(rateKey);
+    if (!rateDecision.allowed) {
+      this.logger.warn(
+        { sessionId: session.id, rateKey, retryAfterSec: rateDecision.retryAfterSec },
+        "[HarnessServer] WS RPC rate limit exceeded"
+      );
+      sendRpcReply({
+        callId: req.callId,
+        success: false,
+        result: { code: 4429, retryAfterSec: rateDecision.retryAfterSec },
+        error: `RATE_LIMITED (4429): Too many RPC commands. Retry after ${rateDecision.retryAfterSec}s.`,
+      });
+      return;
+    }
+
+    // 2. Per-command HMAC-SHA256 + timestamp freshness (±30s) + replay rejection
+    const hmacCheck = this.verifyRpcCommandHmac(session, req, rawObj);
+    if (!hmacCheck.ok) {
+      this.logger.warn(
+        { sessionId: session.id, method: req.method, callId: req.callId, error: hmacCheck.error },
+        "[HarnessServer] Rejected RPC command due to HMAC policy"
+      );
+      sendRpcReply({
+        callId: req.callId,
+        success: false,
+        result: { code: 4401 },
+        error: hmacCheck.error,
+      });
+      return;
+    }
+
+    const sanitizedReq: HarnessRpcReq = {
+      ...req,
+      params: hmacCheck.cleanParams,
+    };
 
     // Standard RPC dispatch (e.g. single tap on PC Telemetry HUD sends media_play_pause)
     let result: Record<string, unknown> = {};
     let success = true;
 
-    if (req.method === "media_play_pause") {
+    if (sanitizedReq.method === "media_play_pause") {
       this.emit("mediaControl", { action: "play_pause", session });
       result = { status: "toggled" };
     } else {
-      this.emit("rpcRequest", { req, session, reply: (res: HarnessRpcRes) => {
-        const payload = encodeControlPayload(HarnessRpcResSchema, res);
-        this.sendFrameToSession(session, FrameType.HARNESS_RPC_RES, payload, 0, seqId);
-      }});
+      this.emit("rpcRequest", {
+        req: sanitizedReq,
+        session,
+        reply: sendRpcReply,
+      });
       return;
     }
 
-    const res: HarnessRpcRes = {
-      callId: req.callId,
+    sendRpcReply({
+      callId: sanitizedReq.callId,
       success,
       result,
-    };
-    const payload = encodeControlPayload(HarnessRpcResSchema, res);
-    this.sendFrameToSession(session, FrameType.HARNESS_RPC_RES, payload, 0, seqId);
+    });
   }
 
   private sendFrameToSession(

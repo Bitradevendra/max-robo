@@ -30,6 +30,7 @@ from .pb_protocol import (
 )
 
 logger = logging.getLogger(__name__)
+logging.getLogger("phonemizer").setLevel(logging.ERROR)
 
 KOKORO_SAMPLE_RATE_HZ = 24000
 
@@ -163,13 +164,102 @@ def format_voice_display_name(voice_id: str) -> str:
     return f"{speaker} ({gender})"
 
 
+FALLBACK_LANGUAGE_CATALOG: dict[str, dict[str, Any]] = {
+    "te-IN": {
+        "language_code": "te-IN",
+        "language_name": "Telugu",
+        "default_voice": "te-IN-MohanNeural",
+        "engine": "os_or_online_fallback",
+        "requires_fallback": True,
+        "note": (
+            "Telugu (te-IN) is not bundled in local Kokoro ONNX v1.0; "
+            "requires online or OS TTS voice fallback."
+        ),
+        "voices": [
+            {
+                "id": "te-IN-MohanNeural",
+                "name": "Mohan (OS/Online Fallback)",
+                "requires_fallback": True,
+            },
+            {
+                "id": "te-IN-ShrutiNeural",
+                "name": "Shruti (OS/Online Fallback)",
+                "requires_fallback": True,
+            },
+        ],
+    },
+}
+
+_FALLBACK_LANG_ALIASES: dict[str, str] = {
+    "te": "te-IN",
+    "te-in": "te-IN",
+    "te_in": "te-IN",
+    "telugu": "te-IN",
+}
+
+
+def resolve_language_with_fallback(lang: str | None) -> dict[str, Any]:
+    """Resolve a requested language code and report clearly when OS/online fallback is required."""
+    raw = (lang or "").strip()
+    norm = raw.lower().replace("_", "-")
+    if norm in _FALLBACK_LANG_ALIASES:
+        canonical = _FALLBACK_LANG_ALIASES[norm]
+        meta = FALLBACK_LANGUAGE_CATALOG[canonical]
+        return {
+            "requested": canonical,
+            "kokoro_language": "en-us",
+            "requires_fallback": True,
+            "engine": meta["engine"],
+            "note": meta["note"],
+        }
+    if norm in KOKORO_OFFICIAL_CATALOG:
+        return {
+            "requested": norm,
+            "kokoro_language": norm,
+            "requires_fallback": False,
+            "engine": "kokoro",
+            "note": "",
+        }
+    if norm in _LANG_ALIASES:
+        mapped = _LANG_ALIASES[norm]
+        return {
+            "requested": mapped,
+            "kokoro_language": mapped,
+            "requires_fallback": False,
+            "engine": "kokoro",
+            "note": "",
+        }
+    return {
+        "requested": raw or "en-us",
+        "kokoro_language": "en-us",
+        "requires_fallback": bool(raw and norm != "en-us"),
+        "engine": "kokoro" if (not raw or norm == "en-us") else "os_or_online_fallback",
+        "note": (
+            ""
+            if (not raw or norm == "en-us")
+            else f"Language '{raw}' is not natively bundled in Kokoro ONNX v1.0; falling back to en-us unless OS/online TTS is used."
+        ),
+    }
+
+
 def normalize_kokoro_language(lang: str | None) -> str:
-    """Map language alias strictly to a supported Kokoro v1.0 language code (default 'en-us')."""
+    """Map language alias strictly to a supported Kokoro v1.0 language code (default 'en-us').
+
+    Logs an explicit fallback notice for known non-Kokoro languages such as Telugu (te-IN)
+    so requests are never silently dropped.
+    """
     raw = (lang or "").strip().lower().replace("_", "-")
     if raw in KOKORO_OFFICIAL_CATALOG:
         return raw
     if raw in _LANG_ALIASES:
         return _LANG_ALIASES[raw]
+    if raw in _FALLBACK_LANG_ALIASES:
+        canonical = _FALLBACK_LANG_ALIASES[raw]
+        logger.warning(
+            "Requested TTS language %s requires online/OS voice fallback; "
+            "Kokoro ONNX v1.0 will use 'en-us' if local Kokoro synthesis is invoked.",
+            canonical,
+        )
     return "en-us"
 
 

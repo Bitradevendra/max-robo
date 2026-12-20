@@ -265,7 +265,6 @@ ${CYAN}${BOLD}${line}${RESET}
       cwd: this.rootDir,
       env: {
         HARNESS_PORT: "8788",
-        PORT: "8788",
         LOBO_HARNESS_HTTP_URL: "http://127.0.0.1:8788",
       },
       checkPort: 8788,

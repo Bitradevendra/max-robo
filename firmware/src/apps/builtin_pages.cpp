@@ -9,6 +9,7 @@
  * - HabitTrackerPage
  */
 #include "apps/builtin_pages.h"
+#include "apps/widget_studio_pages.h"
 #include "ui/ui_manager.h"
 #include <cstdio>
 #include <cstring>
@@ -253,15 +254,23 @@ void ClockWeatherPage::onTouchGesture(TouchGestureType gesture) {
     if (gesture == TouchGesture::SingleTap ||
         gesture == TouchGesture::SideTap ||
         gesture == TouchGesture::LeftTap) {
-        // Toggle Minimalist Digital vs Swiss Analog Watch Face
-        clockMode_ = (clockMode_ == 0) ? 1 : 0;
+        // Cycle through all 13 integrated Digital & Analog Clock Faces
+        WidgetStudioConfig next = WidgetStudioConfigStore::instance().get();
+        const uint8_t nextIdx = (static_cast<uint8_t>(next.clockStyle) + 1) % 13;
+        next.clockStyle = static_cast<ClockFaceStyle>(nextIdx);
+        next.digitalTimerMode = false;
+        clockMode_ = (nextIdx >= static_cast<uint8_t>(ClockFaceStyle::Orbita)) ? 1 : 0;
+        WidgetStudioConfigStore::instance().update(next);
         AudioHal::instance().playProceduralSound(SoundId::Tick);
     } else if (gesture == TouchGesture::RightTap ||
                gesture == TouchGesture::DualTap ||
                gesture == TouchGesture::LongPress ||
                gesture == TouchGesture::RightLongPress ||
                gesture == TouchGesture::SideLongPress) {
-        // Right Tap / Dual Tap: Cycle weather condition
+        // Right Tap / Long Press: Toggle 24H/12H format & cycle weather icon
+        WidgetStudioConfig next = WidgetStudioConfigStore::instance().get();
+        next.clock24H = !next.clock24H;
+        WidgetStudioConfigStore::instance().update(next);
         const uint8_t nextCond = (static_cast<uint8_t>(weather_.condition) + 1) % 4;
         weather_.condition = static_cast<WeatherCondition>(nextCond);
         saveWeatherState();
@@ -275,13 +284,40 @@ void ClockWeatherPage::update(uint32_t nowMs, float dt) {
 }
 
 void ClockWeatherPage::render(Canvas128x160& canvas) {
-    canvas.clear(colors::Black);
+    const uint32_t nowMs = millis();
+    const uint32_t upSec = nowMs / 1000;
+    const uint16_t subMs = static_cast<uint16_t>(nowMs % 1000);
+    const int64_t rawSec = static_cast<int64_t>(upSec) +
+                           static_cast<int64_t>(epochOffsetSec_) +
+                           static_cast<int64_t>(tzOffsetSec_);
+    const uint32_t totalSec = static_cast<uint32_t>((rawSec % 86400 + 86400) % 86400);
+    const uint8_t hh = static_cast<uint8_t>((totalSec / 3600) % 24);
+    const uint8_t mm = static_cast<uint8_t>((totalSec / 60) % 60);
+    const uint8_t ss = static_cast<uint8_t>(totalSec % 60);
 
-    if (clockMode_ == 0) {
-        renderDigitalClock(canvas, millis());
-    } else {
-        renderAnalogClock(canvas, millis());
+    bool pomoRun = false;
+    uint16_t pomoRem = 60, pomoTot = 60;
+    if (auto pomoPage = std::static_pointer_cast<PomodoroPage>(ui::UIManager::instance().getPageById("pomodoro"))) {
+        pomoRun = pomoPage->isRunning();
+        pomoRem = pomoPage->getRemainingSeconds();
+        pomoTot = pomoPage->getTotalPhaseSeconds();
     }
+
+    WidgetStudioRenderer::renderClockStudio(
+        canvas,
+        nowMs,
+        hh,
+        mm,
+        ss,
+        subMs,
+        dateLabel_,
+        weather_.temperatureC,
+        hasRemoteWeather_,
+        pomoRun,
+        pomoRem,
+        pomoTot
+    );
+    (void)clockMode_;
 }
 
 void ClockWeatherPage::renderDigitalClock(Canvas128x160& canvas, uint32_t nowMs) noexcept {
@@ -480,6 +516,7 @@ void ClockWeatherPage::loadWeatherState() noexcept {
     if (buf != nullptr && len >= sizeof(WeatherCache)) {
         std::memcpy(&weather_, buf, sizeof(WeatherCache));
         StorageHal::instance().freeBuffer(buf);
+        hasRemoteWeather_ = (std::strcmp(weather_.city, "Home") != 0);
     } else {
         weather_.temperatureC = 23;
         weather_.humidityPct  = 48;
@@ -505,11 +542,20 @@ void ClockWeatherPage::updateWeather(int8_t tempC, uint8_t humidity, WeatherCond
     if (city != nullptr) {
         strncpy(weather_.city, city, sizeof(weather_.city) - 1);
     }
+    hasRemoteWeather_ = true;
     saveWeatherState();
 }
 
 void ClockWeatherPage::setClockMode(uint8_t mode) noexcept {
     clockMode_ = (mode == 0) ? 0 : 1;
+    WidgetStudioConfig next = WidgetStudioConfigStore::instance().get();
+    if (clockMode_ == 1 && static_cast<uint8_t>(next.clockStyle) < static_cast<uint8_t>(ClockFaceStyle::Orbita)) {
+        next.clockStyle = ClockFaceStyle::Orbita;
+        WidgetStudioConfigStore::instance().update(next);
+    } else if (clockMode_ == 0 && static_cast<uint8_t>(next.clockStyle) >= static_cast<uint8_t>(ClockFaceStyle::Orbita)) {
+        next.clockStyle = ClockFaceStyle::Phosphor;
+        WidgetStudioConfigStore::instance().update(next);
+    }
 }
 
 void ClockWeatherPage::syncTime(uint32_t unixSec, int32_t tzOffsetSec, const char* dateLabel) noexcept {
@@ -683,81 +729,16 @@ void PomodoroPage::saveStats() noexcept {
 }
 
 void PomodoroPage::render(Canvas128x160& canvas) {
-    canvas.clear(colors::Black);
-
-    constexpr int16_t CX = 44;
-    constexpr int16_t CY = 58;
-    constexpr int16_t R  = 32;
-
-    const float progress = (totalPhaseSeconds_ > 0)
-        ? (1.0f - (static_cast<float>(remainingSeconds_) / static_cast<float>(totalPhaseSeconds_)))
-        : 0.0f;
-
-    // 1. Minimalist Circular Progress Chronograph (Left)
-    renderArcProgressGauge(canvas, CX, CY, R, progress);
-
-    // Inner ring geometric Play / Pause symbol + percentage (ZERO pet eyes)
-    if (isRunning_) {
-        // Minimalist right-pointing triangle play icon
-        for (int16_t dx = 0; dx <= 8; ++dx) {
-            const int16_t halfH = std::max<int16_t>(0, (8 - dx) / 2);
-            canvas.drawFastVLine(CX - 3 + dx, CY - 9 - halfH, halfH * 2 + 1, colors::White);
-        }
-    } else {
-        // Crisp pause twin bars
-        canvas.fillRect(CX - 5, CY - 14, 3, 10, colors::LightGray);
-        canvas.fillRect(CX + 2, CY - 14, 3, 10, colors::LightGray);
-    }
-    char pctStr[8]{0};
-    snprintf(pctStr, sizeof(pctStr), "%u%%", static_cast<unsigned>(std::clamp(progress * 100.0f, 0.0f, 100.0f)));
-    canvas.drawText(CX - static_cast<int16_t>(strlen(pctStr) * 3), CY + 4, pctStr, colors::Gray, colors::Black, 1, true);
-
-    // 2. Swiss Split Right Column (Phase Pill, Hero Digits, Status, Session Pips)
-    char phaseBuf[16]{0};
-    const uint16_t phaseMins = std::max<uint16_t>(1, totalPhaseSeconds_ / 60);
-    if (phase_ == PomodoroPhase::ShortBreak) {
-        snprintf(phaseBuf, sizeof(phaseBuf), "BREAK %02uM", static_cast<unsigned>(phaseMins));
-    } else if (phase_ == PomodoroPhase::LongBreak) {
-        snprintf(phaseBuf, sizeof(phaseBuf), "REST %02uM", static_cast<unsigned>(phaseMins));
-    } else {
-        snprintf(phaseBuf, sizeof(phaseBuf), "FOCUS %02uM", static_cast<unsigned>(phaseMins));
-    }
-    canvas.fillRoundRect(86, 16, 66, 14, 2, colors::White);
-    canvas.drawText(86 + std::max<int16_t>(3, (66 - static_cast<int16_t>(strlen(phaseBuf) * 6)) / 2),
-                    19, phaseBuf, colors::Black, colors::White, 1, true);
-
-    // Large MM:SS Countdown (scale 2 -> 60x16px, cleanly inside x=86..146)
-    char timeStr[12]{0};
-    formatTimeDigits(remainingSeconds_, timeStr, sizeof(timeStr));
-    canvas.drawText(86, 38, timeStr, colors::White, colors::Black, 2, true);
-
-    // Running / Paused Label
-    const char* statusStr = isRunning_ ? "RUNNING" : "PAUSED";
-    canvas.drawText(86, 59, statusStr, isRunning_ ? colors::White : colors::Gray, colors::Black, 1, true);
-
-    // 4 Completed Session Bars
-    for (int i = 0; i < 4; ++i) {
-        const int16_t bx = 86 + (i * 15);
-        if (i < completedSessionsInSet_) {
-            canvas.fillRect(bx, 74, 11, 4, colors::White);
-        } else {
-            canvas.drawRect(bx, 74, 11, 4, Canvas128x160::colorRGB(64, 64, 64));
-        }
-    }
-
-    // Today's total focus minutes
-    char totalStr[24]{0};
-    snprintf(totalStr, sizeof(totalStr), "TODAY %um", static_cast<unsigned>(stats_.totalFocusMinutesToday));
-    canvas.drawText(86, 86, totalStr, colors::LightGray, colors::Black, 1, true);
-
-    // Bottom interaction footer
-    canvas.drawFastHLine(8, 105, 144, Canvas128x160::colorRGB(40, 40, 40));
-    canvas.drawText(14, 112, "L:PAUSE  R:GO  HOLD:RST", colors::Gray, colors::Black, 1, true);
-
-    // 3. Monochrome Celebration Overlay if phase finished
-    if (showCelebration_) {
-        renderCelebrationOverlay(canvas, millis());
-    }
+    WidgetStudioRenderer::renderFocusStudio(
+        canvas,
+        millis(),
+        phase_,
+        remainingSeconds_,
+        totalPhaseSeconds_,
+        isRunning_,
+        completedSessionsInSet_,
+        showCelebration_
+    );
 }
 
 void PomodoroPage::renderArcProgressGauge(Canvas128x160& canvas, int16_t cx, int16_t cy, int16_t r, float progress) noexcept {

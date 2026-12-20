@@ -32,6 +32,7 @@ from brain.pb_protocol import (
     EmotionId,
     FrameType,
     ProtocolError,
+    compute_hello_hmac,
     compute_touch_2fa_hmac,
     crc32_ieee,
     decode_audio_downlink_payload,
@@ -153,14 +154,34 @@ def test_consent_tier_classification():
     assert classify_tool_call("write_file", {"path": "/tmp/a.txt", "content": "hi"})[0] == RiskTier.TIER_3_2FA_REQUIRED
 
 
-def test_consent_gate_blocks_until_right_touch_and_rejects_left_touch():
+def test_consent_gate_blocks_until_right_touch_and_rejects_left_touch(monkeypatch):
     # Fail-closed when no challenge emitter is connected
     standalone_gate = ConsentGate(timeout_ms=500)
     res_no_chan = standalone_gate.authorize_sync("terminal", {"command": "rm /tmp/foo.txt"})
     assert res_no_chan.approved is False
     assert res_no_chan.decision == "NO_2FA_CHANNEL"
 
-    # Tier-3 blocks until APPROVED_RIGHT_TOUCH arrives
+    # Unsigned virtual_esp32_ui approval MUST fail closed unless LOBO_ALLOW_UI_2FA=1
+    emitted_strict: list[dict] = []
+    strict_gate = ConsentGate(timeout_ms=500, emit_challenge=lambda ch: emitted_strict.append(ch) or True)
+    strict_ok: list[bool] = []
+
+    def _try_unsigned() -> None:
+        while not emitted_strict:
+            time.sleep(0.01)
+        ok, _ = strict_gate.submit_touch_response(
+            emitted_strict[-1]["challengeId"], "APPROVED_RIGHT_TOUCH", source="virtual_esp32_ui"
+        )
+        strict_ok.append(ok)
+
+    t_s = threading.Thread(target=_try_unsigned, daemon=True)
+    t_s.start()
+    res_strict = strict_gate.authorize_sync("terminal", {"command": "rm /tmp/foo.txt"})
+    t_s.join(timeout=2.0)
+    assert strict_ok == [False] and res_strict.approved is False
+
+    # Explicit dev override LOBO_ALLOW_UI_2FA=1 allows virtual_esp32_ui approval
+    monkeypatch.setenv("LOBO_ALLOW_UI_2FA", "1")
     emitted: list[dict] = []
     gate = ConsentGate(timeout_ms=3000, emit_challenge=lambda ch: emitted.append(ch) or True)
 
@@ -227,6 +248,28 @@ def test_consent_gate_and_bus_end_to_end():
                 assert init_state["type"] == "state"
                 host_hello = decode_frame(await esp_ws.recv())
                 assert host_hello.header.frame_type == FrameType.HELLO_HANDSHAKE
+                host_hello_body = decode_msgpack(host_hello.payload)
+                hello_nonce = host_hello_body["nonce"]
+                hello_ts = int(time.time() * 1000)
+                await esp_ws.send(
+                    encode_control_frame(
+                        FrameType.HELLO_HANDSHAKE,
+                        {
+                            "deviceId": "petbot-test-s3",
+                            "nonce": hello_nonce,
+                            "timestampMs": hello_ts,
+                            "signatureHex": compute_hello_hmac(
+                                secret, "petbot-test-s3", hello_nonce, hello_ts
+                            ),
+                        },
+                        seq_id=1,
+                    )
+                )
+                mode_frame = decode_frame(await esp_ws.recv())
+                assert mode_frame.header.frame_type == FrameType.MODE_TRANSITION
+                auth_state = json.loads(await ui_ws.recv())
+                assert auth_state["type"] == "state"
+                assert auth_state["esp32_connected"] is True
 
                 # Send media_update from UI -> verify state broadcast
                 await ui_ws.send(

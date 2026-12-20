@@ -1,9 +1,11 @@
 #include "ui/ui_manager.h"
 #include "apps/builtin_pages.h"
+#include "apps/widget_studio_pages.h"
 #include "agentic/agentic_transport.h"
 #include "agentic/touch_2fa.h"
 #include "agentic/voice_streamer.h"
 #include "agentic/sd_vault.h"
+#include "hal/display_hal.h"
 #include <Arduino.h>
 #include <cstring>
 #include <algorithm>
@@ -51,15 +53,18 @@ void UIManager::init() {
     }
 
     ExpressionEngine::instance().init();
+    apps::WidgetStudioConfigStore::instance().init();
 
-    // Register the 5 built-in carousel pages
+    // Register built-in carousel pages (Home, Clock Studio, Focus Timer Studio, Hydration, Quotes, Notes, Habits)
     registerPage(std::make_shared<apps::PetHomePage>());
     registerPage(std::make_shared<apps::ClockWeatherPage>());
     registerPage(std::make_shared<apps::PomodoroPage>());
+    registerPage(std::make_shared<apps::HydrationPage>());
+    registerPage(std::make_shared<apps::QuotePage>());
     registerPage(std::make_shared<apps::QuickNotesPage>());
     registerPage(std::make_shared<apps::HabitTrackerPage>());
 
-    Serial.println("[UIManager] UI Subsystem initialized for Core 1 60FPS loop with 5 built-in pages.");
+    Serial.println("[UIManager] UI Subsystem initialized for Core 1 60FPS loop with 7 built-in studio pages.");
 }
 
 void UIManager::showToast(const char* message, uint32_t durationMs) {
@@ -409,11 +414,18 @@ size_t UIManager::getWidgetPageCount() const {
 namespace {
 inline const char* resolvePageIdAlias(const char* pageId) noexcept {
     if (pageId == nullptr) return nullptr;
-    if (strcmp(pageId, "pet_home") == 0 || strcmp(pageId, "pet") == 0) return "home";
-    if (strcmp(pageId, "timer") == 0 || strcmp(pageId, "focus") == 0) return "pomodoro";
-    if ((pageId[0] == 't' && pageId[1] == 'o' && pageId[2] == 'd' && pageId[3] == 'o' && pageId[4] == '\0') || strcmp(pageId, "note") == 0) return "notes";
-    if (strcmp(pageId, "habit") == 0 || strcmp(pageId, "routine") == 0) return "habits";
-    if (strcmp(pageId, "pc") == 0 || strcmp(pageId, "monitor") == 0 || strcmp(pageId, "telemetry") == 0) return "pc_telemetry";
+    if (strcmp(pageId, "pet_home") == 0 || strcmp(pageId, "pet") == 0 || strcmp(pageId, "widget-pet-face-00") == 0) return "home";
+    if (strcmp(pageId, "widget-clock-01") == 0 || strcmp(pageId, "widget-analog-clock-01") == 0 ||
+        strcmp(pageId, "analog") == 0 || strcmp(pageId, "digital") == 0) return "clock";
+    if (strcmp(pageId, "timer") == 0 || strcmp(pageId, "focus") == 0 || strcmp(pageId, "widget-focus-04") == 0) return "pomodoro";
+    if (strcmp(pageId, "hydrate") == 0 || strcmp(pageId, "water") == 0 || strcmp(pageId, "widget-hydration-02") == 0) return "hydration";
+    if (strcmp(pageId, "quote") == 0 || strcmp(pageId, "widget-quote-05") == 0) return "quotes";
+    if ((pageId[0] == 't' && pageId[1] == 'o' && pageId[2] == 'd' && pageId[3] == 'o' && pageId[4] == '\0') ||
+        strcmp(pageId, "note") == 0 || strcmp(pageId, "widget-note-03") == 0) return "notes";
+    if (strcmp(pageId, "habit") == 0 || strcmp(pageId, "routine") == 0 || strcmp(pageId, "widget-habits-02") == 0) return "habits";
+    if (strcmp(pageId, "pc") == 0 || strcmp(pageId, "monitor") == 0 || strcmp(pageId, "telemetry") == 0 ||
+        strcmp(pageId, "ferro") == 0 || strcmp(pageId, "aether_ferro") == 0 || strcmp(pageId, "m_apex") == 0 ||
+        strcmp(pageId, "widget-aether-ferro-06") == 0 || strcmp(pageId, "widget-m-apex-07") == 0) return "pc_telemetry";
     if (strcmp(pageId, "vault") == 0) return "sd_vault";
     return pageId;
 }
@@ -703,6 +715,29 @@ void UIManager::update(uint32_t nowMs) {
         }
     }
 
+    // Update live Task Progress HUD smoothing & auto-expiry
+    if (m_taskHud.active) {
+        if (m_taskHud.expireAtMs != 0 && static_cast<int32_t>(nowMs - m_taskHud.expireAtMs) >= 0) {
+            m_taskHud.active = false;
+            m_taskHud.targetPct = 0;
+            m_taskHud.smoothPct = 0.0f;
+            m_taskHud.startMs = 0;
+        } else {
+            const float diff = static_cast<float>(m_taskHud.targetPct) - m_taskHud.smoothPct;
+            m_taskHud.smoothPct += diff * 0.22f;
+            if (std::fabs(diff) < 0.4f) {
+                m_taskHud.smoothPct = static_cast<float>(m_taskHud.targetPct);
+            }
+        }
+    }
+
+    // Auto-expire Listening HUD once window finishes
+    if (m_listenHud.active && m_listenHud.durationMs > 0) {
+        if (nowMs - m_listenHud.startMs >= m_listenHud.durationMs) {
+            m_listenHud.active = false;
+        }
+    }
+
     // Update active page
     std::shared_ptr<IAppPage> page{nullptr};
     if (!m_pages.empty() && m_activePageIndex < m_pages.size()) {
@@ -743,6 +778,8 @@ void UIManager::render(Canvas128x160& canvas) {
     bool showToast = false;
     char toastText[64]{0};
     float toastAlpha = 0.0f;
+    TaskProgressHud taskHudCopy{};
+    ListeningHud listenHudCopy{};
     size_t pageCount = 0;
     size_t activeIdxCopy = 0;
     SlideTransition transCopy{};
@@ -772,6 +809,8 @@ void UIManager::render(Canvas128x160& canvas) {
             strncpy(toastText, m_toast.message, sizeof(toastText) - 1);
             toastAlpha = m_toast.opacity;
         }
+        taskHudCopy = m_taskHud;
+        listenHudCopy = m_listenHud;
 #ifdef ESP32
         if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
 #endif
@@ -878,6 +917,14 @@ void UIManager::render(Canvas128x160& canvas) {
         drawToastOverlay(canvas, toastText, toastAlpha);
     }
 
+    // 3b. Render synced live Listening HUD or Task Progress HUD card at bottom
+    const uint32_t hudNowMs = millis();
+    if (listenHudCopy.active) {
+        drawListeningHud(canvas, listenHudCopy, hudNowMs);
+    } else if (taskHudCopy.active) {
+        drawTaskProgressHud(canvas, taskHudCopy, hudNowMs);
+    }
+
     // 4. Render Voice AI Pro Upsell Prompt Modal if active
     if (petbot::firmware::agentic::VoiceStreamer::instance().isUpsellPromptActive()) {
         petbot::firmware::agentic::VoiceStreamer::instance().renderUpsellPrompt(canvas);
@@ -943,12 +990,208 @@ void UIManager::drawToastOverlay(Canvas128x160& canvas, const char* toastText, f
     canvas.drawText(textX, textY, toastText, toastTextCol, toastBg, 1, true);
 }
 
+void UIManager::setTaskProgressHud(
+    bool active,
+    uint8_t progressPct,
+    uint8_t iteration,
+    uint8_t maxIterations,
+    const char* label,
+    uint32_t holdMs
+) {
+    const uint32_t nowMs = millis();
+#ifdef ESP32
+    if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(16)) != pdTRUE) {
+        return;
+    }
+#endif
+    if (!active && progressPct >= 100) {
+        // Show "100% Done" briefly before auto-clearing smoothly
+        m_listenHud.active = false;
+        m_taskHud.active = true;
+        m_taskHud.targetPct = 100;
+        m_taskHud.iteration = iteration;
+        m_taskHud.maxIterations = maxIterations > 0 ? maxIterations : 24;
+        std::snprintf(m_taskHud.label, sizeof(m_taskHud.label), "%s", (label && label[0] != '\0') ? label : "Done");
+        m_taskHud.lastUpdateMs = nowMs;
+        m_taskHud.expireAtMs = nowMs + (holdMs > 0 ? holdMs : 1200u);
+    } else if (!active) {
+        m_taskHud.active = false;
+        m_taskHud.targetPct = 0;
+        m_taskHud.smoothPct = 0.0f;
+        m_taskHud.startMs = 0;
+        m_taskHud.expireAtMs = 0;
+    } else {
+        m_listenHud.active = false;
+        if (!m_taskHud.active || m_taskHud.startMs == 0) {
+            m_taskHud.startMs = nowMs;
+        }
+        m_taskHud.active = true;
+        m_taskHud.targetPct = std::min<uint8_t>(100, progressPct);
+        m_taskHud.iteration = iteration;
+        m_taskHud.maxIterations = maxIterations > 0 ? maxIterations : 24;
+        std::snprintf(m_taskHud.label, sizeof(m_taskHud.label), "%s", (label && label[0] != '\0') ? label : "Working...");
+        m_taskHud.lastUpdateMs = nowMs;
+        m_taskHud.expireAtMs = nowMs + (holdMs > 0 ? holdMs : 60000u);
+    }
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+}
+
+void UIManager::setListeningHud(bool active, uint32_t durationMs, const char* label) {
+    const uint32_t nowMs = millis();
+#ifdef ESP32
+    if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(16)) != pdTRUE) {
+        return;
+    }
+#endif
+    if (active) {
+        m_taskHud.active = false;
+        m_taskHud.targetPct = 0;
+        m_taskHud.smoothPct = 0.0f;
+        m_taskHud.startMs = 0;
+        m_taskHud.expireAtMs = 0;
+        m_listenHud.active = true;
+        m_listenHud.startMs = nowMs;
+        m_listenHud.durationMs = (durationMs >= 500u && durationMs <= 30000u) ? durationMs : 6000u;
+        std::snprintf(m_listenHud.label, sizeof(m_listenHud.label), "%s",
+                      (label && label[0] != '\0') ? label : "LISTENING...");
+    } else {
+        m_listenHud.active = false;
+    }
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+}
+
+void UIManager::drawListeningHud(Canvas128x160& canvas, const ListeningHud& hud, uint32_t nowMs) {
+    constexpr int16_t CARD_X = 6;
+    constexpr int16_t CARD_Y = 89;
+    constexpr int16_t CARD_W = 148;
+    constexpr int16_t CARD_H = 35;
+
+    const uint16_t bgCol = petbot::hal::colors::Black;
+    const uint16_t borderCol = petbot::hal::colors::White;
+    const uint16_t trackCol = Canvas128x160::colorRGB(48, 48, 48);
+
+    canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 5, bgCol);
+    canvas.drawRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 5, borderCol);
+
+    // Pulsing recording dot
+    const bool dotBright = ((nowMs / 220u) % 2u) == 0u;
+    canvas.fillCircle(CARD_X + 10, CARD_Y + 11, dotBright ? 3 : 2,
+                      dotBright ? petbot::hal::colors::White : petbot::hal::colors::LightGray);
+
+    // Label
+    char shortLbl[16]{0};
+    std::strncpy(shortLbl, hud.label[0] ? hud.label : "LISTENING", sizeof(shortLbl) - 1);
+    canvas.drawText(CARD_X + 18, CARD_Y + 7, shortLbl, petbot::hal::colors::White, bgCol, 1, true);
+
+    // Animated 5-bar waveform equalizer (reacts to live mic energy when available, smooth wave for host mic)
+    const uint16_t micRms = ExpressionEngine::instance().getLiveMicEnergy();
+    const float ampBase = (micRms > 80u)
+        ? std::min(1.0f, static_cast<float>(micRms) / 1800.0f)
+        : 0.65f;
+    for (int i = 0; i < 5; ++i) {
+        const int16_t bx = CARD_X + CARD_W - 34 + i * 6;
+        const float phase = static_cast<float>(nowMs) * 0.014f + static_cast<float>(i) * 1.15f;
+        const float wave = 0.25f + 0.75f * std::fabs(sinf(phase));
+        const int16_t bh = 3 + static_cast<int16_t>(wave * ampBase * 12.0f);
+        canvas.fillRect(bx, CARD_Y + 12 - bh / 2, 3, bh, petbot::hal::colors::White);
+    }
+
+    // Countdown progress bar
+    const uint32_t elapsed = (nowMs >= hud.startMs) ? (nowMs - hud.startMs) : 0u;
+    const float remain = (hud.durationMs > 0 && elapsed < hud.durationMs)
+        ? (1.0f - static_cast<float>(elapsed) / static_cast<float>(hud.durationMs))
+        : 0.0f;
+    constexpr int16_t BAR_X = CARD_X + 6;
+    constexpr int16_t BAR_Y = CARD_Y + 25;
+    constexpr int16_t BAR_W = CARD_W - 12;
+    constexpr int16_t BAR_H = 5;
+    canvas.fillRoundRect(BAR_X, BAR_Y, BAR_W, BAR_H, 2, trackCol);
+    const int16_t fillW = static_cast<int16_t>(remain * static_cast<float>(BAR_W));
+    if (fillW >= 3) {
+        canvas.fillRoundRect(BAR_X, BAR_Y, fillW, BAR_H, 2, petbot::hal::colors::White);
+    }
+}
+
+void UIManager::drawTaskProgressHud(Canvas128x160& canvas, const TaskProgressHud& hud, uint32_t nowMs) {
+    constexpr int16_t CARD_X = 6;
+    constexpr int16_t CARD_Y = 89;
+    constexpr int16_t CARD_W = 148;
+    constexpr int16_t CARD_H = 35;
+
+    const uint16_t bgCol = Canvas128x160::colorRGB(12, 12, 12);
+    const uint16_t borderCol = (hud.targetPct >= 100) ? petbot::hal::colors::White : Canvas128x160::colorRGB(120, 120, 120);
+    const uint16_t trackCol = Canvas128x160::colorRGB(44, 44, 44);
+    const uint16_t shimmerCol = Canvas128x160::colorRGB(210, 210, 210);
+
+    canvas.fillRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 4, bgCol);
+    canvas.drawRoundRect(CARD_X, CARD_Y, CARD_W, CARD_H, 4, borderCol);
+
+    // Animated 4-phase loading spinner dot (stops on 100% done)
+    const int16_t spinCx = CARD_X + 9;
+    const int16_t spinCy = CARD_Y + 8;
+    if (hud.targetPct < 100) {
+        const uint8_t phase = static_cast<uint8_t>((nowMs / 130u) & 0x03u);
+        static constexpr int8_t dx[4] = {0, 3, 0, -3};
+        static constexpr int8_t dy[4] = {-3, 0, 3, 0};
+        for (uint8_t i = 0; i < 4; ++i) {
+            const uint16_t col = (i == phase) ? petbot::hal::colors::White : Canvas128x160::colorRGB(70, 70, 70);
+            canvas.fillRect(spinCx + dx[i], spinCy + dy[i], 2, 2, col);
+        }
+    } else {
+        canvas.drawLine(spinCx - 3, spinCy, spinCx - 1, spinCy + 2, petbot::hal::colors::White);
+        canvas.drawLine(spinCx - 1, spinCy + 2, spinCx + 3, spinCy - 2, petbot::hal::colors::White);
+    }
+
+    char leftHdr[20]{0};
+    const uint32_t elapsedSec = (hud.startMs > 0 && nowMs >= hud.startMs) ? ((nowMs - hud.startMs) / 1000u) : 0u;
+    if (hud.iteration > 0) {
+        std::snprintf(leftHdr, sizeof(leftHdr), "STEP %u/%u",
+                      static_cast<unsigned>(hud.iteration),
+                      static_cast<unsigned>(hud.maxIterations > 0 ? hud.maxIterations : 24));
+    } else if (hud.targetPct < 100 && elapsedSec > 0) {
+        std::snprintf(leftHdr, sizeof(leftHdr), "WORKING %us", static_cast<unsigned>(elapsedSec));
+    } else {
+        std::snprintf(leftHdr, sizeof(leftHdr), hud.targetPct >= 100 ? "DONE" : "WORKING");
+    }
+    char pctBuf[8]{0};
+    const unsigned dispPct = static_cast<unsigned>(std::clamp<int>(static_cast<int>(hud.smoothPct + 0.5f), 0, 100));
+    std::snprintf(pctBuf, sizeof(pctBuf), "%u%%", dispPct);
+
+    canvas.drawText(CARD_X + 16, CARD_Y + 4, leftHdr, petbot::hal::colors::LightGray, bgCol, 1, true);
+    const int16_t pctX = CARD_X + CARD_W - 6 - static_cast<int16_t>(std::strlen(pctBuf) * 6);
+    canvas.drawText(pctX, CARD_Y + 4, pctBuf, petbot::hal::colors::White, bgCol, 1, true);
+
+    char shortLbl[23]{0};
+    std::strncpy(shortLbl, hud.label, sizeof(shortLbl) - 1);
+    canvas.drawText(CARD_X + 6, CARD_Y + 14, shortLbl, petbot::hal::colors::White, bgCol, 1, true);
+
+    constexpr int16_t BAR_X = CARD_X + 6;
+    constexpr int16_t BAR_Y = CARD_Y + 25;
+    constexpr int16_t BAR_W = CARD_W - 12;
+    constexpr int16_t BAR_H = 5;
+    canvas.fillRoundRect(BAR_X, BAR_Y, BAR_W, BAR_H, 2, trackCol);
+    const int16_t fillW = static_cast<int16_t>((std::clamp(hud.smoothPct, 0.0f, 100.0f) / 100.0f) * BAR_W);
+    if (fillW >= 3) {
+        canvas.fillRoundRect(BAR_X, BAR_Y, fillW, BAR_H, 2, petbot::hal::colors::White);
+    }
+    // Live moving loading shimmer segment while task is still running
+    if (hud.targetPct < 100) {
+        constexpr int16_t SEG_W = 24;
+        const int16_t travel = BAR_W - SEG_W;
+        const int16_t pos = static_cast<int16_t>((nowMs / 16u) % static_cast<uint32_t>(travel * 2));
+        const int16_t segX = BAR_X + ((pos <= travel) ? pos : (travel * 2 - pos));
+        canvas.fillRoundRect(segX, BAR_Y + 1, SEG_W, BAR_H - 2, 1, shimmerCol);
+    }
+}
+
 void UIManager::updateTelemetry(uint32_t frameTimeUs) noexcept {
     m_frameTimeUs = frameTimeUs;
-    if (frameTimeUs > 0) {
-        const float instantFps = 1000000.0f / static_cast<float>(frameTimeUs);
-        m_fpsFiltered = (m_fpsFiltered * 0.9f) + (instantFps * 0.1f);
-    }
+    // Use actual presented SPI DMA flush FPS from DisplayHal rather than 1000 / render_work_ms
+    m_fpsFiltered = petbot::hal::DisplayHal::instance().getMeasuredFps();
     m_renderedFramesCount++;
 }
 
@@ -966,9 +1209,11 @@ void UIManager::renderTelemetryOverlay(Canvas128x160& canvas) noexcept {
 
     const size_t freeSramKb = petbot::hal::PsramMemoryManager::getFreeDmaHeap() / 1024;
     const size_t freePsramKb = petbot::hal::PsramMemoryManager::getFreePsram() / 1024;
+    const float presentedFps = petbot::hal::DisplayHal::instance().getMeasuredFps();
+    m_fpsFiltered = presentedFps;
 
     char line1[32];
-    snprintf(line1, sizeof(line1), "FPS:%.1f (%luus)", m_fpsFiltered, static_cast<unsigned long>(m_frameTimeUs));
+    snprintf(line1, sizeof(line1), "FPS:%.1f (%luus)", presentedFps, static_cast<unsigned long>(m_frameTimeUs));
     char line2[32];
     snprintf(line2, sizeof(line2), "SRAM: %lu KB free", static_cast<unsigned long>(freeSramKb));
     char line3[32];

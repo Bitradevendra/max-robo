@@ -70,9 +70,11 @@ export const NVIDIA_AUDIO_MODEL_PRIORITY = [
 ] as const;
 
 export const NVIDIA_TEXT_MODEL_PRIORITY = [
-  "nvidia/nemotron-3.5-lightning-30b-a3b",
   "nvidia/nemotron-3-ultra-550b-a55b",
+  "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "qwen/qwen4-35b-a3b",
   "minimaxai/minimax-m3.1-flash",
+  "nvidia/nemotron-3.5-lightning-30b-a3b",
   "nvidia/nemotron-3.5-bolt-e4b",
   "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 ] as const;
@@ -641,7 +643,7 @@ function parseGeminiJsonPayload(
 export function inferDeterministicVoiceAction(utterance: string): GeminiVoiceAction | null {
   let clean = utterance
     .trim()
-    .replace(/^(?:hey|hi|hello)\s+lobo\s*,?\s*/i, "")
+    .replace(/^(?:hey|hi|hello)\s+max\s*,?\s*/i, "")
     .replace(/[?.!]+$/g, "")
     .trim();
 
@@ -962,6 +964,7 @@ async function callGeminiGenerateContent(
 }
 
 export const NVIDIA_VISION_MODEL_PRIORITY = [
+  "nvidia/nemotron-3.5-super-vl-120b-a12b",
   "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
   "meta/llama-3.2-90b-vision-instruct",
   "nvidia/llama-3.1-nemotron-nano-vl-8b-v1",
@@ -1287,7 +1290,7 @@ export async function processVoiceWavWithGemini(
             content: [
               {
                 type: "text",
-                text: "Output ONLY exact spoken English words verbatim (preserve 'Hey Lobo' accurately if heard, even softly spoken). Output NONE if silent or non-speech noise.",
+                text: "Output ONLY exact spoken English words verbatim (preserve 'Hey Max' accurately if heard, even softly spoken). Output NONE if silent or non-speech noise.",
               },
               {
                 type: "input_audio",
@@ -1328,7 +1331,7 @@ export async function processVoiceWavWithGemini(
           content: [
             {
               type: "text",
-              text: "Transcribe the spoken audio accurately (preserving 'Hey Lobo' verbatim if spoken) and return ONLY valid JSON separating executable tasks from concise spoken speechText.",
+              text: "Transcribe the spoken audio accurately (preserving 'Hey Max' verbatim if spoken) and return ONLY valid JSON separating executable tasks from concise spoken speechText.",
             },
             {
               type: "input_audio",
@@ -1361,7 +1364,7 @@ export async function processVoiceWavWithGemini(
         },
       },
       {
-        text: "Transcribe accurately (preserving the wake phrase 'Hey Lobo' verbatim if spoken) and return the JSON response separating executable tasks from concise spoken speechText.",
+        text: "Transcribe accurately (preserving the wake phrase 'Hey Max' verbatim if spoken) and return the JSON response separating executable tasks from concise spoken speechText.",
       },
     ],
     ctx
@@ -1640,17 +1643,31 @@ export async function transcribeWithPcLanStt(
   }
 }
 
-// Strictly locked to "Hey Lobo" and common phonetic ASR transcriptions of "Hey Lobo"
+// Strictly locked to "Hey Max" and common phonetic ASR transcriptions of "Hey Max"
 const MOBILE_WAKE_VARIANTS = [
-  "hey lobo",
-  "hey low bow",
-  "hey lovo",
-  "hey logo",
-  "hey lo bo",
-  "hey love oh",
-  "hay lobo",
-  "a lobo",
-  "hey robo",
+  "hey max",
+  "hey maks",
+  "hey macs",
+  "hey macks",
+  "hey mack",
+  "hey mac",
+  "hey marx",
+  "hey mags",
+  "hey mag",
+  "hey mex",
+  "hey match",
+  "hey mats",
+  "hey masks",
+  "hey marks",
+  "hey maps",
+  "hey mass",
+  "hey math",
+  "hay max",
+  "hei max",
+  "he max",
+  "ey max",
+  "hi max",
+  "a max",
 ];
 
 const MOBILE_STOP_COMMANDS = new Set([
@@ -1688,14 +1705,14 @@ export function sanitizeForSpeech(text: string): string {
 }
 
 /**
- * Strict wake-word ("Hey Lobo") + stop-interrupt matcher for mobile UDP/Gemini voice turns.
+ * Strict wake-word ("Hey Max") + stop-interrupt matcher for mobile UDP/Gemini voice turns.
  */
 export function normalizeWakeTranscript(transcript: string): string {
   return (transcript || "")
     .toLowerCase()
     .replace(
-      /\b(?:hey|hay|he|ei|a)\s*,?\s*(?:low\s*bow|low\s*bo|lovo|logo|lo\s+bo|love\s+oh|labo|lavo|nobo|lubo|lobos|lobo|robo|low)\b/g,
-      "hey lobo"
+      /\b(?:hey|hay|he|ei|ey|hei|hi)\s*,?\s*(?:max|maks|macs|macks|mac|mack|marx|mags|mag|mex|match|mats|masks|marks|maps|mass|math)\b|\ba\s+max\b/g,
+      "hey max"
     )
     .replace(/[^\w\s']/g, " ")
     .replace(/\s+/g, " ")
@@ -1724,6 +1741,17 @@ export function matchMobileWakeAndExtract(
         return { matched: true, isStop: true, wakeOnly: false, commandText: rest };
       }
       return { matched: true, isStop: false, wakeOnly: rest.length === 0, commandText: rest };
+    }
+    const escaped = wake.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = new RegExp(`\\b${escaped}\\b`).exec(norm);
+    if (m) {
+      const before = norm.slice(0, m.index).trim();
+      const after = norm.slice(m.index + m[0].length).trim();
+      const candidate = (after || `${before} ${after}`).replace(/\s+/g, " ").trim();
+      if (MOBILE_STOP_COMMANDS.has(candidate)) {
+        return { matched: true, isStop: true, wakeOnly: false, commandText: candidate };
+      }
+      return { matched: true, isStop: false, wakeOnly: candidate.length === 0, commandText: candidate };
     }
   }
   if (conversationActive) {

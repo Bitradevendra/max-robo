@@ -20,6 +20,7 @@ from typing import Any, Awaitable, Callable, Optional
 import numpy as np
 
 from .tts_kokoro import (
+    FALLBACK_LANGUAGE_CATALOG,
     KOKORO_SAMPLE_RATE_HZ,
     KokoroTTS,
     build_kokoro_catalog,
@@ -27,6 +28,7 @@ from .tts_kokoro import (
     normalize_kokoro_language,
     normalize_kokoro_voice,
     resample_to_16khz_pcm16,
+    resolve_language_with_fallback,
     samples_to_pcm16,
     sanitize_for_speech,
 )
@@ -60,7 +62,11 @@ class MultiTTSManager:
     ) -> None:
         self.kokoro_tts = kokoro_tts
         self.engine = "kokoro"
-        self.language = normalize_kokoro_language(default_language)
+        lang_info = resolve_language_with_fallback(default_language)
+        self.requested_language = lang_info["requested"]
+        self.fallback_required = bool(lang_info["requires_fallback"])
+        self.fallback_note = str(lang_info["note"] or "")
+        self.language = str(lang_info["kokoro_language"])
         self.voice = normalize_kokoro_voice(default_voice, self.language)
         self.playback_enabled = playback_enabled
         self.audio_cache_dir = (
@@ -97,30 +103,55 @@ class MultiTTSManager:
     ) -> None:
         self.engine = "kokoro"
         if language:
-            self.language = normalize_kokoro_language(language)
+            lang_info = resolve_language_with_fallback(language)
+            self.requested_language = str(lang_info["requested"])
+            self.fallback_required = bool(lang_info["requires_fallback"])
+            self.fallback_note = str(lang_info["note"] or "")
+            self.language = str(lang_info["kokoro_language"])
+            if self.fallback_required:
+                logger.warning(
+                    "TTS language %s requires online/OS voice fallback: %s",
+                    self.requested_language,
+                    self.fallback_note,
+                )
         if voice:
             self.voice = normalize_kokoro_voice(voice, self.language)
         elif language:
             self.voice = normalize_kokoro_voice(self.voice, self.language)
         logger.info(
-            "MultiTTSManager (Kokoro) reconfigured: lang=%s voice=%s",
+            "MultiTTSManager (Kokoro) reconfigured: requested_lang=%s active_lang=%s voice=%s fallback=%s",
+            self.requested_language,
             self.language,
             self.voice,
+            self.fallback_required,
         )
 
     def get_catalog(self) -> dict[str, Any]:
-        """Return strictly Kokoro ONNX v1.0 supported languages and built-in speakers."""
+        """Return Kokoro ONNX v1.0 languages plus fallback catalog entries (e.g. Telugu te-IN)."""
         if self.kokoro_tts is not None:
-            languages = self.kokoro_tts.get_supported_catalog()
+            languages = dict(self.kokoro_tts.get_supported_catalog())
         else:
-            languages = build_kokoro_catalog()
+            languages = dict(build_kokoro_catalog())
+        for code, meta in FALLBACK_LANGUAGE_CATALOG.items():
+            languages[code] = {
+                "language_code": meta["language_code"],
+                "language_name": meta["language_name"],
+                "default_voice": meta["default_voice"],
+                "engine": meta["engine"],
+                "requires_fallback": True,
+                "note": meta["note"],
+                "voices": [dict(v) for v in meta["voices"]],
+            }
         return {
             "engine": "kokoro",
             "sample_rate_hz": KOKORO_SAMPLE_RATE_HZ,
             "current": {
                 "engine": "kokoro",
                 "language": self.language,
+                "requested_language": self.requested_language,
                 "voice": self.voice,
+                "fallback_required": self.fallback_required,
+                "fallback_note": self.fallback_note,
             },
             "languages": languages,
         }
@@ -193,7 +224,14 @@ class MultiTTSManager:
         wav_bytes = b""
         try:
             kokoro = self._ensure_kokoro_loaded()
-            chosen_lang = normalize_kokoro_language(language or self.language)
+            lang_info = resolve_language_with_fallback(language or self.requested_language or self.language)
+            if lang_info["requires_fallback"]:
+                logger.warning(
+                    "TTS speak requested %s; Kokoro cannot synthesize it natively. %s",
+                    lang_info["requested"],
+                    lang_info["note"],
+                )
+            chosen_lang = str(lang_info["kokoro_language"])
             chosen_voice = normalize_kokoro_voice(voice or self.voice, chosen_lang)
 
             samples, sr = await asyncio.to_thread(
@@ -210,7 +248,7 @@ class MultiTTSManager:
             wav_bytes = pcm16_to_wav(pcm16_native, sample_rate=int(sr))
 
             try:
-                tmp_wav = self.audio_cache_dir / "latest_reply.wav.tmp"
+                tmp_wav = self.audio_cache_dir / f"latest_reply.{uuid.uuid4().hex[:8]}.wav.tmp"
                 tmp_wav.write_bytes(wav_bytes)
                 tmp_wav.replace(self.audio_cache_dir / "latest_reply.wav")
             except Exception as exc:

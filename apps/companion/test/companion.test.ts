@@ -105,8 +105,8 @@ describe("RobotConnectionManager & Simulator Loopback", () => {
 });
 
 describe("Built-in Widgets & Bytecode Validation", () => {
-  it("verifies all 6 pre-seeded widgets compile to binary bytecode cleanly", () => {
-    expect(BUILTIN_WIDGETS.length).toBe(6);
+  it("verifies all 10 pre-seeded widgets compile to binary bytecode cleanly", () => {
+    expect(BUILTIN_WIDGETS.length).toBe(10);
 
     for (const widget of BUILTIN_WIDGETS) {
       expect(widget.manifest.name).toBeTruthy();
@@ -175,7 +175,7 @@ describe("Zustand PetBotStore", () => {
       volumePct: 60,
       brightnessPct: 80,
       silenceReturnSec: 30,
-      wakeWordPhrase: "Hey Lobo",
+      wakeWordPhrase: "Hey Max",
       sideDoubleTapAction: "MEDIA_PLAY_PAUSE",
     });
 
@@ -183,7 +183,7 @@ describe("Zustand PetBotStore", () => {
     expect(hw.volumePct).toBe(60);
     expect(hw.brightnessPct).toBe(80);
     expect(hw.silenceReturnSec).toBe(30);
-    expect(hw.wakeWordPhrase).toBe("Hey Lobo");
+    expect(hw.wakeWordPhrase).toBe("Hey Max");
     expect(hw.sideDoubleTapAction).toBe("MEDIA_PLAY_PAUSE");
 
     store.setAndroidMirrorSetting("mirrorSlack", true);
@@ -804,23 +804,28 @@ describe("Phase 4 End-to-End Protocol & AI Studio Integration", () => {
   });
 });
 
-describe("Strict Hey Lobo Wake Word & Task-vs-Speech Separation", () => {
-  it("matches only Hey Lobo (and phonetic variants) when idle and allows follow-ups in command mode", async () => {
+describe("Strict Hey Max Wake Word & Task-vs-Speech Separation", () => {
+  it("matches only Hey Max (and phonetic variants) when idle and allows follow-ups in command mode", async () => {
     const { matchMobileWakeAndExtract } = await import(
       "../src/services/gemini-voice-client.js"
     );
 
-    const wakeOnly = matchMobileWakeAndExtract("Hey Lobo!", false);
+    const wakeOnly = matchMobileWakeAndExtract("Hey Max!", false);
     expect(wakeOnly.matched).toBe(true);
     expect(wakeOnly.wakeOnly).toBe(true);
     expect(wakeOnly.commandText).toBe("");
 
-    const withCmd = matchMobileWakeAndExtract("hey low bow set a timer for 5 minutes", false);
+    const withCmd = matchMobileWakeAndExtract("hey maks set a timer for 5 minutes", false);
     expect(withCmd.matched).toBe(true);
     expect(withCmd.wakeOnly).toBe(false);
     expect(withCmd.commandText).toBe("set a timer for 5 minutes");
 
-    for (const rejected of ["Hi ESP", "Hey PetBot", "lobo", "ok lobo", "open youtube"]) {
+    const softPhonetic = matchMobileWakeAndExtract("um hey mex open youtube", false);
+    expect(softPhonetic.matched).toBe(true);
+    expect(softPhonetic.wakeOnly).toBe(false);
+    expect(softPhonetic.commandText).toBe("open youtube");
+
+    for (const rejected of ["Hi ESP", "Hey PetBot", "Hey Lobo", "lobo", "max", "ok max", "open youtube"]) {
       const res = matchMobileWakeAndExtract(rejected, false);
       expect(res.matched).toBe(false);
     }
@@ -836,7 +841,7 @@ describe("Strict Hey Lobo Wake Word & Task-vs-Speech Separation", () => {
     );
 
     const split = splitTasksAndSpeechResponse({
-      transcript: "Hey Lobo open YouTube on my phone and check Downloads on my PC",
+      transcript: "Hey Max open YouTube on my phone and check Downloads on my PC",
       speechText:
         "**Opening** YouTube (`OPEN_APP`) and checking C:\\Users\\iamir\\Downloads via DESKTOP_TOOL {ok:true} https://youtube.com right now!",
       spokenReply: "Fallback",
@@ -870,7 +875,7 @@ describe("Strict Hey Lobo Wake Word & Task-vs-Speech Separation", () => {
       "../src/services/gemini-voice-client.js"
     );
 
-    expect(inferDeterministicVoiceAction("Hey Lobo play F1 show latest on YouTube")).toEqual({
+    expect(inferDeterministicVoiceAction("Hey Max play F1 show latest on YouTube")).toEqual({
       type: "PLAY_MEDIA",
       params: { query: "F1 show latest", app: "youtube" },
     });
@@ -919,7 +924,7 @@ describe("Strict Hey Lobo Wake Word & Task-vs-Speech Separation", () => {
             {
               message: {
                 content: JSON.stringify({
-                  transcript: "Hey Lobo open YouTube",
+                  transcript: "Hey Max open YouTube",
                   speechText: "Opening YouTube now.",
                   emotion: "HAPPY",
                   tasks: [{ targetDevice: "PHONE", type: "OPEN_APP", params: { appName: "YouTube" } }],
@@ -940,7 +945,7 @@ describe("Strict Hey Lobo Wake Word & Task-vs-Speech Separation", () => {
 
       const wav = pcm16ToWavBytes(new Uint8Array(640), 16000);
       const audioRes = await processVoiceWavWithGemini(wav, ctx, testNvidiaKey);
-      expect(audioRes.transcript).toBe("Hey Lobo open YouTube");
+      expect(audioRes.transcript).toBe("Hey Max open YouTube");
       expect(audioRes.action.type).toBe("OPEN_APP");
 
       expect(captured.length).toBe(2);
@@ -1039,6 +1044,92 @@ describe("Strict Hey Lobo Wake Word & Task-vs-Speech Separation", () => {
       usePetBotStore.setState({ nvidiaApiKey: "" });
       resetGeminiModelCacheForTest();
     }
+  });
+});
+
+describe("Integrated Studio Widgets & Live Telemetry Sync", () => {
+  it("switches all 13 digital and analog clock styles and routes to correct widget screen", async () => {
+    const store = usePetBotStore.getState();
+    await store.setClockStyle("orbita", false);
+    expect(usePetBotStore.getState().widgetPrefs.clockStyle).toBe("orbita");
+    expect(usePetBotStore.getState().activeWidgetId).toBe("widget-analog-clock-01");
+
+    await store.setClockStyle("mercury", false);
+    expect(usePetBotStore.getState().widgetPrefs.clockStyle).toBe("mercury");
+    expect(usePetBotStore.getState().activeWidgetId).toBe("widget-clock-01");
+
+    await store.setClockStyle("squircle", false);
+    expect(usePetBotStore.getState().widgetPrefs.clockStyle).toBe("squircle");
+    expect(usePetBotStore.getState().activeWidgetId).toBe("widget-analog-clock-01");
+  });
+
+  it("manages Focus Timer, Hydration Fluid waves, Aether Quotes, and Live PC Telemetry ingestion", async () => {
+    const store = usePetBotStore.getState();
+
+    // Focus timer
+    await store.controlFocusTimer("start", 15);
+    expect(usePetBotStore.getState().widgetPrefs.focusRunning).toBe(true);
+    expect(usePetBotStore.getState().widgetPrefs.focusMinutes).toBe(15);
+    expect(usePetBotStore.getState().widgetPrefs.focusRemainingSec).toBe(900);
+    await store.controlFocusTimer("pause");
+    expect(usePetBotStore.getState().widgetPrefs.focusRunning).toBe(false);
+
+    // Hydration
+    store.resetHydration();
+    expect(usePetBotStore.getState().widgetPrefs.hydrationEntries.length).toBe(0);
+    store.logHydrationCup(300);
+    store.logHydrationCup(250);
+    expect(usePetBotStore.getState().widgetPrefs.hydrationEntries.reduce((s, e) => s + e.ml, 0)).toBe(550);
+    store.undoHydration();
+    expect(usePetBotStore.getState().widgetPrefs.hydrationEntries.reduce((s, e) => s + e.ml, 0)).toBe(300);
+
+    // Quotes
+    const startCount = usePetBotStore.getState().widgetPrefs.quotes.length;
+    store.addQuote({ text: "Stay frosty.", author: "Max", tag: "ZEN" });
+    expect(usePetBotStore.getState().widgetPrefs.quotes.length).toBe(startCount + 1);
+    const addedId = usePetBotStore.getState().widgetPrefs.quotes[usePetBotStore.getState().widgetPrefs.quoteIndex]!.id;
+    store.prevQuote();
+    store.nextQuote();
+    store.deleteQuote(addedId);
+    expect(usePetBotStore.getState().widgetPrefs.quotes.length).toBe(startCount);
+
+    // Live Telemetry Ingestion (M-Apex / Aether Ferro)
+    store.ingestPcTelemetry({
+      cpuPercent: 77,
+      ramPercent: 68,
+      gpuPercent: 91,
+      cpuTempC: 79,
+      gpuTempC: 83,
+      cpuGhz: 4.9,
+      ramUsedGb: 21.8,
+      ramTotalGb: 32.0,
+      vramUsedGb: 9.4,
+      vramTotalGb: 12.0,
+      gpuClockMhz: 2450,
+      gpuPowerW: 215,
+      fanRpm: 2650,
+      activeWindow: "Cyberpunk 2077",
+    });
+    const pt = usePetBotStore.getState().pcTelemetry;
+    expect(pt.cpuPercent).toBe(77);
+    expect(pt.gpuPercent).toBe(91);
+    expect(pt.ramPercent).toBe(68);
+    expect(pt.gpuTempC).toBe(83);
+    expect(pt.gpuPowerW).toBe(215);
+    expect(pt.history.gpu[pt.history.gpu.length - 1]).toBe(91);
+  });
+
+  it("handles voice intents for switching clock styles, logging hydration, and switching telemetry", async () => {
+    const r1 = await usePetBotStore.getState().executeVoiceCommand("switch clock to kinetic drum");
+    expect(r1.actions.some((a) => a.includes("Kinetic Drum"))).toBe(true);
+    expect(usePetBotStore.getState().widgetPrefs.clockStyle).toBe("kinetic_drum");
+
+    const r2 = await usePetBotStore.getState().executeVoiceCommand("log a cup of water");
+    expect(r2.actions.some((a) => a.includes("hydration_log"))).toBe(true);
+
+    const r3 = await usePetBotStore.getState().executeVoiceCommand("open m apex monitor");
+    expect(r3.actions.some((a) => a.includes("navigate_robot_widget"))).toBe(true);
+    expect(usePetBotStore.getState().activeWidgetId).toBe("widget-m-apex-07");
   });
 });
 

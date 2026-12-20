@@ -155,7 +155,7 @@ export const PermissionReadinessBanner: React.FC = () => {
               Enable background &amp; voice permissions ({missing.length} needed)
             </p>
             <p className="text-[11px] text-zinc-600">
-              Needed so &ldquo;Hey Lobo&rdquo; stays fast when locked and actions run reliably.
+              Needed so &ldquo;Hey Max&rdquo; stays fast when locked and actions run reliably.
             </p>
           </div>
         </div>

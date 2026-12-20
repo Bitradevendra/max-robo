@@ -2,6 +2,9 @@
   "$schema": "https://turbo.build/schema.json",
   "tasks": {
     "codegen:headers": {
+      "dependsOn": [
+        "^build"
+      ],
       "cache": true,
       "inputs": [
         "src/**",

@@ -22,6 +22,7 @@ import {
   type AutomationStep,
 } from "@petbot/widget-schema";
 import { AutomationRunner, type AutomationDryRunResult } from "./automation-runner.js";
+import { isShutdownOrDeleteAction } from "../sandbox/capability-sandbox.js";
 import { resolveMonorepoStorageDir } from "../scripts/script-manager.js";
 import type { HeadlessPartnerToolBus } from "../partner/headless-tool-bus.js";
 import type { RobotLiveHudBridge } from "../partner/robot-live-hud-bridge.js";
@@ -37,6 +38,18 @@ export interface AutomationHostEngineOptions {
   osAdapter?: OSAutomationAdapter | undefined;
   telemetryMonitor?: TelemetryMonitor | undefined;
   logger?: pino.Logger | undefined;
+}
+
+function isShutdownOrDeleteStep(step: AutomationStep): boolean {
+  if (isShutdownOrDeleteAction(step.title)) return true;
+  if (step.fallbackTool && isShutdownOrDeleteAction(step.fallbackTool)) return true;
+  if (step.payload.type === "DESKTOP_TOOL" || step.payload.type === "MOBILE_TOOL") {
+    if (isShutdownOrDeleteAction(step.payload.toolName)) return true;
+  }
+  if (step.payload.type === "ROBOT_ACTION" && isShutdownOrDeleteAction(String(step.payload.actionType))) {
+    return true;
+  }
+  return false;
 }
 
 export interface HostedAutomationExecutionResult {
@@ -215,6 +228,29 @@ export class AutomationHostEngine {
    * 3. Activates local desktop schedules/triggers
    * 4. Displays live completion notification on robot screen
    */
+  private resolvePackagePath(id: string): string {
+    const cleanId = String(id ?? "").trim();
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanId)) {
+      throw new Error(`Invalid automation id '${cleanId}' (expected 1-64 [a-zA-Z0-9_-] chars).`);
+    }
+    fs.mkdirSync(this.storageDir, { recursive: true });
+    const realBase = fs.realpathSync(this.storageDir);
+    const candidate = path.resolve(realBase, `${cleanId}.json`);
+    const rel = path.relative(realBase, candidate);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(`Path traversal rejected for automation id '${cleanId}'.`);
+    }
+    if (fs.existsSync(candidate)) {
+      const realTarget = fs.realpathSync(candidate);
+      const realRel = path.relative(realBase, realTarget);
+      if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+        throw new Error(`Symlink escape rejected for automation id '${cleanId}'.`);
+      }
+      return realTarget;
+    }
+    return candidate;
+  }
+
   public async hostOnRobot(pkg: HostedAutomationPackage): Promise<{
     success: boolean;
     packageId: string;
@@ -222,8 +258,8 @@ export class AutomationHostEngine {
   }> {
     this.logger.info({ id: pkg.id, name: pkg.name }, "[AutomationHostEngine] Hosting automation on robot");
 
-    // 1. Save to local storage
-    const targetFile = path.join(this.storageDir, `${pkg.id}.json`);
+    // 1. Save to local storage (strictly confined inside storageDir)
+    const targetFile = this.resolvePackagePath(pkg.id);
     fs.writeFileSync(targetFile, JSON.stringify(pkg, null, 2), "utf-8");
     this.hostedPackages.set(pkg.id, pkg);
 
@@ -314,7 +350,7 @@ export class AutomationHostEngine {
 
     this.hostedPackages.delete(id);
 
-    const filePath = path.join(this.storageDir, `${id}.json`);
+    const filePath = this.resolvePackagePath(id);
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
     }
@@ -431,7 +467,7 @@ export class AutomationHostEngine {
       ? {
           url: "https://integrate.api.nvidia.com/v1/chat/completions",
           key: nvidiaKey,
-          model: process.env["NVIDIA_MODEL"] || "nvidia/nemotron-3.5-lightning-30b-a3b",
+          model: process.env["NVIDIA_MODEL"] || "nvidia/nemotron-3-ultra-550b-a55b",
           nvidia: true,
         }
       : geminiKey
@@ -530,7 +566,12 @@ export class AutomationHostEngine {
 
       try {
         // Real Physical Touch 2FA Gate in live mode (checked once per step, not repeated per retry)
-        if (step.requiresTouch2Fa && !triggerContext?.["preApproved2Fa"] && !isMockMode) {
+        // Never allow preApproved2Fa bypass for shutdown/delete steps unless PETBOT_ALLOW_PREAPPROVED_HOSTED=1
+        const destructiveStep = isShutdownOrDeleteStep(step);
+        const allowPreApproved =
+          Boolean(triggerContext?.["preApproved2Fa"]) &&
+          (!destructiveStep || process.env["PETBOT_ALLOW_PREAPPROVED_HOSTED"] === "1");
+        if (step.requiresTouch2Fa && !allowPreApproved && !isMockMode) {
           if (this.hudBridge) {
             this.hudBridge.streamHudProgress({
               taskName: pkg.name.substring(0, 16),
@@ -562,7 +603,9 @@ export class AutomationHostEngine {
             return { ok: true, status: "mock_dispatched", tool: toolName };
           }
           const resolvedTool = this.resolveDesktopToolAlias(toolName);
-          const out = await this.toolBus.executeTool(resolvedTool, paramsObj);
+          const out = await this.toolBus.executeTool(resolvedTool, paramsObj, {
+            skipTouch2Fa: true,
+          });
           if (
             out &&
             typeof out === "object" &&

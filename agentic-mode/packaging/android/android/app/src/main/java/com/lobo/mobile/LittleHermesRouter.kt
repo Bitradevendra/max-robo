@@ -51,7 +51,7 @@ object LittleHermesRouter {
         val language: String = "en-us",
         val ttsVoice: String = "default",
         val micSource: String = "auto",
-        val hmacSecret: String = "b00b027352087d52523fb0d724a6dcee91694b4fc4e42511b8bdd6b8cae4ffd6",
+        val hmacSecret: String = "",
     ) {
         fun activeApiKey(): String = when (provider.lowercase(Locale.ROOT)) {
             "gemini" -> geminiKey
@@ -87,10 +87,8 @@ object LittleHermesRouter {
             language = p.getString("language", "en-us") ?: "en-us",
             ttsVoice = p.getString("tts_voice", "default") ?: "default",
             micSource = normalizeMicSource(p.getString("mic_source", "auto")),
-            hmacSecret = p.getString(
-                "hmac_secret",
-                "b00b027352087d52523fb0d724a6dcee91694b4fc4e42511b8bdd6b8cae4ffd6"
-            ) ?: "",
+            hmacSecret = p.getString("hmac_secret", null)?.takeIf { it.isNotBlank() }
+                ?: (System.getenv("DEVICE_SHARED_SECRET_HEX") ?: ""),
         )
     }
 

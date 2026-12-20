@@ -2324,6 +2324,33 @@ class PetBotMobileHarnessPlugin : Plugin() {
         call.resolve(JSObject().put("disconnected", true))
     }
 
+    private fun resolveTtsLocale(requested: String?): Locale? {
+        val raw = requested?.trim()?.replace('_', '-') ?: return null
+        if (raw.isEmpty()) return null
+        return when (raw.lowercase(Locale.ROOT)) {
+            "en", "en-us" -> Locale.forLanguageTag("en-US")
+            "hi", "hi-in" -> Locale.forLanguageTag("hi-IN")
+            "te", "te-in" -> Locale.forLanguageTag("te-IN")
+            else -> {
+                val parsed = Locale.forLanguageTag(raw)
+                if (parsed.language.isNullOrBlank()) null else parsed
+            }
+        }
+    }
+
+    private fun applyTtsLocale(tts: TextToSpeech, call: PluginCall): Locale {
+        val requestedTag = call.getString("locale") ?: call.getString("language")
+        val target = resolveTtsLocale(requestedTag) ?: Locale.getDefault()
+        val availability = tts.setLanguage(target)
+        if (availability == TextToSpeech.LANG_MISSING_DATA || availability == TextToSpeech.LANG_NOT_SUPPORTED) {
+            Log.w(TAG, "Requested TTS locale '${target.toLanguageTag()}' unavailable ($availability); falling back to device default.")
+            val fallback = Locale.getDefault()
+            tts.setLanguage(fallback)
+            return fallback
+        }
+        return target
+    }
+
     @PluginMethod
     fun synthesizeSpeechToWav(call: PluginCall) {
         val text = (call.getString("text") ?: "").trim()
@@ -2353,6 +2380,7 @@ class PetBotMobileHarnessPlugin : Plugin() {
                 return@execute
             }
 
+            val appliedLocale = applyTtsLocale(tts, call)
             val uttId = "lobo_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}"
             val outFile = File(context.cacheDir, "$uttId.wav")
             val latch = CountDownLatch(1)
@@ -2368,7 +2396,12 @@ class PetBotMobileHarnessPlugin : Plugin() {
             if (queued != TextToSpeech.SUCCESS) {
                 ttsUtteranceCallbacks.remove(uttId)
                 outFile.delete()
-                call.resolve(JSObject().put("success", false).put("error", "TTS queue failed ($queued)"))
+                call.resolve(
+                    JSObject()
+                        .put("success", false)
+                        .put("locale", appliedLocale.toLanguageTag())
+                        .put("error", "TTS queue failed ($queued)")
+                )
                 return@execute
             }
 
@@ -3734,6 +3767,7 @@ class PetBotMobileHarnessPlugin : Plugin() {
                 call.resolve(JSObject().put("success", false).put("error", "TTS not ready"))
                 return@execute
             }
+            val appliedLocale = applyTtsLocale(tts, call)
             val speakId = "lobo_speak_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}"
             if (udpRunning) {
                 isDownlinkTransmitting = true
@@ -3764,7 +3798,7 @@ class PetBotMobileHarnessPlugin : Plugin() {
                 isDownlinkTransmitting = false
                 downlinkGuardExpiresAtMs = 0L
             }
-            call.resolve(JSObject().put("success", ok))
+            call.resolve(JSObject().put("success", ok).put("locale", appliedLocale.toLanguageTag()))
         }
     }
 

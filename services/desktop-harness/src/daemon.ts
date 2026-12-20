@@ -4,13 +4,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import pino from "pino";
 import { CryptoVault, type CryptoVaultOptions } from "./security/crypto-vault.js";
 import { HarnessServer, type HarnessServerOptions } from "./transport/harness-server.js";
 import { TelemetryMonitor, type TelemetrySnapshot } from "./os/telemetry-monitor.js";
 import { createOSAdapter, type OSAutomationAdapter, type OSAdapterOptions } from "./os/os-adapters.js";
-import { AuditLogger, CapabilitySandbox } from "./sandbox/index.js";
+import { AuditLogger, CapabilitySandbox, isShutdownOrDeleteAction } from "./sandbox/index.js";
+import {
+  AuthRbacManager,
+  SlidingWindowRateLimiter,
+  VALID_USER_ROLES,
+  hasRole,
+  type UserRole,
+} from "./auth-rbac.js";
 import { WorkflowEngine } from "./workflows/index.js";
 import { HostedAutomationPackageSchema } from "@petbot/widget-schema";
 import { OssAgentEcosystemLoader, type OssLoaderOptions } from "./integrations/oss-loader.js";
@@ -23,21 +31,52 @@ import { ScriptManager } from "./scripts/script-manager.js";
 export const DEFAULT_HARNESS_PORT = 8788 as const;
 const execFileAsync = promisify(execFile);
 
+const COMPANION_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+  ".woff2": "font/woff2",
+  ".map": "application/json; charset=utf-8",
+};
+
+function resolveDefaultCompanionDistDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  let cur = here;
+  for (let i = 0; i < 6; i++) {
+    const candidate = path.join(cur, "apps", "companion", "dist");
+    if (fs.existsSync(path.join(candidate, "index.html")) || fs.existsSync(path.join(cur, "apps", "companion", "package.json"))) {
+      return candidate;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return path.resolve(here, "../../../apps/companion/dist");
+}
+
+function truncateRpcError(msg: string): string {
+  return msg.length > 256 ? `${msg.slice(0, 253)}...` : msg;
+}
+
 // Compatibility export only. NVIDIA credentials must be supplied explicitly.
 export const DEFAULT_NVIDIA_API_KEY = "";
 const NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
-// Strictly locked to "Hey Lobo" and common phonetic ASR transcriptions of "Hey Lobo"
+// Strictly locked to "Hey Max" and common phonetic ASR transcriptions of "Hey Max"
 const DAEMON_WAKE_ALIASES = [
-  "hey lobo",
-  "hey low bow",
-  "hey lovo",
-  "hey logo",
-  "hey lo bo",
-  "hey love oh",
-  "hay lobo",
-  "a lobo",
-  "hey robo",
+  "hey max",
+  "hey maks",
+  "hey macs",
+  "hey macks",
+  "hey mac",
+  "hey marx",
+  "hay max",
+  "a max",
 ];
 
 const DAEMON_STOP_COMMANDS = new Set([
@@ -56,7 +95,7 @@ const DAEMON_STOP_COMMANDS = new Set([
 function normalizeDaemonWakeText(text: string): string {
   return (text || "")
     .toLowerCase()
-    .replace(/\b(?:hey|hay|a)\s*,?\s*(?:low\s*bow|lovo|logo|lo\s+bo|love\s+oh|lobo|robo)\b/g, "hey lobo")
+    .replace(/\b(?:hey|hay|he|ei)\s*,?\s*(?:max|maks|macs|macks|mac|marx)\b|\ba\s+max\b/g, "hey max")
     .replace(/[^\w\s']/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -103,11 +142,18 @@ export interface DaemonOptions {
   automationsDir?: string;
   approvedWorkflows?: string[];
   allowPairingMode?: boolean;
+  allowLoopbackAutoPair?: boolean;
   pairingToken?: string;
   loopbackAuthToken?: string;
+  companionDistDir?: string;
   bonjourEnabled?: boolean;
   enableTelemetryBroadcasting?: boolean;
   telemetryIntervalMs?: number;
+  ownerUsername?: string;
+  ownerPasswordHash?: string;
+  authTokenSecret?: string;
+  httpRateLimitMax?: number;
+  httpRateLimitWindowMs?: number;
   logger?: pino.Logger;
 }
 
@@ -118,6 +164,7 @@ export interface DaemonOptions {
  */
 export class DesktopHarnessDaemon {
   public readonly vault: CryptoVault;
+  public readonly auth: AuthRbacManager;
   public readonly server: HarnessServer;
   public readonly osAdapter: OSAutomationAdapter;
   public readonly auditLogger: AuditLogger;
@@ -133,6 +180,16 @@ export class DesktopHarnessDaemon {
   private readonly logger: pino.Logger;
   private readonly enableTelemetryBroadcasting: boolean;
   private readonly loopbackAuthToken: string;
+  private readonly httpRateLimiter: SlidingWindowRateLimiter;
+  private readonly loginRateLimiter: SlidingWindowRateLimiter;
+  private readonly companionDistDir: string;
+  private cachedWeather: {
+    temperatureC: number;
+    condition: string;
+    city: string;
+    humidityPct: number;
+    fetchedAtMs: number;
+  } | null = null;
 
   constructor(options?: DaemonOptions) {
     this.logger =
@@ -143,7 +200,27 @@ export class DesktopHarnessDaemon {
       });
 
     this.vault = new CryptoVault(options?.vaultOptions);
+    this.auth = new AuthRbacManager({
+      baseDir: this.vault.getBaseDir(),
+      ...(options?.ownerUsername !== undefined ? { ownerUsername: options.ownerUsername } : {}),
+      ...(options?.ownerPasswordHash !== undefined ? { ownerPasswordHash: options.ownerPasswordHash } : {}),
+      ...(options?.authTokenSecret !== undefined ? { tokenSecret: options.authTokenSecret } : {}),
+    });
+    const httpLimitMax =
+      options?.httpRateLimitMax ??
+      (Number.parseInt(process.env["PETBOT_HTTP_RATE_LIMIT_MAX"] ?? "", 10) || 120);
+    const httpLimitWindowMs =
+      options?.httpRateLimitWindowMs ??
+      (Number.parseInt(process.env["PETBOT_HTTP_RATE_LIMIT_WINDOW_MS"] ?? "", 10) || 10_000);
+    this.httpRateLimiter = new SlidingWindowRateLimiter(httpLimitMax, httpLimitWindowMs);
+    this.loginRateLimiter = new SlidingWindowRateLimiter(
+      Math.min(15, httpLimitMax),
+      60_000
+    );
     this.osAdapter = createOSAdapter(options?.osOptions);
+    this.companionDistDir = options?.companionDistDir
+      ? path.resolve(options.companionDistDir)
+      : resolveDefaultCompanionDistDir();
     this.loopbackAuthToken =
       options?.loopbackAuthToken?.trim() ||
       process.env["PETBOT_LOOPBACK_TOKEN"]?.trim() ||
@@ -165,6 +242,7 @@ export class DesktopHarnessDaemon {
       host: options?.host ?? "0.0.0.0",
       cryptoVault: this.vault,
       allowPairingMode: options?.allowPairingMode ?? false,
+      allowLoopbackAutoPair: options?.allowLoopbackAutoPair ?? false,
       ...(options?.pairingToken !== undefined ? { pairingToken: options.pairingToken } : {}),
       bonjourEnabled: options?.bonjourEnabled ?? true,
       logger: this.logger,
@@ -253,8 +331,16 @@ export class DesktopHarnessDaemon {
     // Route incoming RPC actions from robot/companions through WorkflowEngine and CapabilitySandbox
     this.server.on("rpcRequest", async ({ req, session, reply }) => {
       const callerDeviceId = session?.device?.deviceId ?? session?.id ?? "unknown-device";
+      const actorUser = session?.actorUser ?? callerDeviceId;
+      const actorRole: UserRole | undefined =
+        session?.accessRole ??
+        (session?.role === "OWNER"
+          ? "owner"
+          : session?.role === "ADMIN"
+            ? "admin"
+            : undefined);
       this.logger.info(
-        { method: req.method, callId: req.callId, callerDeviceId },
+        { method: req.method, callId: req.callId, callerDeviceId, actorRole },
         "[Daemon] Handling RPC request"
       );
 
@@ -336,7 +422,7 @@ export class DesktopHarnessDaemon {
             toolParams,
             toolDef.riskTier,
             callerDeviceId,
-            { skipTouch2Fa: useHud, callId: req.callId }
+            { skipTouch2Fa: useHud, callId: req.callId, actorUser, actorRole }
           );
           if (!sandboxCheck.ok) {
             reply({
@@ -452,6 +538,42 @@ export class DesktopHarnessDaemon {
           return;
         }
 
+        if (req.method === "sync_ai_settings") {
+          const applied = this.applyAiSettings(req.params ?? {});
+          reply({
+            callId: req.callId,
+            success: true,
+            result: { synced: true, ...applied },
+          });
+          return;
+        }
+
+        if (req.method === "hermes_status") {
+          const statusRes = await this.partnerAgent.getHermesRunner().getStatus();
+          reply({
+            callId: req.callId,
+            success: statusRes["ok"] !== false,
+            result: statusRes,
+            ...(statusRes["ok"] === false && statusRes["error"]
+              ? { error: truncateRpcError(String(statusRes["error"])) }
+              : {}),
+          });
+          return;
+        }
+
+        if (req.method === "hermes_cancel") {
+          const cancelRes = await this.partnerAgent.getHermesRunner().cancelActiveTask(req.params ?? {});
+          reply({
+            callId: req.callId,
+            success: cancelRes.ok,
+            result: cancelRes,
+            ...(!cancelRes.ok
+              ? { error: truncateRpcError(String(cancelRes["error"] || "Hermes bridge offline")) }
+              : {}),
+          });
+          return;
+        }
+
         // Direct tool execution fallback if tool is registered on HeadlessPartnerToolBus
         const matchedTool = this.toolBus.getTool(req.method);
         if (matchedTool) {
@@ -460,7 +582,7 @@ export class DesktopHarnessDaemon {
             req.params,
             matchedTool.riskTier,
             callerDeviceId,
-            { callId: req.callId }
+            { callId: req.callId, actorUser, actorRole }
           );
           if (!sandboxCheck.ok) {
             reply({
@@ -495,6 +617,17 @@ export class DesktopHarnessDaemon {
           return;
         }
 
+        if (
+          req.method === "automation_simulate_dry_run" ||
+          req.method === "automation_host_on_robot" ||
+          req.method === "automation_list_hosted" ||
+          req.method === "automation_delete_hosted" ||
+          req.method === "trigger_automation"
+        ) {
+          // Handled exclusively by AutomationHostEngine's rpcRequest listener (prevents duplicate error response).
+          return;
+        }
+
         const response = await this.sandbox.executeSandboxedAction(
           {
             callId: req.callId,
@@ -502,7 +635,8 @@ export class DesktopHarnessDaemon {
             method: req.method,
             params: req.params,
           },
-          callerDeviceId
+          callerDeviceId,
+          { actorUser, actorRole }
         );
 
         reply({
@@ -567,6 +701,33 @@ export class DesktopHarnessDaemon {
     };
   }
 
+  private applyAiSettings(body: Record<string, unknown>): {
+    nvidiaKeyConfigured: boolean;
+    nvidiaModel: string;
+    geminiKeyConfigured: boolean;
+  } {
+    if (typeof body["nvidiaApiKey"] === "string") {
+      process.env["NVIDIA_API_KEY"] = body["nvidiaApiKey"].trim();
+    }
+    if (typeof body["nvidiaModel"] === "string" && body["nvidiaModel"].trim()) {
+      process.env["NVIDIA_MODEL"] = body["nvidiaModel"].trim();
+    }
+    if (typeof body["geminiApiKey"] === "string") {
+      process.env["GEMINI_API_KEY"] = body["geminiApiKey"].trim();
+    }
+    if (typeof body["openaiApiKey"] === "string") {
+      process.env["OPENAI_API_KEY"] = body["openaiApiKey"].trim();
+    }
+    if (typeof body["openrouterApiKey"] === "string") {
+      process.env["OPENROUTER_API_KEY"] = body["openrouterApiKey"].trim();
+    }
+    return {
+      nvidiaKeyConfigured: Boolean((process.env["NVIDIA_API_KEY"] ?? DEFAULT_NVIDIA_API_KEY).trim()),
+      nvidiaModel: (process.env["NVIDIA_MODEL"] || "nvidia/nemotron-3-ultra-550b-a55b").trim(),
+      geminiKeyConfigured: Boolean((process.env["GEMINI_API_KEY"] || "").trim()),
+    };
+  }
+
   public async start(): Promise<void> {
     const identity = this.vault.getIdentity();
     this.logger.info(
@@ -597,6 +758,88 @@ export class DesktopHarnessDaemon {
 
   public getBoundPort(): number {
     return this.server.getBoundPort();
+  }
+
+  private async getLiveWeatherSnapshot(): Promise<{
+    temperatureC: number;
+    condition: string;
+    city: string;
+    humidityPct: number;
+    fetchedAtMs: number;
+  }> {
+    const now = Date.now();
+    if (this.cachedWeather && now - this.cachedWeather.fetchedAtMs < 10 * 60 * 1000) {
+      return this.cachedWeather;
+    }
+    if (this.osAdapter.isMock) {
+      this.cachedWeather = {
+        temperatureC: 24,
+        condition: "clear",
+        city: "Local",
+        humidityPct: 52,
+        fetchedAtMs: now,
+      };
+      return this.cachedWeather;
+    }
+    try {
+      const geoRes = await fetch("https://ipapi.co/json/", {
+        signal: AbortSignal.timeout(2500),
+      });
+      let lat = 28.6139;
+      let lon = 77.209;
+      let city = "Home";
+      if (geoRes.ok) {
+        const geo = (await geoRes.json()) as any;
+        if (typeof geo?.latitude === "number" && typeof geo?.longitude === "number") {
+          lat = geo.latitude;
+          lon = geo.longitude;
+        }
+        if (typeof geo?.city === "string" && geo.city.trim()) {
+          city = geo.city.trim().slice(0, 32);
+        }
+      }
+      const wxRes = await fetch(
+        `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,weather_code`,
+        { signal: AbortSignal.timeout(3000) }
+      );
+      if (wxRes.ok) {
+        const wx = (await wxRes.json()) as any;
+        const cur = wx?.current;
+        const tempC = Math.round(Number(cur?.temperature_2m ?? 24));
+        const hum = Math.round(Number(cur?.relative_humidity_2m ?? 50));
+        const code = Number(cur?.weather_code ?? 0);
+        const condition =
+          code === 0
+            ? "sunny"
+            : code <= 3
+              ? "partly_cloudy"
+              : code >= 95
+                ? "storm"
+                : code >= 51
+                  ? "rain"
+                  : code >= 45
+                    ? "cloudy"
+                    : "sunny";
+        this.cachedWeather = {
+          temperatureC: Number.isFinite(tempC) ? tempC : 24,
+          condition,
+          city,
+          humidityPct: Number.isFinite(hum) ? hum : 50,
+          fetchedAtMs: now,
+        };
+        return this.cachedWeather;
+      }
+    } catch {
+      // Fall back to cached or default snapshot if offline
+    }
+    if (this.cachedWeather) return this.cachedWeather;
+    return {
+      temperatureC: 24,
+      condition: "sunny",
+      city: "Local",
+      humidityPct: 50,
+      fetchedAtMs: now,
+    };
   }
 
   public getLoopbackAuthToken(): string {
@@ -639,20 +882,168 @@ export class DesktopHarnessDaemon {
     return parsed && typeof parsed === "object" ? parsed : {};
   }
 
+  private resolveAllowedCorsOrigin(origin?: string): string | null {
+    if (!origin) return null;
+    const trimmed = origin.trim();
+    if (/^(?:https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?|(?:capacitor|ionic|https?):\/\/localhost)$/i.test(trimmed)) {
+      return trimmed;
+    }
+    if (/^https?:\/\/(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?::\d+)?$/i.test(trimmed)) {
+      return trimmed;
+    }
+    return null;
+  }
+
   private sendJson(
     res: http.ServerResponse,
     status: number,
     payload: unknown,
-    origin?: string
+    origin?: string,
+    extraHeaders?: Record<string, string>
   ): void {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (!origin || /^(?:https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?|(?:capacitor|ionic|https?):\/\/localhost)$/i.test(origin)) {
-      headers["Access-Control-Allow-Origin"] = origin || "*";
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...(extraHeaders ?? {}),
+    };
+    const allowedOrigin = this.resolveAllowedCorsOrigin(origin);
+    if (allowedOrigin) {
+      headers["Access-Control-Allow-Origin"] = allowedOrigin;
+      headers["Vary"] = "Origin";
       headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
       headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization";
+      headers["Access-Control-Expose-Headers"] = "Retry-After";
     }
     res.writeHead(status, headers);
     res.end(JSON.stringify(payload));
+  }
+
+  private resolveRequestActor(req: http.IncomingMessage):
+    | { authenticated: true; kind: "session" | "loopback_bearer"; username: string; role: UserRole }
+    | { authenticated: false; kind: "none" } {
+    const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+    if (authHeader.startsWith("Bearer ")) {
+      const token = authHeader.slice(7).trim();
+      const claims = this.auth.verifyToken(token);
+      if (claims) {
+        return { authenticated: true, kind: "session", username: claims.sub, role: claims.role };
+      }
+      if (this.hasValidLoopbackBearer(req)) {
+        return { authenticated: true, kind: "loopback_bearer", username: "loopback-owner", role: "owner" };
+      }
+    }
+    return { authenticated: false, kind: "none" };
+  }
+
+  private hasShutdownOrDeleteStep(automationId: string): boolean {
+    const pkg = this.automationEngine.getHostedAutomation(automationId);
+    if (!pkg) return false;
+    return pkg.steps.some((step) => {
+      if (!step.requiresTouch2Fa) return false;
+      if (isShutdownOrDeleteAction(step.title)) return true;
+      if (step.fallbackTool && isShutdownOrDeleteAction(step.fallbackTool)) return true;
+      if (step.payload.type === "DESKTOP_TOOL" || step.payload.type === "MOBILE_TOOL") {
+        if (isShutdownOrDeleteAction(step.payload.toolName)) return true;
+      }
+      if (step.payload.type === "ROBOT_ACTION" && isShutdownOrDeleteAction(String(step.payload.actionType))) {
+        return true;
+      }
+      return false;
+    });
+  }
+
+  private handleCompanionStaticRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ): boolean {
+    if (!this.isLoopbackAddress(req.socket.remoteAddress)) {
+      return false;
+    }
+    const method = (req.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      return false;
+    }
+
+    const rawUrl = req.url ?? "/";
+    const rawPathname = rawUrl.split("?")[0] ?? "/";
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(rawPathname);
+    } catch {
+      this.sendJson(res, 400, { ok: false, error: "Invalid URL encoding" });
+      return true;
+    }
+
+    if (decodedPath.includes("\0") || decodedPath.includes("\\")) {
+      this.sendJson(res, 403, { ok: false, error: "Forbidden: Path traversal blocked" });
+      return true;
+    }
+
+    const relPath = decodedPath.replace(/^\/+/, "");
+    if (relPath.split("/").some((seg) => seg === "..")) {
+      this.sendJson(res, 403, { ok: false, error: "Forbidden: Path traversal blocked" });
+      return true;
+    }
+
+    const resolvedBase = path.resolve(this.companionDistDir);
+    const candidate = path.resolve(resolvedBase, relPath);
+    const relToBase = path.relative(resolvedBase, candidate);
+    if (relToBase.startsWith("..") || path.isAbsolute(relToBase)) {
+      this.sendJson(res, 403, { ok: false, error: "Forbidden: Path traversal blocked" });
+      return true;
+    }
+
+    const indexPath = path.join(resolvedBase, "index.html");
+    if (!fs.existsSync(indexPath)) {
+      return false;
+    }
+
+    const acceptHeader = typeof req.headers.accept === "string" ? req.headers.accept.toLowerCase() : "";
+    if (
+      relPath === "" &&
+      !acceptHeader.includes("text/html") &&
+      !acceptHeader.includes("application/xhtml+xml")
+    ) {
+      // Preserve JSON discovery metadata on GET / for non-browser probes (mobile-partner-bridge / tests)
+      return false;
+    }
+
+    let fileToServe = candidate;
+    if (relPath === "") {
+      fileToServe = indexPath;
+    } else {
+      let isFile = false;
+      try {
+        isFile = fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+      } catch {
+        isFile = false;
+      }
+      if (!isFile) {
+        if (path.extname(relPath)) {
+          this.sendJson(res, 404, { ok: false, error: "Asset not found" });
+          return true;
+        }
+        if (!acceptHeader.includes("text/html") && !acceptHeader.includes("application/xhtml+xml")) {
+          return false;
+        }
+        fileToServe = indexPath;
+      }
+    }
+
+    const ext = path.extname(fileToServe).toLowerCase();
+    const contentType = COMPANION_MIME_TYPES[ext] ?? "application/octet-stream";
+    const data = fs.readFileSync(fileToServe);
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": String(data.byteLength),
+      "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=300",
+      "X-Content-Type-Options": "nosniff",
+    });
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      res.end(data);
+    }
+    return true;
   }
 
   private async handleLoopbackHttpApi(
@@ -661,10 +1052,19 @@ export class DesktopHarnessDaemon {
   ): Promise<boolean> {
     const rawUrl = req.url ?? "/";
     if (!rawUrl.startsWith("/api/")) {
-      return false;
+      return this.handleCompanionStaticRequest(req, res);
     }
 
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    const rawHost = typeof req.headers.host === "string" ? req.headers.host.trim() : "";
+    if (
+      rawHost &&
+      !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(rawHost) &&
+      !this.hasValidLoopbackBearer(req)
+    ) {
+      this.sendJson(res, 403, { ok: false, error: "Forbidden Host header (DNS rebinding guard)" }, origin);
+      return true;
+    }
     if (
       origin &&
       !/^(?:https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?|(?:capacitor|ionic|https?):\/\/localhost)$/i.test(
@@ -685,6 +1085,176 @@ export class DesktopHarnessDaemon {
     if (method === "OPTIONS") {
       this.sendJson(res, 200, { ok: true }, origin);
       return true;
+    }
+
+    const clientIp = req.socket.remoteAddress ?? "unknown";
+    const rateDecision = this.httpRateLimiter.check(clientIp);
+    if (!rateDecision.allowed) {
+      this.sendJson(
+        res,
+        429,
+        {
+          ok: false,
+          error: "RATE_LIMITED: Too many requests",
+          retryAfterSec: rateDecision.retryAfterSec,
+        },
+        origin,
+        { "Retry-After": String(rateDecision.retryAfterSec) }
+      );
+      return true;
+    }
+
+    const actor = this.resolveRequestActor(req);
+
+    // --- Auth & RBAC Endpoints ---
+    if (method === "GET" && pathname === "/api/auth/status") {
+      this.sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          configured: this.auth.isConfigured(),
+          roles: VALID_USER_ROLES,
+          ownerUsername: this.auth.getOwnerUsername() ?? null,
+        },
+        origin
+      );
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/auth/setup") {
+      if (!this.hasValidLoopbackBearer(req) && !actor.authenticated) {
+        this.sendJson(
+          res,
+          401,
+          { ok: false, error: "Unauthorized: loopback bootstrap bearer token required for initial owner setup" },
+          origin
+        );
+        return true;
+      }
+      try {
+        const body = await this.readJsonBody(req);
+        const setupRes = this.auth.setupOwner(
+          String(body["username"] ?? "owner"),
+          String(body["password"] ?? "")
+        );
+        if (!setupRes.ok) {
+          this.sendJson(res, setupRes.status, { ok: false, error: setupRes.error }, origin);
+          return true;
+        }
+        this.sendJson(res, 200, setupRes, origin);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.sendJson(res, 400, { ok: false, error: msg }, origin);
+      }
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/auth/login") {
+      const loginDecision = this.loginRateLimiter.check(`login:${clientIp}`);
+      if (!loginDecision.allowed) {
+        this.sendJson(
+          res,
+          429,
+          {
+            ok: false,
+            error: "RATE_LIMITED: Too many login attempts",
+            retryAfterSec: loginDecision.retryAfterSec,
+          },
+          origin,
+          { "Retry-After": String(loginDecision.retryAfterSec) }
+        );
+        return true;
+      }
+      try {
+        const body = await this.readJsonBody(req);
+        const loginRes = this.auth.authenticate(
+          String(body["username"] ?? ""),
+          String(body["password"] ?? "")
+        );
+        if (!loginRes.ok) {
+          this.sendJson(res, 401, loginRes, origin);
+          return true;
+        }
+        this.sendJson(res, 200, loginRes, origin);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.sendJson(res, 400, { ok: false, error: msg }, origin);
+      }
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/auth/me") {
+      if (actor.authenticated) {
+        this.sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            configured: this.auth.isConfigured(),
+            authenticated: true,
+            user: { username: actor.username, role: actor.role },
+          },
+          origin
+        );
+        return true;
+      }
+      if (this.auth.isConfigured()) {
+        this.sendJson(res, 401, { ok: false, error: "Unauthorized: valid session token required" }, origin);
+        return true;
+      }
+      this.sendJson(
+        res,
+        200,
+        { ok: true, configured: false, authenticated: false, user: null },
+        origin
+      );
+      return true;
+    }
+
+    // --- Admin/Owner-Only Audit Log Endpoint ---
+    if (method === "GET" && pathname === "/api/audit") {
+      if (!actor.authenticated) {
+        this.sendJson(res, 401, { ok: false, error: "Unauthorized: admin/owner authentication required" }, origin);
+        return true;
+      }
+      if (!hasRole(actor.role, ["owner", "admin"])) {
+        this.sendJson(res, 403, { ok: false, error: "Forbidden: owner or admin role required" }, origin);
+        return true;
+      }
+      const rawLimit = Number(new URL(rawUrl, "http://127.0.0.1").searchParams.get("limit") ?? "50");
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+      this.sendJson(
+        res,
+        200,
+        { ok: true, entries: this.auditLogger.getRecentEntries(limit) },
+        origin
+      );
+      return true;
+    }
+
+    // Enforce RBAC on protected API routes whenever owner/admin auth is configured
+    // (preserving legacy loopback test compatibility when auth is unconfigured).
+    if (this.auth.isConfigured()) {
+      const adminOnly =
+        method === "POST" ||
+        pathname === "/api/settings/ai";
+      const requiredRoles: readonly UserRole[] = adminOnly
+        ? ["owner", "admin"]
+        : ["owner", "admin", "user"];
+      if (!actor.authenticated) {
+        this.sendJson(res, 401, { ok: false, error: "Unauthorized: authentication required" }, origin);
+        return true;
+      }
+      if (!hasRole(actor.role, requiredRoles)) {
+        this.sendJson(
+          res,
+          403,
+          { ok: false, error: `Forbidden: requires role ${requiredRoles.join(" or ")}` },
+          origin
+        );
+        return true;
+      }
     }
 
     if (method === "GET" && pathname === "/api/tools") {
@@ -729,6 +1299,18 @@ export class DesktopHarnessDaemon {
         automationsCount: this.automationEngine.listHostedAutomations().length,
         workflowsCount: this.workflowEngine.listWorkflows().length,
       });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/telemetry") {
+      const snapshot = this.telemetryMonitor.getLastSnapshot() ?? (await this.telemetryMonitor.sample());
+      this.sendJson(res, 200, { ok: true, telemetry: snapshot }, origin);
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/weather") {
+      const weather = await this.getLiveWeatherSnapshot();
+      this.sendJson(res, 200, { ok: true, weather }, origin);
       return true;
     }
 
@@ -823,9 +1405,31 @@ export class DesktopHarnessDaemon {
       return true;
     }
 
+    if (method === "GET" && pathname === "/api/pairing/status") {
+      this.sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          pairingAllowed: this.server.isPairingAllowedNow(),
+          expiresAt: this.server.getPairingWindowExpiresAt(),
+        },
+        origin
+      );
+      return true;
+    }
+
     if (method === "POST" && pathname === "/api/pairing/window") {
-      if (!this.hasValidLoopbackBearer(req)) {
-        this.sendJson(res, 401, { ok: false, error: "Unauthorized: valid loopback bearer token required" }, origin);
+      const isLoopbackDesktopOrigin = Boolean(
+        origin && /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(origin)
+      );
+      if (!this.hasValidLoopbackBearer(req) && !isLoopbackDesktopOrigin) {
+        this.sendJson(
+          res,
+          401,
+          { ok: false, error: "Unauthorized: valid loopback bearer token or loopback Origin required" },
+          origin
+        );
         return true;
       }
       try {
@@ -833,7 +1437,16 @@ export class DesktopHarnessDaemon {
         const enabled = body["enabled"] !== false;
         if (!enabled) {
           this.server.disablePairingWindow();
-          this.sendJson(res, 200, { ok: true, pairingAllowed: this.server.isPairingAllowedNow() }, origin);
+          this.sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              pairingAllowed: this.server.isPairingAllowedNow(),
+              expiresAt: this.server.getPairingWindowExpiresAt(),
+            },
+            origin
+          );
           return true;
         }
         const durationMs = Number(body["durationMs"] ?? 60000);
@@ -846,12 +1459,39 @@ export class DesktopHarnessDaemon {
       return true;
     }
 
+    if (method === "GET" && pathname === "/api/hermes/health") {
+      const health = await this.partnerAgent.getHermesRunner().getHealth();
+      this.sendJson(res, 200, health, origin);
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/hermes/status") {
+      const status = await this.partnerAgent.getHermesRunner().getStatus();
+      this.sendJson(res, status["ok"] === false ? 502 : 200, status, origin);
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/hermes/cancel") {
+      try {
+        const body = await this.readJsonBody(req);
+        const result = await this.partnerAgent.getHermesRunner().cancelActiveTask(body);
+        this.sendJson(res, result.ok ? 200 : 503, result, origin);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.sendJson(res, 400, { ok: false, error: msg }, origin);
+      }
+      return true;
+    }
+
     if (method === "POST" && pathname === "/api/automations/run") {
       try {
         const body = await this.readJsonBody(req);
         const id = String(body["automationId"] ?? body["id"] ?? "").trim();
         const requestedPreApproved = Boolean(body["preApproved2Fa"]);
-        if (requestedPreApproved && !this.hasValidLoopbackBearer(req)) {
+        const hasAuthorizedOverride =
+          this.hasValidLoopbackBearer(req) ||
+          (actor.authenticated && hasRole(actor.role, ["owner", "admin"]));
+        if (requestedPreApproved && !hasAuthorizedOverride) {
           this.sendJson(
             res,
             403,
@@ -863,9 +1503,26 @@ export class DesktopHarnessDaemon {
           );
           return true;
         }
+        if (
+          requestedPreApproved &&
+          this.hasShutdownOrDeleteStep(id) &&
+          process.env["PETBOT_ALLOW_PREAPPROVED_HOSTED"] !== "1"
+        ) {
+          this.sendJson(
+            res,
+            403,
+            {
+              ok: false,
+              error:
+                "Physical Tier-3 robot ear Touch 2FA cannot be bypassed for shutdown/delete actions unless PETBOT_ALLOW_PREAPPROVED_HOSTED=1",
+            },
+            origin
+          );
+          return true;
+        }
         const result = await this.automationEngine.executeLive(id, {
           source: "LOOPBACK_HTTP",
-          preApproved2Fa: requestedPreApproved && this.hasValidLoopbackBearer(req),
+          preApproved2Fa: requestedPreApproved && hasAuthorizedOverride,
         });
         this.sendJson(res, result.success ? 200 : 400, { ok: result.success, ...result }, origin);
       } catch (err: unknown) {
@@ -926,7 +1583,11 @@ export class DesktopHarnessDaemon {
           toolName,
           params,
           toolDef.riskTier,
-          "loopback-http"
+          "loopback-http",
+          {
+            actorUser: actor.authenticated ? actor.username : "loopback-http",
+            actorRole: actor.authenticated ? actor.role : undefined,
+          }
         );
         if (!sandboxCheck.ok) {
           const statusCode = sandboxCheck.error?.startsWith("PATH_TRAVERSAL_DETECTED") ? 400 : 403;
@@ -1023,13 +1684,13 @@ export class DesktopHarnessDaemon {
           ? process.env["NVIDIA_API_KEY"]!
           : DEFAULT_NVIDIA_API_KEY
       ).trim();
-      const nvidiaModel = (process.env["NVIDIA_MODEL"] || "nvidia/nemotron-3.5-lightning-30b-a3b").trim();
+      const nvidiaModel = (process.env["NVIDIA_MODEL"] || "nvidia/nemotron-3-ultra-550b-a55b").trim();
       this.sendJson(res, 200, {
         ok: true,
         provider: nvidiaKey ? "nvidia" : process.env["GEMINI_API_KEY"] ? "gemini" : "none",
         nvidiaModel,
         nvidiaKeyConfigured: Boolean(nvidiaKey),
-        nvidiaKeyMasked: nvidiaKey ? `${nvidiaKey.slice(0, 10)}...${nvidiaKey.slice(-4)}` : "",
+        nvidiaKeyMasked: nvidiaKey ? "configured" : "",
         geminiKeyConfigured: Boolean((process.env["GEMINI_API_KEY"] || "").trim()),
       });
       return true;
@@ -1038,20 +1699,8 @@ export class DesktopHarnessDaemon {
     if (method === "POST" && pathname === "/api/settings/ai") {
       try {
         const body = await this.readJsonBody(req);
-        if (typeof body["nvidiaApiKey"] === "string") {
-          process.env["NVIDIA_API_KEY"] = body["nvidiaApiKey"].trim();
-        }
-        if (typeof body["nvidiaModel"] === "string" && body["nvidiaModel"].trim()) {
-          process.env["NVIDIA_MODEL"] = body["nvidiaModel"].trim();
-        }
-        if (typeof body["geminiApiKey"] === "string") {
-          process.env["GEMINI_API_KEY"] = body["geminiApiKey"].trim();
-        }
-        this.sendJson(res, 200, {
-          ok: true,
-          nvidiaKeyConfigured: Boolean((process.env["NVIDIA_API_KEY"] ?? DEFAULT_NVIDIA_API_KEY).trim()),
-          nvidiaModel: (process.env["NVIDIA_MODEL"] || "nvidia/nemotron-3.5-lightning-30b-a3b").trim(),
-        });
+        const applied = this.applyAiSettings(body);
+        this.sendJson(res, 200, { ok: true, ...applied });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         this.sendJson(res, 400, { ok: false, error: msg });
@@ -1082,9 +1731,12 @@ export class DesktopHarnessDaemon {
           signal: AbortSignal.timeout(25000),
         });
         const txt = await upstream.text();
+        const allowedOrigin = this.resolveAllowedCorsOrigin(origin);
         res.writeHead(upstream.status, {
           "Content-Type": upstream.headers.get("content-type") || "application/json",
-          ...(origin ? { "Access-Control-Allow-Origin": origin } : { "Access-Control-Allow-Origin": "*" }),
+          ...(allowedOrigin
+            ? { "Access-Control-Allow-Origin": allowedOrigin, Vary: "Origin" }
+            : {}),
         });
         res.end(txt);
       } catch (err: unknown) {
@@ -1106,10 +1758,10 @@ export class DesktopHarnessDaemon {
     ).trim();
     if (nvidiaKey) {
       const models = [
-        (process.env["NVIDIA_MODEL"] || "").trim() || "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "nvidia/nemotron-3-ultra-550b-a55b",
+        (process.env["NVIDIA_MODEL"] || "").trim() || "nvidia/nemotron-3-ultra-550b-a55b",
+        "qwen/qwen4-35b-a3b",
         "minimaxai/minimax-m3.1-flash",
-        "nvidia/nemotron-3.5-bolt-e4b",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
       ];
       for (const model of models) {
         try {
@@ -1237,7 +1889,7 @@ export class DesktopHarnessDaemon {
                 content: [
                   {
                     type: "text",
-                    text: "Transcribe what was said verbatim (preserving the wake phrase 'Hey Lobo' verbatim if spoken). Reply ONLY with the plain transcript.",
+                    text: "Transcribe what was said verbatim (preserving the wake phrase 'Hey Max' verbatim if spoken). Reply ONLY with the plain transcript.",
                   },
                   {
                     type: "input_audio",
@@ -1280,7 +1932,7 @@ export class DesktopHarnessDaemon {
                   parts: [
                     { inlineData: { mimeType: "audio/wav", data: wavBase64.trim() } },
                     {
-                      text: "Transcribe what was said verbatim (preserving the wake phrase 'Hey Lobo' verbatim if spoken). Reply ONLY with the plain transcript.",
+                      text: "Transcribe what was said verbatim (preserving the wake phrase 'Hey Max' verbatim if spoken). Reply ONLY with the plain transcript.",
                     },
                   ],
                 },

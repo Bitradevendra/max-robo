@@ -28,7 +28,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .tts_kokoro import normalize_kokoro_language, normalize_kokoro_voice
+from .auth_rbac import mask_secret
+from .tts_kokoro import normalize_kokoro_language, normalize_kokoro_voice, resolve_language_with_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -56,13 +57,13 @@ ZAI_FREE_MODEL_LABELS: dict[str, str] = {
 }
 
 NVIDIA_MODELS = [
-    "nvidia/nemotron-3.5-lightning-30b-a3b",
     "nvidia/nemotron-3-ultra-550b-a55b",
+    "qwen/qwen4-35b-a3b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "minimaxai/minimax-m3.1-flash",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
     "nvidia/nemotron-3.5-bolt-e4b",
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "mistralai/mistral-large-4-1t-a52b",
 ]
 
 ZAI_MODELS = [
@@ -145,6 +146,8 @@ PROVIDER_BASE_URLS: dict[str, str] = {
     "zai": "https://api.z.ai/api/paas/v4/",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
     "openrouter": "https://openrouter.ai/api/v1",
+    "openai": "https://api.openai.com/v1",
+    "ollama": "http://127.0.0.1:11434/v1",
 }
 
 _PROVIDER_HOST_MARKERS: dict[str, tuple[str, ...]] = {
@@ -185,17 +188,30 @@ def strip_reasoning_content(text: str) -> str:
 
 
 def resolve_provider_base_url(provider_id: str, candidate_url: str | None = None) -> str:
-    """Return canonical provider URL and reject stale URLs owned by another provider."""
+    """Return canonical provider URL and reject arbitrary URLs that could exfiltrate API keys."""
     pid = (provider_id or "openrouter").strip().lower()
     canonical = PROVIDER_BASE_URLS.get(pid, "https://api.openai.com/v1")
     clean = (candidate_url or "").strip()
     if not clean:
         return canonical
-    low = clean.lower()
-    for owner, markers in _PROVIDER_HOST_MARKERS.items():
-        if owner != pid and any(m in low for m in markers):
-            return canonical
-    return clean
+    # Only allow custom loopback URLs for local Ollama; pin cloud providers to canonical HTTPS hosts.
+    if pid == "ollama":
+        low = clean.lower()
+        if low.startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:")):
+            return clean
+        return canonical
+    if pid in PROVIDER_BASE_URLS:
+        from urllib.parse import urlparse
+        try:
+            parsed = urlparse(clean)
+            host = (parsed.hostname or "").lower()
+            allowed_markers = _PROVIDER_HOST_MARKERS.get(pid, ())
+            if parsed.scheme == "https" and any(host == m or host.endswith("." + m) for m in allowed_markers):
+                return clean
+        except Exception:
+            pass
+        return canonical
+    return canonical
 
 
 def resolve_provider_api_key(provider_id: str, env_values: dict[str, str]) -> str:
@@ -232,7 +248,7 @@ class ProviderManager:
             "name": "NVIDIA API (Free Developer)",
             "base_url": "https://integrate.api.nvidia.com/v1",
             "env_key": "NVIDIA_API_KEY",
-            "default_model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "default_model": "nvidia/nemotron-3-ultra-550b-a55b",
             "models": NVIDIA_MODELS,
             "model_options": format_model_options("nvidia", NVIDIA_MODELS),
             "max_temperature": 1.0,
@@ -321,6 +337,9 @@ class ProviderManager:
                 "RESPONSE_LANGUAGE",
                 "TTS_ENGINE",
                 "TTS_VOICE",
+                "REMINDER_INTERVAL_MIN",
+                "BREAK_REMINDERS_ENABLED",
+                "NOTIFICATION_SUMMARY_ENABLED",
             ):
                 if k in os.environ:
                     env_map[k] = os.environ[k]
@@ -354,17 +373,36 @@ class ProviderManager:
         gem_key = resolve_provider_api_key("gemini", env_map)
         or_key = resolve_provider_api_key("openrouter", env_map)
 
-        lang = normalize_kokoro_language(env_map.get("RESPONSE_LANGUAGE") or "en-us")
+        raw_lang = env_map.get("RESPONSE_LANGUAGE") or "en-us"
+        lang_info = resolve_language_with_fallback(raw_lang)
+        lang = str(lang_info["kokoro_language"])
         voice = normalize_kokoro_voice(env_map.get("TTS_VOICE") or env_map.get("KOKORO_VOICE"), lang)
+
+        def _parse_bool_val(raw_val: str | None, default: bool) -> bool:
+            if raw_val is None or raw_val.strip() == "":
+                return default
+            return raw_val.strip().lower() in {"1", "true", "yes", "on"}
+
+        try:
+            reminder_interval_min = max(1, min(1440, int(env_map.get("REMINDER_INTERVAL_MIN") or 30)))
+        except (ValueError, TypeError):
+            reminder_interval_min = 30
+        break_reminders_enabled = _parse_bool_val(env_map.get("BREAK_REMINDERS_ENABLED"), True)
+        notification_summary_enabled = _parse_bool_val(env_map.get("NOTIFICATION_SUMMARY_ENABLED"), True)
 
         config: dict[str, Any] = {
             "provider": provider,
             "model": model,
             "api_key": api_key,
             "base_url": base_url,
-            "response_language": lang,
+            "response_language": lang_info["requested"] if lang_info["requires_fallback"] else lang,
             "tts_engine": "kokoro",
             "tts_voice": voice,
+            "tts_fallback_required": bool(lang_info["requires_fallback"]),
+            "tts_fallback_note": str(lang_info["note"] or ""),
+            "reminderIntervalMin": reminder_interval_min,
+            "breakRemindersEnabled": break_reminders_enabled,
+            "notificationSummaryEnabled": notification_summary_enabled,
             "provider_keys": {
                 "nvidia": bool(nv_key),
                 "zai": bool(zai_key),
@@ -387,6 +425,41 @@ class ProviderManager:
         if or_key:
             config["OPENROUTER_API_KEY"] = or_key
         return config
+
+    def public_config(self, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return settings safe for HTTP clients: NEVER exposes raw API keys."""
+        raw = cfg if cfg is not None else self.read_current_config()
+        raw_api_keys = raw.get("api_keys") or {}
+        active_key = str(raw.get("api_key") or "")
+        masked_keys: dict[str, str] = {}
+        key_status: dict[str, dict[str, Any]] = {}
+        provider_keys: dict[str, bool] = {}
+        for prov in ("nvidia", "zai", "gemini", "openrouter"):
+            val = str(raw_api_keys.get(prov) or "")
+            configured = bool(val)
+            masked = mask_secret(val)
+            provider_keys[prov] = configured
+            masked_keys[prov] = masked
+            key_status[prov] = {"configured": configured, "masked": masked}
+        return {
+            "provider": raw.get("provider", "nvidia"),
+            "model": raw.get("model", ""),
+            "base_url": raw.get("base_url", ""),
+            "configured": bool(active_key),
+            "api_key_configured": bool(active_key),
+            "api_key": mask_secret(active_key),
+            "response_language": raw.get("response_language", "en-us"),
+            "tts_engine": raw.get("tts_engine", "kokoro"),
+            "tts_voice": raw.get("tts_voice", "af_heart"),
+            "tts_fallback_required": bool(raw.get("tts_fallback_required", False)),
+            "tts_fallback_note": str(raw.get("tts_fallback_note") or ""),
+            "reminderIntervalMin": int(raw.get("reminderIntervalMin", 30)),
+            "breakRemindersEnabled": bool(raw.get("breakRemindersEnabled", True)),
+            "notificationSummaryEnabled": bool(raw.get("notificationSummaryEnabled", True)),
+            "provider_keys": provider_keys,
+            "api_keys": masked_keys,
+            "api_key_status": key_status,
+        }
 
     def persist_config(self, updates: dict[str, str]) -> None:
         """Atomically update .env AND os.environ with new key-value pairs."""
@@ -432,9 +505,17 @@ class ProviderManager:
         if "model" in data and str(data["model"]).strip():
             raw_model = str(data["model"]).strip()
             clean_model = re.sub(r"\s+\((?:Free|Free Vision|Paid)\)$", "", raw_model, flags=re.IGNORECASE).strip()
+            if not is_model_permitted(clean_model):
+                raise ValueError(f"Model '{clean_model}' is retired/prohibited by policy.")
             updates["LLM_MODEL"] = clean_model
         elif "provider" in data and provider != current["provider"]:
             updates["LLM_MODEL"] = prov_meta.get("default_model", "")
+
+        # Ignore masked placeholder sent back by UI
+        if "api_key" in data:
+            provided_key_raw = str(data["api_key"] or "").strip()
+            if provided_key_raw.startswith("****"):
+                data = {k: v for k, v in data.items() if k != "api_key"}
 
         # Resolve API key strictly for the target provider
         key_env_name = PROVIDER_KEY_ENV.get(provider, f"{provider.upper()}_API_KEY")
@@ -459,18 +540,37 @@ class ProviderManager:
             )
 
         if "response_language" in data:
-            norm_lang = normalize_kokoro_language(str(data["response_language"]))
-            updates["RESPONSE_LANGUAGE"] = norm_lang
+            lang_info = resolve_language_with_fallback(str(data["response_language"]))
+            stored_lang = str(lang_info["requested"]) if lang_info["requires_fallback"] else str(lang_info["kokoro_language"])
+            updates["RESPONSE_LANGUAGE"] = stored_lang
             norm_voice = normalize_kokoro_voice(
-                str(data.get("tts_voice") or current.get("tts_voice") or ""), norm_lang
+                str(data.get("tts_voice") or current.get("tts_voice") or ""), str(lang_info["kokoro_language"])
             )
             updates["TTS_VOICE"] = norm_voice
             updates["KOKORO_VOICE"] = norm_voice
         elif "tts_voice" in data:
             cur_lang = updates.get("RESPONSE_LANGUAGE") or current["response_language"]
-            norm_voice = normalize_kokoro_voice(str(data["tts_voice"]), cur_lang)
+            norm_voice = normalize_kokoro_voice(str(data["tts_voice"]), normalize_kokoro_language(cur_lang))
             updates["TTS_VOICE"] = norm_voice
             updates["KOKORO_VOICE"] = norm_voice
+
+        if "reminderIntervalMin" in data or "reminder_interval_min" in data:
+            raw_interval = data.get("reminderIntervalMin", data.get("reminder_interval_min"))
+            try:
+                interval_val = max(1, min(1440, int(raw_interval)))
+            except (ValueError, TypeError) as exc:
+                raise ValueError("reminderIntervalMin must be an integer between 1 and 1440") from exc
+            updates["REMINDER_INTERVAL_MIN"] = str(interval_val)
+
+        if "breakRemindersEnabled" in data or "break_reminders_enabled" in data:
+            raw_break = data.get("breakRemindersEnabled", data.get("break_reminders_enabled"))
+            b_val = raw_break.strip().lower() in {"1", "true", "yes", "on"} if isinstance(raw_break, str) else bool(raw_break)
+            updates["BREAK_REMINDERS_ENABLED"] = "true" if b_val else "false"
+
+        if "notificationSummaryEnabled" in data or "notification_summary_enabled" in data:
+            raw_notif = data.get("notificationSummaryEnabled", data.get("notification_summary_enabled"))
+            n_val = raw_notif.strip().lower() in {"1", "true", "yes", "on"} if isinstance(raw_notif, str) else bool(raw_notif)
+            updates["NOTIFICATION_SUMMARY_ENABLED"] = "true" if n_val else "false"
 
         if "tts_engine" in data or updates:
             updates.setdefault("TTS_ENGINE", "kokoro")

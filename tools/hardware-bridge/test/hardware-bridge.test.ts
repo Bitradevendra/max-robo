@@ -15,6 +15,7 @@ import {
   HardwareVerifier,
   type DiagnosticResult,
 } from "../src/hardware-verifier.js";
+import { FrameType, encodeFrame } from "@petbot/protocol";
 import {
   getOrCreatePairingKeys,
   detectLocalHostIp,
@@ -211,6 +212,34 @@ describe("Hardware Bridge Suite: ESP32-S3 Physical Circuit Integration", () => {
         tft_cs: 10,
         touch: 1,
       });
+    });
+
+    it("reports honest widget-frame ACK without claiming physically measured 60 FPS", async () => {
+      const verifier = new HardwareVerifier({
+        robotHost: "127.0.0.1",
+        robotPort: 8443,
+        sharedHmacSecretHex: "00".repeat(32),
+        interactiveTouch: false,
+      });
+
+      const listeners: Array<(buf: Buffer) => void> = [];
+      const fakeWs = {
+        on: (_evt: string, fn: (buf: Buffer) => void) => listeners.push(fn),
+        off: (_evt: string, fn: (buf: Buffer) => void) => {
+          const idx = listeners.indexOf(fn);
+          if (idx >= 0) listeners.splice(idx, 1);
+        },
+        send: () => {
+          const ack = encodeFrame(FrameType.HEARTBEAT_PONG, new Uint8Array(), 202);
+          for (const fn of [...listeners]) fn(Buffer.from(ack));
+        },
+      } as any;
+
+      const res = await verifier.verifyWidgetDeployment(fakeWs);
+      expect(res.passed).toBe(true);
+      expect(res.details.toLowerCase()).not.toContain("60fps");
+      expect(res.details.toLowerCase()).not.toContain("60 fps");
+      expect(res.details.toLowerCase()).toContain("ack");
     });
   });
 });

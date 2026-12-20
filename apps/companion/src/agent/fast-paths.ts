@@ -1066,13 +1066,12 @@ export async function executeT1FastPath(
         verifiedBy: verifyOutcome.method,
       };
     }
-    executedActions.push(`whatsapp_sent:${recipient}`);
+    executedActions.push("whatsapp_send_unverified");
     return {
-      status: "DONE",
-      spokenReply: `Sent your WhatsApp message to ${recipient}.`,
+      status: apiKey.trim() ? "ESCALATE" : "FAILED",
+      spokenReply: "I tapped Send in WhatsApp, but could not verify the message was sent.",
       executedActions,
       llmCalls,
-      verifiedBy: "whatsapp_send_tap",
     };
   }
 

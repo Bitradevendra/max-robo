@@ -724,7 +724,15 @@ void SdVaultEngine::handleVaultChunk(const PetBotFrameHeader& header, const uint
             newEntry.timestamp = static_cast<uint32_t>(millis() / 1000);
             newEntry.hasThumbnail = m_transfer.hasPreviewThumb;
 
-            handleVaultDelete(newEntry.fileId, newEntry.filename);
+            // Replace existing catalog entry without deleting the newly renamed file on disk
+            for (auto it = m_files.begin(); it != m_files.end();) {
+                if (std::strcmp(it->fileId, newEntry.fileId) == 0 ||
+                    std::strcmp(it->filename, newEntry.filename) == 0) {
+                    it = m_files.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             m_files.push_back(newEntry);
             saveIndex();
 

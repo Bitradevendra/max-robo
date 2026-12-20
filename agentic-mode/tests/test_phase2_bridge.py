@@ -254,7 +254,10 @@ def test_voice_trigger_single_flight_and_2fa_from_dynamic_island():
                 assert tts_calls == ["Done, I listed your folder."]
                 assert bus.state == "IDLE"
 
-            # Verify Dynamic Island 2FA Approve/Deny over BrainClient resolves ConsentGate
+            # Verify unsigned UI approval is rejected when shared_secret is configured,
+            # while hardware-signed ear approval resolves ConsentGate.
+            from brain.pb_protocol import compute_touch_2fa_hmac
+
             auth_task = asyncio.create_task(
                 gate.authorize_async("terminal", {"command": "rm /tmp/island_test.txt"})
             )
@@ -263,8 +266,24 @@ def test_voice_trigger_single_flight_and_2fa_from_dynamic_island():
                     break
                 await asyncio.sleep(0.03)
             assert challenges
-            cid = challenges[-1]["challengeId"]
+            ch = challenges[-1]
+            cid = ch["challengeId"]
             assert connector.send_2fa_decision(cid, "APPROVED_RIGHT_TOUCH") is True
+            await asyncio.sleep(0.08)
+            assert not auth_task.done()
+
+            ts_ms = int(time.time() * 1000)
+            sig = compute_touch_2fa_hmac(
+                secret, cid, ch["nonce"], "APPROVED_RIGHT_TOUCH", ts_ms
+            )
+            ok, _ = gate.submit_touch_response(
+                cid,
+                "APPROVED_RIGHT_TOUCH",
+                touch_timestamp_ms=ts_ms,
+                signature_hex=sig,
+                source="esp32_pb",
+            )
+            assert ok is True
             res = await auth_task
             assert res.approved is True
             assert res.decision == "APPROVED_RIGHT_TOUCH"

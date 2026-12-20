@@ -87,6 +87,63 @@ export interface CapabilitySandboxOptions {
   server?: HarnessServer;
   logger?: pino.Logger;
   approvedWorkflows?: string[];
+  strictPhase2Policy?: boolean;
+}
+
+export interface ActionActorContext {
+  actorUser?: string | undefined;
+  actorRole?: "owner" | "admin" | "user" | "guest" | undefined;
+}
+
+/**
+ * Explicit Phase-2 five-action strict allowlist for ordinary / non-admin channels.
+ */
+export const PHASE2_ALLOWED_ACTIONS = new Set<string>([
+  // 1. open_app
+  "open_app",
+  "launch_app",
+  "launchWhitelistedApp",
+  "os_app_control",
+  // 2. timer
+  "timer",
+  "set_timer",
+  "start_timer",
+  "pomodoro_start",
+  "os_timer",
+  // 3. reminder
+  "reminder",
+  "set_reminder",
+  "show_notification",
+  "showDesktopNotification",
+  "os_notification",
+  "os_reminder",
+  // 4. music
+  "music",
+  "media_control",
+  "mediaControl",
+  "media_play_pause",
+  "media_next",
+  "media_prev",
+  "set_volume",
+  "setSystemVolume",
+  "toggle_system_mute",
+  "toggleSystemMute",
+  "os_media_control",
+  "os_set_volume",
+  // 5. lock_screen
+  "lock_screen",
+  "lock_workstation",
+  "lockWorkstation",
+  "os_lock_screen",
+]);
+
+export function isShutdownOrDeleteAction(actionId: string): boolean {
+  const normalized = actionId.trim();
+  if (!normalized) return false;
+  if (/emptytrash|deletetemp/i.test(normalized)) return true;
+  return /(?:^|[_:-])(?:shutdown|reboot|poweroff|delete|erase|empty[_-]?trash|rm|unlink)(?:$|[_:-])/i.test(
+    normalized
+  );
 }
 
 /**
@@ -117,12 +174,14 @@ export class CapabilitySandbox extends EventEmitter {
   private readonly capabilities = new Map<string, CapabilityDefinition>();
   private readonly approvedWorkflows = new Set<string>();
   private readonly activeTasks = new Map<string, ActiveTaskRecord>();
+  private readonly explicitStrictPhase2Policy?: boolean | undefined;
 
   constructor(options: CapabilitySandboxOptions) {
     super();
     this.osAdapter = options.osAdapter;
     this.auditLogger = options.auditLogger ?? new AuditLogger({ disabled: false });
     this.server = options.server ?? null;
+    this.explicitStrictPhase2Policy = options.strictPhase2Policy;
 
     this.logger =
       options.logger ??
@@ -279,26 +338,76 @@ export class CapabilitySandbox extends EventEmitter {
     return result;
   }
 
+  public isStrictPhase2PolicyEnabled(): boolean {
+    if (this.explicitStrictPhase2Policy !== undefined) {
+      return this.explicitStrictPhase2Policy;
+    }
+    return process.env["PETBOT_STRICT_PHASE2_POLICY"] === "1";
+  }
+
+  public isPhase2PolicyRestrictedForActor(actorRole?: ActionActorContext["actorRole"]): boolean {
+    if (this.isStrictPhase2PolicyEnabled()) {
+      return true;
+    }
+    return actorRole !== undefined && actorRole !== "owner" && actorRole !== "admin";
+  }
+
   /**
-   * Validates path safety and Tier-3 Touch 2FA for HeadlessPartnerToolBus calls.
+   * Validates path safety, Phase-2 five-action strict policy, and Tier-3 Touch 2FA for HeadlessPartnerToolBus calls.
    */
   public async validateToolCall(
     toolName: string,
     params: Record<string, any> | undefined,
     riskTier: RiskTier,
     callerDeviceId: string,
-    options?: { skipTouch2Fa?: boolean; timeoutMs?: number; callId?: string }
+    options?: {
+      skipTouch2Fa?: boolean;
+      timeoutMs?: number;
+      callId?: string;
+      actorUser?: string | undefined;
+      actorRole?: ActionActorContext["actorRole"];
+    }
   ): Promise<{ ok: boolean; error?: string; riskTier: RiskTier; callId: string }> {
     const callId =
       options?.callId ?? `tool_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const isDestructive = isShutdownOrDeleteAction(toolName);
+    const effectiveTier = isDestructive ? RiskTier.TIER_3_2FA_REQUIRED : riskTier;
+    const actorMeta = {
+      ...(options?.actorUser !== undefined ? { actorUser: options.actorUser } : {}),
+      ...(options?.actorRole !== undefined ? { actorRole: options.actorRole } : {}),
+    };
+
+    if (
+      this.isPhase2PolicyRestrictedForActor(options?.actorRole) &&
+      !PHASE2_ALLOWED_ACTIONS.has(toolName) &&
+      !isDestructive
+    ) {
+      this.auditLogger.log({
+        id: callId,
+        sourceDeviceId: callerDeviceId,
+        ...actorMeta,
+        actionId: toolName,
+        riskTier: effectiveTier,
+        status: "BLOCKED_UNAUTHORIZED",
+        humanSummary: `Blocked by strict Phase-2 five-action policy: '${toolName}'`,
+        details: { policy: "PHASE2_FIVE_ACTION", toolName },
+      });
+      return {
+        ok: false,
+        error: "PHASE2_POLICY_ACTION_DENIED",
+        riskTier: effectiveTier,
+        callId,
+      };
+    }
 
     const pathViolation = this.detectPathViolations(params);
     if (pathViolation) {
       this.auditLogger.log({
         id: callId,
         sourceDeviceId: callerDeviceId,
+        ...actorMeta,
         actionId: toolName,
-        riskTier,
+        riskTier: effectiveTier,
         status: "BLOCKED_UNAUTHORIZED",
         humanSummary: `Blocked path security violation in tool '${toolName}': ${pathViolation}`,
         details: { violation: pathViolation, params },
@@ -306,18 +415,22 @@ export class CapabilitySandbox extends EventEmitter {
       return {
         ok: false,
         error: `PATH_TRAVERSAL_DETECTED: ${pathViolation}`,
-        riskTier,
+        riskTier: effectiveTier,
         callId,
       };
     }
 
-    if (riskTier === RiskTier.TIER_3_2FA_REQUIRED && !options?.skipTouch2Fa) {
+    const forceEar2Fa =
+      effectiveTier === RiskTier.TIER_3_2FA_REQUIRED &&
+      (!options?.skipTouch2Fa || (isDestructive && this.isPhase2PolicyRestrictedForActor(options?.actorRole)));
+    if (forceEar2Fa) {
       const humanPrompt = `Approve high-privilege tool '${toolName}'`;
       this.auditLogger.log({
         id: callId,
         sourceDeviceId: callerDeviceId,
+        ...actorMeta,
         actionId: toolName,
-        riskTier,
+        riskTier: effectiveTier,
         status: "AWAITING_ROBOT_2FA",
         humanSummary: `Awaiting Robot Touch 2FA for tool: ${toolName}`,
         details: { toolName, callerDeviceId },
@@ -325,12 +438,13 @@ export class CapabilitySandbox extends EventEmitter {
 
       if (!this.server) {
         this.auditLogger.updateStatus(callId, "DENIED_BY_TOUCH", {
+          ...actorMeta,
           humanSummary: `Blocked ${toolName}: No active WebSocket server to request 2FA`,
         });
         return {
           ok: false,
           error: "HARDWARE_2FA_DENIED",
-          riskTier,
+          riskTier: effectiveTier,
           callId,
         };
       }
@@ -343,22 +457,24 @@ export class CapabilitySandbox extends EventEmitter {
       );
       if (!isApproved) {
         this.auditLogger.updateStatus(callId, "DENIED_BY_TOUCH", {
+          ...actorMeta,
           humanSummary: `Blocked ${toolName}: Denied on Robot Touch Sensor or timed out`,
         });
         return {
           ok: false,
           error: "HARDWARE_2FA_DENIED",
-          riskTier,
+          riskTier: effectiveTier,
           callId,
         };
       }
 
       this.auditLogger.updateStatus(callId, "APPROVED_BY_TOUCH", {
+        ...actorMeta,
         humanSummary: `Approved tool ${toolName} via Robot Physical Touch`,
       });
     }
 
-    return { ok: true, riskTier, callId };
+    return { ok: true, riskTier: effectiveTier, callId };
   }
 
   /**
@@ -366,10 +482,15 @@ export class CapabilitySandbox extends EventEmitter {
    */
   public async executeSandboxedAction(
     request: HarnessRpcRequest,
-    callerDeviceId: string
+    callerDeviceId: string,
+    actorContext?: ActionActorContext
   ): Promise<HarnessRpcResponse> {
     const startTime = Date.now();
     const actionId = request.actionId ?? request.method;
+    const actorMeta = {
+      ...(actorContext?.actorUser !== undefined ? { actorUser: actorContext.actorUser } : {}),
+      ...(actorContext?.actorRole !== undefined ? { actorRole: actorContext.actorRole } : {}),
+    };
 
     if (!actionId) {
       const res: HarnessRpcResponse = {
@@ -381,12 +502,34 @@ export class CapabilitySandbox extends EventEmitter {
       return res;
     }
 
+    const isDestructive = isShutdownOrDeleteAction(actionId);
+    const phase2Restricted = this.isPhase2PolicyRestrictedForActor(actorContext?.actorRole);
+    if (phase2Restricted && !PHASE2_ALLOWED_ACTIONS.has(actionId) && !isDestructive) {
+      this.auditLogger.log({
+        id: request.callId,
+        sourceDeviceId: callerDeviceId,
+        ...actorMeta,
+        actionId,
+        riskTier: this.capabilities.get(actionId)?.minimumTier ?? RiskTier.TIER_2_WORKFLOW,
+        status: "BLOCKED_UNAUTHORIZED",
+        humanSummary: `Blocked by strict Phase-2 five-action policy: '${actionId}'`,
+        details: { policy: "PHASE2_FIVE_ACTION", actionId },
+      });
+      return {
+        callId: request.callId,
+        ok: false,
+        success: false,
+        error: "PHASE2_POLICY_ACTION_DENIED",
+      };
+    }
+
     // 1. Canonical RiskTier Lookup (Prevent Client Downgrade)
     const canonicalDef = this.capabilities.get(actionId);
     if (!canonicalDef) {
       this.auditLogger.log({
         id: request.callId,
         sourceDeviceId: callerDeviceId,
+        ...actorMeta,
         actionId,
         riskTier: RiskTier.TIER_3_2FA_REQUIRED,
         status: "BLOCKED_UNAUTHORIZED",
@@ -404,7 +547,10 @@ export class CapabilitySandbox extends EventEmitter {
 
     // Enforce minimum RiskTier: client CANNOT downgrade below canonical minimum
     const clientRequestedTier = request.riskTier ?? canonicalDef.minimumTier;
-    const effectiveRiskTier = Math.max(canonicalDef.minimumTier, clientRequestedTier) as RiskTier;
+    const minRequiredTier = isDestructive
+      ? Math.max(canonicalDef.minimumTier, RiskTier.TIER_3_2FA_REQUIRED)
+      : canonicalDef.minimumTier;
+    const effectiveRiskTier = Math.max(minRequiredTier, clientRequestedTier) as RiskTier;
 
     // 2. Validate Path Traversal Guards
     const pathViolation = this.detectPathViolations(request.params);
@@ -412,6 +558,7 @@ export class CapabilitySandbox extends EventEmitter {
       this.auditLogger.log({
         id: request.callId,
         sourceDeviceId: callerDeviceId,
+        ...actorMeta,
         actionId,
         riskTier: effectiveRiskTier,
         status: "BLOCKED_UNAUTHORIZED",
@@ -434,6 +581,7 @@ export class CapabilitySandbox extends EventEmitter {
         this.auditLogger.log({
           id: request.callId,
           sourceDeviceId: callerDeviceId,
+          ...actorMeta,
           actionId,
           riskTier: effectiveRiskTier,
           status: "BLOCKED_UNAUTHORIZED",
@@ -460,6 +608,7 @@ export class CapabilitySandbox extends EventEmitter {
       this.auditLogger.log({
         id: request.callId,
         sourceDeviceId: callerDeviceId,
+        ...actorMeta,
         actionId,
         riskTier: effectiveRiskTier,
         status: "AWAITING_ROBOT_2FA",
@@ -469,6 +618,7 @@ export class CapabilitySandbox extends EventEmitter {
 
       if (!this.server) {
         this.auditLogger.updateStatus(request.callId, "DENIED_BY_TOUCH", {
+          ...actorMeta,
           humanSummary: `Blocked ${actionId}: No active WebSocket server to request 2FA`,
         });
         return {
@@ -489,6 +639,7 @@ export class CapabilitySandbox extends EventEmitter {
 
       if (!isApproved) {
         this.auditLogger.updateStatus(request.callId, "DENIED_BY_TOUCH", {
+          ...actorMeta,
           humanSummary: `Blocked ${actionId}: Denied on Robot Touch Sensor or timed out`,
         });
         return {
@@ -501,6 +652,7 @@ export class CapabilitySandbox extends EventEmitter {
       }
 
       this.auditLogger.updateStatus(request.callId, "APPROVED_BY_TOUCH", {
+        ...actorMeta,
         humanSummary: `Approved ${actionId} via Robot Physical Touch`,
       });
     }
@@ -521,6 +673,7 @@ export class CapabilitySandbox extends EventEmitter {
       this.auditLogger.log({
         id: request.callId,
         sourceDeviceId: callerDeviceId,
+        ...actorMeta,
         actionId,
         riskTier: effectiveRiskTier,
         status: "EXECUTING",
@@ -529,6 +682,7 @@ export class CapabilitySandbox extends EventEmitter {
       });
     } else {
       this.auditLogger.updateStatus(request.callId, "EXECUTING", {
+        ...actorMeta,
         humanSummary: humanPrompt,
       });
     }

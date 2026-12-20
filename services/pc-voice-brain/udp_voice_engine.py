@@ -9,10 +9,12 @@ UDP port 8446 ('LBST'), and streams offline Kokoro TTS ('LBDL') back to ESP32.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import json
 import logging
 import os
+import queue
 import re
 import socket
 import struct
@@ -39,17 +41,101 @@ FLAG_LOCAL_VAD = 0x2000
 SAMPLE_COUNT_MASK = 0x0FFF
 
 # Forgiving wake-word variants (covers accents, fast speech, and common Whisper phonetics)
-# Strictly locked to "Hey Lobo" and common Whisper phonetic spellings of "Hey Lobo"
+# Strictly locked to "Hey Max" and common Whisper phonetic spellings of "Hey Max"
 WAKE_VARIANTS: tuple[str, ...] = (
-    "hey lobo",
-    "hey low bow",
-    "hey lovo",
-    "hey logo",
-    "hey lo bo",
-    "hey love oh",
-    "hay lobo",
-    "a lobo",
-    "hey robo",
+    "hey max",
+    "hey maks",
+    "hey macs",
+    "hey macks",
+    "hey mack",
+    "hey mac",
+    "hey marx",
+    "hey mags",
+    "hey mag",
+    "hey magx",
+    "hey mex",
+    "hey meks",
+    "hey mecs",
+    "hey mecks",
+    "hey mux",
+    "hey mucks",
+    "hey maxx",
+    "hey maxs",
+    "hey makx",
+    "hey bex",
+    "hey becks",
+    "hey bax",
+    "hey baks",
+    "hey backs",
+    "hey match",
+    "hey mats",
+    "hey masks",
+    "hey marks",
+    "hey maps",
+    "hey mass",
+    "hey math",
+    "hay max",
+    "hei max",
+    "he max",
+    "ey max",
+    "hi max",
+    "heymax",
+    "haymax",
+    "haimax",
+    "a max",
+    "హే మాక్స్",
+    "హే మ్యాక్స్",
+    "హేయ్ మాక్స్",
+    "హే మార్క్స్",
+    "హేమక్స్",
+    "హై మాక్స్",
+    "హై మార్క్స్",
+    "ఈ మాక్స్",
+    "ఈ మార్క్స్",
+    "ఏ మాక్స్",
+    "हे మాక్స్",
+    "हे मैक्स",
+    "हय मैक्स",
+    "हे मॅक्स",
+    "हे माक्स",
+)
+
+# Standalone-only fuzzy patterns observed in real laptop/USB mic Whisper base.en logs
+# (kept anchored to avoid false triggers on normal mid-sentence phrases like "hey, back up").
+_STANDALONE_FUZZY_WAKE_RE = re.compile(
+    r"^(?:(?:oh|uh|um|ah)\s+)?(?:(?:here|hair)\s+(?:it\s+)?(?:max|maxx|backs|baks|bax|bex|macs|macks)|(?:hey|hay|hei|he)\s+back(?:s)?)$",
+    re.IGNORECASE,
+)
+_LONE_GREETING_WAKE_PREFIXES: frozenset[str] = frozenset({"hey", "hay", "hei", "he"})
+_WAKE_TAIL_TOKENS: frozenset[str] = frozenset(
+    {
+        "max",
+        "maxx",
+        "maxs",
+        "makx",
+        "maks",
+        "macs",
+        "macks",
+        "mac",
+        "mack",
+        "marx",
+        "mags",
+        "mag",
+        "magx",
+        "mex",
+        "meks",
+        "mecs",
+        "mecks",
+        "bex",
+        "becks",
+        "bax",
+        "baks",
+        "backs",
+        "match",
+        "mats",
+        "masks",
+        "marks",
+    }
 )
 
 STOP_COMMANDS: frozenset[str] = frozenset(
@@ -65,6 +151,10 @@ STOP_COMMANDS: frozenset[str] = frozenset(
         "nevermind",
         "pause",
         "hush",
+        "ఆపు",
+        "ఆగండి",
+        "ఆపేయి",
+        "ఆపివేయి",
     }
 )
 
@@ -74,17 +164,83 @@ _HALLUCINATIONS: frozenset[str] = frozenset(
         "you",
         "thank you",
         "thanks",
+        "so thank you",
         "thank you for watching",
         "thanks for watching",
         "subtitles by",
         "bye",
+        "goodbye",
+        "good bye",
+        "good bye for you",
+        "see you then",
+        "i love you",
         "okay",
+        "ok",
         "hmm",
         "uh",
         "um",
         "ah",
         "oh",
         "the",
+        "there",
+        "here",
+        "yeah",
+        "yep",
+        "well",
+        "right",
+        "sure",
+        "and now",
+        "im ready",
+        "i'm ready",
+    }
+)
+
+_HALLUCINATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsee you in the next video\b", re.IGNORECASE),
+    re.compile(r"\bin the next video\b", re.IGNORECASE),
+    re.compile(r"\b(?:don't\s+)?forget to subscribe\b", re.IGNORECASE),
+    re.compile(r"\bsubscribe to (?:our|my|the) channel\b", re.IGNORECASE),
+    re.compile(r"\bthanks?\s+for\s+watching\b", re.IGNORECASE),
+    re.compile(r"\bthank\s+you\s+for\s+watching\b", re.IGNORECASE),
+    re.compile(r"\btake a look at the next slide\b", re.IGNORECASE),
+    re.compile(r"\b(?:subtitles|captions)\s+by\b", re.IGNORECASE),
+    re.compile(r"\bgood\s*bye\s+for\s+you\b", re.IGNORECASE),
+    re.compile(r"\bhello\s*,?\s*i'?m\s+(?:max|lobo)\b", re.IGNORECASE),
+    re.compile(r"^(?:thank(?:s|\s+you)\s+(?:max|lobo)|my\s+pleasure(?:\s+to\s+be\s+here)?)$", re.IGNORECASE),
+    re.compile(r"^(?:good\s*(?:morning|night|evening|afternoon)\s*)+$", re.IGNORECASE),
+    re.compile(r"^(?:okay|ok|you|thank you|thanks|bye|um|uh|i'm max|im max)(?:\s+(?:okay|ok|you|thank you|thanks|bye|um|uh|i'm max|im max)){1,}$", re.IGNORECASE),
+    re.compile(r"^([a-z]{1,2})\1{2,}$", re.IGNORECASE),
+)
+
+_CONV_SINGLE_WORD_FILLERS: frozenset[str] = frozenset(
+    {
+        "there",
+        "here",
+        "yeah",
+        "yes",
+        "no",
+        "yep",
+        "nope",
+        "well",
+        "right",
+        "sure",
+        "so",
+        "and",
+        "or",
+        "but",
+        "now",
+        "just",
+        "hey",
+        "hi",
+        "hello",
+        "good",
+        "nice",
+        "fine",
+        "great",
+        "cool",
+        "what",
+        "who",
+        "why",
     }
 )
 
@@ -96,17 +252,38 @@ class WakeMatchResult:
     command_text: str
     wake_only: bool
     raw_clean: str
+    matched_via_wake: bool = False
 
 
 def _normalize_text(text: str) -> str:
     raw = (text or "").lower()
     raw = re.sub(
-        r"\b(?:hey|hay|a)\s*,?\s*(?:low\s*bow|lovo|logo|lo\s+bo|love\s+oh|lobo|robo)\b",
-        "hey lobo",
+        r"\b(?:hey|hay|he|ei|ey|hei|hi)\s*,?\s*(?:max|maxx|maxs|makx|maks|macs|macks|mac|mack|marx|mags|mag|magx|mex|meks|mecs|mecks|mux|mucks|bex|becks|bax|baks|backs|match|mats|masks|marks|maps|mass|math)\b|\byeah\s*,?\s*(?:max|maxx|maxs|maks|macs|macks)\b|\b(?:heymax|haymax|haimax)\b|\ba\s+max\b",
+        "hey max",
         raw,
     )
-    cleaned = re.sub(r"[^\w\s']", " ", raw)
+    cleaned = re.sub(r"[^\w\s'\u0900-\u097f\u0c00-\u0c7f]", " ", raw)
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def normalize_vad_window(
+    win: np.ndarray,
+    *,
+    target_rms: float = 0.055,
+    max_gain: float = 6.0,
+) -> np.ndarray:
+    """Boost quiet real AC mic windows smoothly for Silero VAD while keeping flat test signals intact."""
+    arr = np.asarray(win, dtype=np.float32).reshape(-1)
+    if len(arr) == 0:
+        return arr
+    ac_rms = float(np.std(arr))
+    if ac_rms <= 1e-4:
+        return arr
+    centered = arr - float(np.mean(arr))
+    if ac_rms < target_rms:
+        gain = min(max_gain, target_rms / max(ac_rms, 1e-5))
+        return np.clip(centered * gain, -0.95, 0.95).astype(np.float32)
+    return centered.astype(np.float32)
 
 
 def is_hallucinated_noise(text: str) -> bool:
@@ -115,6 +292,35 @@ def is_hallucinated_noise(text: str) -> bool:
         return True
     if len(norm) <= 1:
         return True
+    for pat in _HALLUCINATION_PATTERNS:
+        if pat.search(norm):
+            return True
+    # Catch Whisper repetition loops (single word >=4 times or consecutive 2-4 word n-gram repeats)
+    tokens = norm.split()
+    if len(tokens) >= 4:
+        run = 1
+        for i in range(1, len(tokens)):
+            if tokens[i] == tokens[i - 1]:
+                run += 1
+                if run >= 4:
+                    return True
+            else:
+                run = 1
+        starts_with_wake = any(norm == w or norm.startswith(w + " ") for w in WAKE_VARIANTS)
+        if not starts_with_wake:
+            total = len(tokens)
+            for n in (2, 3, 4):
+                if total < n * 2:
+                    continue
+                for i in range(0, total - n * 2 + 1):
+                    gram = tokens[i : i + n]
+                    reps = 1
+                    j = i + n
+                    while j + n <= total and tokens[j : j + n] == gram:
+                        reps += 1
+                        j += n
+                    if reps >= 3 or (reps >= 2 and (reps * n) >= max(4, int(total * 0.65))):
+                        return True
     return False
 
 
@@ -131,20 +337,24 @@ def match_wake_and_extract_command(
     if norm in STOP_COMMANDS:
         return WakeMatchResult(True, True, norm, False, norm)
 
+    if _STANDALONE_FUZZY_WAKE_RE.match(norm):
+        return WakeMatchResult(True, False, "", True, "hey max", matched_via_wake=True)
+
     # Check longest wake aliases first so "hey lobo open chrome" strips "hey lobo", leaving "open chrome"
     for wake in sorted(WAKE_VARIANTS, key=len, reverse=True):
         # 1. Prefix match: "hey lobo what's the weather"
         if norm == wake:
-            return WakeMatchResult(True, False, "", True, norm)
+            return WakeMatchResult(True, False, "", True, norm, matched_via_wake=True)
         prefix = wake + " "
         if norm.startswith(prefix):
             rest = norm[len(prefix) :].strip()
             if rest in STOP_COMMANDS:
-                return WakeMatchResult(True, True, rest, False, norm)
-            return WakeMatchResult(True, False, rest, len(rest) == 0, norm)
+                return WakeMatchResult(True, True, rest, False, norm, matched_via_wake=True)
+            return WakeMatchResult(True, False, rest, len(rest) == 0, norm, matched_via_wake=True)
 
         # 2. Match wake word anywhere in utterance & extract everything following it
-        m = re.search(rf"\b{re.escape(wake)}\b", norm)
+        # Use whitespace boundaries so Telugu/Devanagari combining marks never break \b.
+        m = re.search(rf"(?:^|\s){re.escape(wake)}(?=$|\s)", norm)
         if m:
             before = norm[: m.start()].strip()
             after = norm[m.end() :].strip()
@@ -154,19 +364,23 @@ def match_wake_and_extract_command(
             else:
                 candidate = combined
             if candidate in STOP_COMMANDS:
-                return WakeMatchResult(True, True, candidate, False, norm)
+                return WakeMatchResult(True, True, candidate, False, norm, matched_via_wake=True)
             return WakeMatchResult(
                 True,
                 False,
                 candidate,
                 len(candidate) == 0,
                 norm,
+                matched_via_wake=True,
             )
 
     if conversation_active:
-        return WakeMatchResult(True, False, norm, False, norm)
+        words = norm.split()
+        if len(words) == 1 and words[0] in _CONV_SINGLE_WORD_FILLERS:
+            return WakeMatchResult(False, False, "", False, norm, matched_via_wake=False)
+        return WakeMatchResult(True, False, norm, False, norm, matched_via_wake=False)
 
-    return WakeMatchResult(False, False, "", False, norm)
+    return WakeMatchResult(False, False, "", False, norm, matched_via_wake=False)
 
 
 def parse_lbud_packet(data: bytes) -> Optional[tuple[int, int, bool, bool, np.ndarray]]:
@@ -304,6 +518,8 @@ class _BaseVoiceEngine:
         on_command: Callable[[str], Awaitable[None]],
         on_barge_in: Callable[[], Awaitable[None]],
         loop: asyncio.AbstractEventLoop,
+        is_busy_fn: Optional[Callable[[], bool]] = None,
+        on_command_timeout: Optional[Callable[[], Awaitable[None]]] = None,
         vad_threshold: float = 0.30,
         barge_in_vad_threshold: float = 0.62,
         silence_hangover_sec: float = 0.45,
@@ -315,6 +531,8 @@ class _BaseVoiceEngine:
         self.on_command = on_command
         self.on_barge_in = on_barge_in
         self.loop = loop
+        self.is_busy_fn = is_busy_fn or (lambda: False)
+        self.on_command_timeout = on_command_timeout
         self.vad_threshold = vad_threshold
         self.barge_in_vad_threshold = barge_in_vad_threshold
         self.silence_hangover_sec = silence_hangover_sec
@@ -324,11 +542,29 @@ class _BaseVoiceEngine:
         self.command_listening: bool = False
         self.command_static_mode: bool = False
         self.command_wait_until: float = 0.0
+        self._static_session_start_ts: float = 0.0
         self._reset_vad_flag: bool = False
+        self._preserve_vad_on_reset: bool = False
         self.last_interaction_ts: float = 0.0
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._cancel_speak_event = threading.Event()
+        self._pending_hey_ts: float = 0.0
+        self._stt_supports_skip_vad: Optional[bool] = None
+
+    def _transcribe_vad_gated(self, audio: np.ndarray) -> str:
+        """Call STT directly without redundant Silero re-scan when supported."""
+        if self._stt_supports_skip_vad is None:
+            try:
+                sig = inspect.signature(self.stt.transcribe_audio)
+                self._stt_supports_skip_vad = "skip_vad" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError, AttributeError):
+                self._stt_supports_skip_vad = False
+        if self._stt_supports_skip_vad:
+            return self.stt.transcribe_audio(audio, skip_vad=True)
+        return self.stt.transcribe_audio(audio)
 
     def _enter_command_state(
         self,
@@ -336,12 +572,16 @@ class _BaseVoiceEngine:
         silence_gap_sec: float = 2.0,
         initial_wait_sec: float = 12.0,
         static_window_sec: Optional[float] = None,
+        preserve_speech: bool = False,
     ) -> int:
         if static_window_sec is not None:
             window_sec = max(5.0, min(8.0, float(static_window_sec)))
+            now_ts = time.monotonic()
             self.command_static_mode = True
             self.command_listening = True
-            self.command_wait_until = time.monotonic() + window_sec
+            self._static_session_start_ts = now_ts
+            self.command_wait_until = now_ts + window_sec
+            self._preserve_vad_on_reset = bool(preserve_speech)
             self._reset_vad_flag = True
             self.mark_conversation_active()
             return int(round(window_sec * 1000))
@@ -350,6 +590,7 @@ class _BaseVoiceEngine:
         self.command_silence_gap_sec = max(0.5, min(10.0, float(silence_gap_sec)))
         self.command_listening = True
         self.command_wait_until = time.monotonic() + max(2.0, float(initial_wait_sec))
+        self._preserve_vad_on_reset = bool(preserve_speech)
         self._reset_vad_flag = True
         self.mark_conversation_active()
         return int(round(self.command_silence_gap_sec * 1000))
@@ -359,11 +600,13 @@ class _BaseVoiceEngine:
         silence_gap_sec: float = 2.0,
         initial_wait_sec: float = 12.0,
         static_window_sec: Optional[float] = None,
+        preserve_speech: bool = False,
     ) -> None:
         self._enter_command_state(
             silence_gap_sec=silence_gap_sec,
             initial_wait_sec=initial_wait_sec,
             static_window_sec=static_window_sec,
+            preserve_speech=preserve_speech,
         )
 
     def exit_command_mode(self) -> None:
@@ -387,44 +630,143 @@ class _BaseVoiceEngine:
     def _on_stop_detected(self) -> None:
         asyncio.run_coroutine_threadsafe(self.on_barge_in(), self.loop)
 
-    def _finalize_utterance(self, chunks: list[np.ndarray]) -> None:
+    def _finalize_utterance(self, chunks: list[np.ndarray], *, force_command: bool = False) -> bool:
+        """Transcribe utterance and dispatch callback; return True only if an action fired."""
         if not chunks:
-            return
+            return False
         audio = np.concatenate(chunks)
         if len(audio) < int(SAMPLE_RATE_HZ * 0.25):
-            return
+            return False
 
-        # Peak-normalize quiet/off-axis clips before Whisper while leaving normal clips balanced
+        # Center DC offset on real audio while preserving synthetic constant test vectors
+        ac_std = float(np.std(audio))
+        if ac_std > 1e-4:
+            audio = audio - float(np.mean(audio))
+
+        # Drop ultra-quiet ambient/fan clips before Whisper so room hum never hallucinates
         peak = float(np.max(np.abs(audio)))
-        if 0.005 < peak < 0.35:
-            audio = np.clip(audio * min(8.0, 0.55 / peak), -0.98, 0.98)
+        rms = float(np.sqrt(np.mean(audio * audio)))
+        if peak < 0.005 and rms < 0.0015:
+            return False
 
-        text = self.stt.transcribe_audio(audio)
+        # Smoothly normalize soft/quiet speech so Whisper base.en decodes whispers accurately
+        # Gently normalize soft speech without amplifying quiet room/fan hum 24x into hallucinations
+        if 0.008 <= peak < 0.45 and rms >= 0.0022:
+            audio = np.clip(audio * min(6.0, 0.50 / max(peak, 1e-6)), -0.98, 0.98).astype(np.float32)
+
+        indic_lang = str(getattr(self.stt, "language", "") or "").strip().lower()
+        use_indic_cloud = bool(
+            indic_lang.startswith(("te", "hi"))
+            and callable(getattr(self.stt, "transcribe_indic_cloud", None))
+            and os.getenv("LOBO_INDIC_CLOUD_STT", "1").strip().lower() not in ("0", "false", "no")
+        )
+        effective_conv_pre = bool(force_command or self.command_listening or self.conversation_active)
+        text = ""
+        used_indic_cloud = False
+        if use_indic_cloud and effective_conv_pre:
+            text = str(self.stt.transcribe_indic_cloud(audio) or "").strip()
+            if text:
+                used_indic_cloud = True
         if not text:
-            return
+            text = self._transcribe_vad_gated(audio)
+        if not text:
+            return False
 
-        match = match_wake_and_extract_command(text, conversation_active=self.conversation_active)
+        now_ts = time.monotonic()
+        effective_conv = bool(force_command or self.conversation_active)
+        norm_raw = _normalize_text(text)
+        merged_text = text
+        if (
+            not force_command
+            and not self.command_listening
+            and self._pending_hey_ts > 0.0
+            and (now_ts - self._pending_hey_ts) <= 1.25
+        ):
+            first_tok = norm_raw.split(" ", 1)[0] if norm_raw else ""
+            if first_tok in _WAKE_TAIL_TOKENS:
+                merged_text = f"hey {text}"
+                logger.info("Merged split wake pause: 'hey' + %r -> %r", text, merged_text)
+        self._pending_hey_ts = 0.0
+
+        match = match_wake_and_extract_command(merged_text, conversation_active=effective_conv)
+        # Idle wake scan stays 100% local on Whisper; once wake + command is detected in Telugu/Hindi,
+        # re-decode that exact command clip via Google Web Speech for accurate Telugu/Hindi script.
+        if (
+            use_indic_cloud
+            and not used_indic_cloud
+            and match.matched
+            and not match.wake_only
+            and not match.is_stop_command
+            and match.command_text
+        ):
+            cloud_text = str(self.stt.transcribe_indic_cloud(audio) or "").strip()
+            if cloud_text:
+                cloud_match = match_wake_and_extract_command(cloud_text, conversation_active=True)
+                if cloud_match.matched and cloud_match.command_text:
+                    text = cloud_text
+                    match = WakeMatchResult(
+                        matched=True,
+                        is_stop_command=cloud_match.is_stop_command,
+                        command_text=cloud_match.command_text,
+                        wake_only=cloud_match.wake_only,
+                        raw_clean=cloud_match.raw_clean,
+                        matched_via_wake=match.matched_via_wake or cloud_match.matched_via_wake,
+                    )
+        suppressed_busy = bool(
+            match.matched
+            and not match.is_stop_command
+            and self.is_busy_fn()
+            and (
+                not (force_command or match.matched_via_wake)
+                or (
+                    match.matched_via_wake
+                    and not match.wake_only
+                    and not force_command
+                    and (
+                        len(match.command_text.split()) < 2
+                        or len(match.command_text.strip()) < 9
+                    )
+                )
+            )
+        )
+        debug_transcripts = os.getenv("LOBO_DEBUG_TRANSCRIPTS", "0").strip().lower() in ("1", "true", "yes")
         logger.info(
-            "Whisper heard=%r matched=%s stop=%s wake_only=%s cmd=%r conv=%s",
-            text,
-            match.matched,
+            "Whisper heard=%s matched=%s stop=%s wake_only=%s cmd_len=%d conv=%s%s",
+            repr(text) if debug_transcripts else f"<redacted:{len(text)}ch>",
+            False if suppressed_busy else match.matched,
             match.is_stop_command,
             match.wake_only,
-            match.command_text,
-            self.conversation_active,
+            0 if suppressed_busy else len(match.command_text),
+            effective_conv,
+            " suppressed_busy=True" if suppressed_busy else "",
         )
         if not match.matched:
-            return
+            if not force_command and not self.command_listening and norm_raw in _LONE_GREETING_WAKE_PREFIXES:
+                self._pending_hey_ts = now_ts
+            return False
 
         if match.is_stop_command:
             self._on_stop_detected()
-            return
+            return True
 
-        self.mark_conversation_active()
+        if suppressed_busy:
+            logger.debug("Ignored un-woken follow-up utterance while agent task is active: %r", text)
+            return False
+
+        # Only re-arm follow-up conversation window on explicit wake phrase (prevents infinite noise loops)
+        if match.matched_via_wake:
+            self.mark_conversation_active()
         if match.wake_only:
             asyncio.run_coroutine_threadsafe(self.on_wake_only(), self.loop)
-        elif match.command_text:
+            return True
+        if match.command_text:
             asyncio.run_coroutine_threadsafe(self.on_command(match.command_text), self.loop)
+            return True
+        return False
+
+    def _emit_command_timeout(self) -> None:
+        if self.on_command_timeout is not None:
+            asyncio.run_coroutine_threadsafe(self.on_command_timeout(), self.loop)
 
 
 class UdpVoiceEngine(_BaseVoiceEngine):
@@ -438,6 +780,8 @@ class UdpVoiceEngine(_BaseVoiceEngine):
         on_command: Callable[[str], Awaitable[None]],
         on_barge_in: Callable[[], Awaitable[None]],
         loop: asyncio.AbstractEventLoop,
+        is_busy_fn: Optional[Callable[[], bool]] = None,
+        on_command_timeout: Optional[Callable[[], Awaitable[None]]] = None,
         listen_port: int = UDP_AUDIO_UPLINK_PORT,
         ctrl_port: int = UDP_AUDIO_CTRL_PORT,
         vad_threshold: float = 0.30,
@@ -453,6 +797,8 @@ class UdpVoiceEngine(_BaseVoiceEngine):
             on_command=on_command,
             on_barge_in=on_barge_in,
             loop=loop,
+            is_busy_fn=is_busy_fn,
+            on_command_timeout=on_command_timeout,
             vad_threshold=vad_threshold,
             barge_in_vad_threshold=barge_in_vad_threshold,
             silence_hangover_sec=silence_hangover_sec,
@@ -464,9 +810,17 @@ class UdpVoiceEngine(_BaseVoiceEngine):
         self.lock_host = lock_host
 
         self.esp32_ip: Optional[str] = None
+        self.last_seen_ts: float = 0.0
         self.is_speaking_to_esp: bool = False
         self.packets_received: int = 0
+        self._dl_seq: int = 0
         self._ctrl_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # WMM low-latency voice priority (EF/CS5) + roomy TX buffer so Windows Wi-Fi never lags speech
+            self._ctrl_sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
+            self._ctrl_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+        except OSError:
+            pass
 
     def _on_stop_detected(self) -> None:
         self.send_interrupt(enter_listening=False)
@@ -476,10 +830,19 @@ class UdpVoiceEngine(_BaseVoiceEngine):
         info = discover_esp32_on_lan(timeout_sec=0.8)
         if info and info.get("ip"):
             self.esp32_ip = str(info["ip"])
+            self.last_seen_ts = time.monotonic()
             self.send_peer_ping()
             logger.info("Discovered ESP32-S3 via UDP LAN at %s", self.esp32_ip)
             return self.esp32_ip
         return None
+
+    def is_recently_reachable(self, max_age_sec: float = 15.0) -> bool:
+        """True only when an ESP32 UDP peer has responded recently (prevents stale IP muting)."""
+        if not self.esp32_ip:
+            return False
+        if self.last_seen_ts <= 0.0:
+            return False
+        return (time.monotonic() - self.last_seen_ts) <= max_age_sec
 
     def send_peer_ping(self) -> None:
         if not self.esp32_ip:
@@ -531,12 +894,14 @@ class UdpVoiceEngine(_BaseVoiceEngine):
         self.clear_cancel()
         self.is_speaking_to_esp = True
         chunk_bytes = FRAME_SAMPLES * 2
-        seq = 0
+        sent_count = 0
         t_start = time.monotonic()
         interrupted = False
 
         try:
-            # Pre-buffer 3 packets (~60ms) into ESP32 jitter buffer, then pace at 20ms real-time
+            # Pre-buffer 6 packets (~120ms) into ESP32's 8s PSRAM ring buffer to absorb Wi-Fi power-save
+            # jitter cleanly, then pace monotonically at ~20ms real-time. Sequence numbers persist across
+            # sentences so dropping packet #0 of sentence 2 never causes stale-seq rejection.
             for offset in range(0, len(pcm16_bytes), chunk_bytes):
                 if self._cancel_speak_event.is_set() or self._stop_event.is_set():
                     interrupted = True
@@ -549,12 +914,13 @@ class UdpVoiceEngine(_BaseVoiceEngine):
                 rms = float(np.sqrt(np.mean(arr * arr))) if len(arr) else 0.0
                 viseme = max(0, min(255, int((rms / 9000.0) * 255.0)))
 
-                pkt = build_lbdl_packet(chunk, viseme=viseme, emotion_id=emotion_id, seq=seq)
+                self._dl_seq = (self._dl_seq + 1) & 0xFFFF
+                pkt = build_lbdl_packet(chunk, viseme=viseme, emotion_id=emotion_id, seq=self._dl_seq)
                 self._ctrl_sock.sendto(pkt, (self.esp32_ip, self.ctrl_port))
-                seq += 1
+                sent_count += 1
 
-                if seq > 3:
-                    target_time = t_start + (seq - 3) * 0.0195
+                if sent_count > 6:
+                    target_time = t_start + (sent_count - 6) * 0.0195
                     delay = target_time - time.monotonic()
                     if delay > 0:
                         await asyncio.sleep(delay)
@@ -584,7 +950,7 @@ class UdpVoiceEngine(_BaseVoiceEngine):
 
         logger.info("UDP Voice Engine listening for ESP32 LBUD stream on 0.0.0.0:%d", self.listen_port)
 
-        # Keep 480ms pre-roll (15 frames * 32ms) so beginning of "Hey Lobo" is never chopped off
+        # Keep 480ms pre-roll (15 frames * 32ms) so beginning of "Hey Max" is never chopped off
         vad_buf = np.zeros((0,), dtype=np.float32)
         pre_roll: deque[np.ndarray] = deque(maxlen=15)
         utterance: list[np.ndarray] = []
@@ -607,12 +973,19 @@ class UdpVoiceEngine(_BaseVoiceEngine):
             if self.command_listening and self.command_static_mode and now >= self.command_wait_until:
                 self.command_listening = False
                 self.command_static_mode = False
+                dispatched = False
                 if utterance:
-                    self._finalize_utterance(utterance)
+                    try:
+                        dispatched = self._finalize_utterance(utterance, force_command=True)
+                    except Exception:
+                        logger.exception("UDP static command finalization failed")
                     utterance.clear()
+                if not dispatched:
+                    self._emit_command_timeout()
                 speaking = False
             elif not speaking and self.command_listening and now > self.command_wait_until:
                 self.command_listening = False
+                self._emit_command_timeout()
             if self.esp32_ip and (now - last_ping_ts) >= 4.0:
                 self.send_peer_ping()
                 last_ping_ts = now
@@ -625,15 +998,21 @@ class UdpVoiceEngine(_BaseVoiceEngine):
                     if t_now >= self.command_wait_until:
                         self.command_listening = False
                         self.command_static_mode = False
+                        dispatched = False
                         if utterance:
-                            self._finalize_utterance(utterance)
+                            try:
+                                dispatched = self._finalize_utterance(utterance, force_command=True)
+                            except Exception:
+                                logger.exception("UDP static command timeout finalization failed")
                             utterance.clear()
+                        if not dispatched:
+                            self._emit_command_timeout()
                         speaking = False
                     continue
                 active_cmd = self.command_listening and (speaking or t_now <= self.command_wait_until)
                 hangover = self.command_silence_gap_sec if active_cmd else self.silence_hangover_sec
                 if speaking and (t_now - last_speech_ts) >= hangover:
-                    self._finalize_utterance(utterance)
+                    self._finalize_utterance(utterance, force_command=active_cmd)
                     speaking = False
                     utterance.clear()
                     if active_cmd:
@@ -653,6 +1032,7 @@ class UdpVoiceEngine(_BaseVoiceEngine):
                 logger.info("Pinned ESP32-S3 UDP peer at %s", self.esp32_ip)
 
             self.packets_received += 1
+            self.last_seen_ts = time.monotonic()
             _, _, spk_playing_flag, _, pcm_f32 = parsed
             vad_buf = np.concatenate((vad_buf, pcm_f32))
 
@@ -661,7 +1041,8 @@ class UdpVoiceEngine(_BaseVoiceEngine):
                 vad_buf = vad_buf[VAD_WINDOW_SAMPLES:]
                 now = time.monotonic()
 
-                prob = self.stt.speech_probability(win)
+                vad_win = normalize_vad_window(win)
+                prob = self.stt.speech_probability(vad_win)
                 rms = float(np.sqrt(np.mean(win * win))) if len(win) else 0.0
                 # Once barge-in triggers (`speaking == True`), keep recording uninterrupted
                 # even while 1-3 in-flight Wi-Fi frames still carry FLAG_SPEAKER_PLAYING.
@@ -705,9 +1086,15 @@ class UdpVoiceEngine(_BaseVoiceEngine):
                     if len(utterance) * VAD_WINDOW_SAMPLES >= SAMPLE_RATE_HZ * 8 or now >= self.command_wait_until:
                         self.command_listening = False
                         self.command_static_mode = False
-                        self._finalize_utterance(utterance)
+                        dispatched = False
+                        try:
+                            dispatched = self._finalize_utterance(utterance, force_command=True)
+                        except Exception:
+                            logger.exception("UDP static command capture finalization failed")
                         utterance.clear()
                         speaking = False
+                        if not dispatched:
+                            self._emit_command_timeout()
                     continue
 
                 barge_in_hits = 0
@@ -725,7 +1112,7 @@ class UdpVoiceEngine(_BaseVoiceEngine):
                         self.command_wait_until = now + hangover + 5.0
                     utterance.append(win)
                     if (now - speech_start_ts) >= max_dur:
-                        self._finalize_utterance(utterance)
+                        self._finalize_utterance(utterance, force_command=active_cmd)
                         speaking = False
                         utterance.clear()
                         if active_cmd:
@@ -733,7 +1120,7 @@ class UdpVoiceEngine(_BaseVoiceEngine):
                 elif speaking:
                     utterance.append(win)
                     if (now - last_speech_ts) >= hangover:
-                        self._finalize_utterance(utterance)
+                        self._finalize_utterance(utterance, force_command=active_cmd)
                         speaking = False
                         utterance.clear()
                         if active_cmd:
@@ -757,12 +1144,15 @@ class DesktopMicVoiceEngine(_BaseVoiceEngine):
         loop: asyncio.AbstractEventLoop,
         device: Optional[int | str] = None,
         is_speaking_fn: Optional[Callable[[], bool]] = None,
+        is_busy_fn: Optional[Callable[[], bool]] = None,
         on_command_timeout: Optional[Callable[[], Awaitable[None]]] = None,
-        vad_threshold: float = 0.30,
+        vad_threshold: float = 0.44,
         barge_in_vad_threshold: float = 0.72,
-        silence_hangover_sec: float = 0.45,
+        silence_hangover_sec: float = 0.62,
         command_silence_gap_sec: float = 2.0,
-        follow_up_window_sec: float = 15.0,
+        follow_up_window_sec: float = 8.0,
+        min_speech_rms: float = 0.0060,
+        min_onset_windows: int = 4,
     ) -> None:
         super().__init__(
             stt=stt,
@@ -770,6 +1160,7 @@ class DesktopMicVoiceEngine(_BaseVoiceEngine):
             on_command=on_command,
             on_barge_in=on_barge_in,
             loop=loop,
+            is_busy_fn=is_busy_fn,
             vad_threshold=vad_threshold,
             barge_in_vad_threshold=barge_in_vad_threshold,
             silence_hangover_sec=silence_hangover_sec,
@@ -779,9 +1170,14 @@ class DesktopMicVoiceEngine(_BaseVoiceEngine):
         self.device = device
         self.is_speaking_fn = is_speaking_fn or (lambda: False)
         self.on_command_timeout = on_command_timeout
-        self._pre_roll: deque[np.ndarray] = deque(maxlen=8)
+        self.min_speech_rms = max(0.0, float(min_speech_rms))
+        self.min_onset_windows = max(1, int(min_onset_windows))
+        self.keep_vad_threshold = min(self.vad_threshold, max(0.20, self.vad_threshold - 0.06))
+        self._noise_floor_rms: float = 0.0015
+        self._pre_roll: deque[np.ndarray] = deque(maxlen=15)
         self._utterance: list[np.ndarray] = []
         self._speaking: bool = False
+        self._onset_hits: int = 0
         self._speech_start_ts: float = 0.0
         self._last_speech_ts: float = 0.0
         self._barge_in_hits: int = 0
@@ -789,6 +1185,11 @@ class DesktopMicVoiceEngine(_BaseVoiceEngine):
         self._static_last_speech_ts: float = 0.0
         self._static_voiced_windows: int = 0
         self._stream: Any = None
+        self._capture_rate_hz: int = SAMPLE_RATE_HZ
+        self._reader_thread: Optional[threading.Thread] = None
+        self._audio_queue: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=96)
+        self._did_finalize_recent: bool = False
+        self._wake_peek_stage: int = 0
 
     def process_audio_window(
         self,
@@ -799,26 +1200,61 @@ class DesktopMicVoiceEngine(_BaseVoiceEngine):
     ) -> None:
         """Process one 512-sample float32 mono frame through VAD + wake/command capture."""
         ts = time.monotonic() if now is None else float(now)
-        if self._reset_vad_flag:
-            self._utterance.clear()
-            self._pre_roll.clear()
-            self._speaking = False
-            self._barge_in_hits = 0
-            self._spoke_in_static_cmd = False
-            self._static_voiced_windows = 0
-            self._static_last_speech_ts = ts
-            self._reset_vad_flag = False
-
         playing_now = bool(self.is_speaking_fn()) if speaker_playing is None else bool(speaker_playing)
-        prob = float(self.stt.speech_probability(win))
+        if self._reset_vad_flag:
+            preserve = self._preserve_vad_on_reset and not playing_now
+            self._preserve_vad_on_reset = False
+            if preserve and (self._speaking or self._utterance):
+                # Keep early command syllables spoken during the wake decode handoff
+                self._spoke_in_static_cmd = bool(self._speaking)
+                self._static_voiced_windows = min(8, len(self._utterance)) if self._speaking else 0
+                self._static_last_speech_ts = self._last_speech_ts if self._speaking else ts
+            else:
+                self._utterance.clear()
+                if not preserve:
+                    self._pre_roll.clear()
+                self._spoke_in_static_cmd = False
+                self._static_voiced_windows = 0
+                self._static_last_speech_ts = ts
+            self._speaking = False
+            self._onset_hits = 0
+            self._barge_in_hits = 0
+            self._wake_peek_stage = 0
+            self._static_session_start_ts = ts
+            self._reset_vad_flag = False
+        win_rms = float(np.sqrt(np.mean(win * win))) if len(win) else 0.0
+        ac_rms = float(np.std(win)) if len(win) else 0.0
+        effective_ac_gate = max(min(self.min_speech_rms, 0.0018), self._noise_floor_rms * 1.45)
+        if win_rms >= self.min_speech_rms or ac_rms >= effective_ac_gate:
+            prob = float(self.stt.speech_probability(normalize_vad_window(win, target_rms=0.055, max_gain=6.0)))
+        else:
+            prob = 0.0
+
+        # Track steady room/mic noise floor slowly only when truly idle and Silero sees non-speech
+        if (
+            not self._speaking
+            and not self.command_listening
+            and self._onset_hits == 0
+            and ac_rms > 1e-4
+            and prob < 0.25
+        ):
+            rate = 0.03 if ac_rms > self._noise_floor_rms else 0.05
+            self._noise_floor_rms = min(
+                0.015,
+                max(0.0015, self._noise_floor_rms * (1.0 - rate) + min(ac_rms, 0.020) * rate),
+            )
 
         if playing_now and not self.command_listening:
-            if prob >= self.barge_in_vad_threshold:
+            # While PC/ESP32 speaker is playing, ignore acoustic echo; require loud deliberate speech for barge-in
+            barge_prob = max(0.75, float(self.barge_in_vad_threshold))
+            barge_rms = max(0.065, self.min_speech_rms * 3.5)
+            if prob >= barge_prob and win_rms >= barge_rms:
                 self._barge_in_hits += 1
-                if self._barge_in_hits >= 3 and not self.is_cancelled():
-                    logger.info("Desktop mic barge-in detected (prob=%.2f)", prob)
+                if self._barge_in_hits >= 6 and not self.is_cancelled():
+                    logger.info("Desktop mic barge-in detected (prob=%.2f, rms=%.3f)", prob, win_rms)
                     self._barge_in_hits = 0
                     self._speaking = True
+                    self._onset_hits = 0
                     self._speech_start_ts = ts
                     self._last_speech_ts = ts
                     self._utterance = [win]
@@ -833,17 +1269,26 @@ class DesktopMicVoiceEngine(_BaseVoiceEngine):
                 self._utterance = list(self._pre_roll)
                 self._pre_roll.clear()
             self._utterance.append(win)
-            if prob >= self.vad_threshold:
+            static_thresh = self.keep_vad_threshold if self._spoke_in_static_cmd else self.vad_threshold
+            static_extend_thresh = max(self.vad_threshold, 0.42)
+            if prob >= static_thresh:
                 self._spoke_in_static_cmd = True
                 self._static_voiced_windows += 1
                 self._static_last_speech_ts = ts
+                # Extend past the 6s window only on clear speech (never room hum), capped at 18s total
+                if prob >= static_extend_thresh:
+                    base_start = self._static_session_start_ts or ts
+                    self.command_wait_until = max(self.command_wait_until, min(base_start + 18.0, ts + 1.45))
 
             early_eos = (
                 self._spoke_in_static_cmd
-                and self._static_voiced_windows >= 6
-                and (ts - self._static_last_speech_ts) >= 1.35
+                and (
+                    (self._static_voiced_windows >= 10 and (ts - self._static_last_speech_ts) >= 1.28)
+                    or (self._static_voiced_windows >= 6 and (ts - self._static_last_speech_ts) >= 1.45)
+                )
             )
-            if ts >= self.command_wait_until or early_eos:
+            sample_limit_hit = len(self._utterance) * VAD_WINDOW_SAMPLES >= SAMPLE_RATE_HZ * 18
+            if ts >= self.command_wait_until or early_eos or sample_limit_hit:
                 self.command_listening = False
                 self.command_static_mode = False
                 voiced = self._spoke_in_static_cmd and self._static_voiced_windows >= 4
@@ -852,42 +1297,108 @@ class DesktopMicVoiceEngine(_BaseVoiceEngine):
                 self._speaking = False
                 self._spoke_in_static_cmd = False
                 self._static_voiced_windows = 0
+                dispatched = False
                 if voiced:
-                    self._finalize_utterance(captured)
-                elif self.on_command_timeout is not None:
-                    asyncio.run_coroutine_threadsafe(self.on_command_timeout(), self.loop)
+                    try:
+                        dispatched = self._finalize_utterance(captured, force_command=True)
+                        self._did_finalize_recent = True
+                    except Exception:
+                        logger.exception("Desktop static command finalization failed")
+                if not dispatched:
+                    self._emit_command_timeout()
             return
 
         self._barge_in_hits = 0
         active_cmd = self.command_listening and (self._speaking or ts <= self.command_wait_until)
         hangover = self.command_silence_gap_sec if active_cmd else self.silence_hangover_sec
-        max_dur = 45.0 if active_cmd else 8.0
-        if prob >= self.vad_threshold:
+        max_dur = 45.0 if active_cmd else 3.2
+        max_samples = int(SAMPLE_RATE_HZ * max_dur)
+        active_thresh = self.keep_vad_threshold if self._speaking else self.vad_threshold
+        if prob >= active_thresh:
             if not self._speaking:
+                self._onset_hits += 1
+                self._pre_roll.append(win)
+                if self._onset_hits < self.min_onset_windows:
+                    return
                 self._speaking = True
+                self._wake_peek_stage = 0
+                self._onset_hits = 0
                 self._speech_start_ts = ts
                 self._last_speech_ts = ts
                 self._utterance = list(self._pre_roll)
-            self._last_speech_ts = ts
+                self._pre_roll.clear()
+            else:
+                self._last_speech_ts = ts
+                self._utterance.append(win)
             if active_cmd:
                 self.command_wait_until = ts + hangover + 5.0
-            self._utterance.append(win)
-            if (ts - self._speech_start_ts) >= max_dur:
-                self._finalize_utterance(self._utterance)
+            elif (
+                self._wake_peek_stage < 2
+                and len(self._utterance) >= (28 if self._wake_peek_stage == 0 else 44)
+                and (len(self._utterance) * VAD_WINDOW_SAMPLES) < max_samples
+            ):
+                # Fast two-stage mid-utterance wake peek (~0.90s, then ~1.41s) so room noise tail never stalls "Hey Max"
+                self._wake_peek_stage += 1
+                if self._try_wake_peek(self._utterance):
+                    self._did_finalize_recent = True
+                    self._speaking = False
+                    self._onset_hits = 0
+                    self._wake_peek_stage = 0
+                    self._utterance.clear()
+                    return
+            if (ts - self._speech_start_ts) >= max_dur or (len(self._utterance) * VAD_WINDOW_SAMPLES) >= max_samples:
+                self._finalize_utterance(self._utterance, force_command=active_cmd)
+                self._did_finalize_recent = True
                 self._speaking = False
+                self._onset_hits = 0
+                self._wake_peek_stage = 0
                 self._utterance.clear()
                 if active_cmd:
                     self.command_listening = False
         elif self._speaking:
             self._utterance.append(win)
-            if (ts - self._last_speech_ts) >= hangover:
-                self._finalize_utterance(self._utterance)
+            if (ts - self._last_speech_ts) >= hangover or (len(self._utterance) * VAD_WINDOW_SAMPLES) >= max_samples:
+                self._finalize_utterance(self._utterance, force_command=active_cmd)
+                self._did_finalize_recent = True
                 self._speaking = False
+                self._onset_hits = 0
+                self._wake_peek_stage = 0
                 self._utterance.clear()
                 if active_cmd:
                     self.command_listening = False
         else:
+            self._onset_hits = 0
             self._pre_roll.append(win)
+
+    def _try_wake_peek(self, chunks: list[np.ndarray]) -> bool:
+        """Peek mid-utterance for an explicit 'Hey Max' wake_only trigger to eliminate tail lag."""
+        if not chunks:
+            return False
+        audio = np.concatenate(chunks)
+        if len(audio) < int(SAMPLE_RATE_HZ * 0.45):
+            return False
+        if float(np.std(audio)) > 1e-4:
+            audio = audio - float(np.mean(audio))
+        peak = float(np.max(np.abs(audio)))
+        rms = float(np.sqrt(np.mean(audio * audio)))
+        if peak < 0.005 and rms < 0.0015:
+            return False
+        # Gently normalize soft speech without amplifying quiet room/fan hum 24x into hallucinations
+        if 0.008 <= peak < 0.45 and rms >= 0.0022:
+            audio = np.clip(audio * min(6.0, 0.50 / max(peak, 1e-6)), -0.98, 0.98).astype(np.float32)
+        try:
+            text = self._transcribe_vad_gated(audio)
+        except Exception:
+            return False
+        if not text:
+            return False
+        match = match_wake_and_extract_command(text, conversation_active=False)
+        if match.matched and match.matched_via_wake and match.wake_only:
+            logger.info("Fast mid-utterance wake peek matched %r", text)
+            self.mark_conversation_active()
+            asyncio.run_coroutine_threadsafe(self.on_wake_only(), self.loop)
+            return True
+        return False
 
     def start(self) -> bool:
         """Open local PC microphone stream synchronously; return False cleanly if unavailable."""
@@ -896,27 +1407,54 @@ class DesktopMicVoiceEngine(_BaseVoiceEngine):
         try:
             import sounddevice as sd  # type: ignore
 
-            stream = sd.InputStream(
-                samplerate=SAMPLE_RATE_HZ,
-                channels=1,
-                dtype="float32",
-                blocksize=VAD_WINDOW_SAMPLES,
-                device=self.device,
-            )
+            capture_rate = SAMPLE_RATE_HZ
+            dev_info = sd.query_devices(self.device, "input")
+            dev_name = str((dev_info or {}).get("name") or "default input")
+            native_rate = int(round(float((dev_info or {}).get("default_samplerate") or SAMPLE_RATE_HZ)))
+            try:
+                stream = sd.InputStream(
+                    samplerate=SAMPLE_RATE_HZ,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=VAD_WINDOW_SAMPLES,
+                    device=self.device,
+                )
+            except Exception:
+                capture_rate = max(SAMPLE_RATE_HZ, native_rate)
+                block = max(VAD_WINDOW_SAMPLES, int(round(capture_rate * (VAD_WINDOW_SAMPLES / SAMPLE_RATE_HZ))))
+                stream = sd.InputStream(
+                    samplerate=capture_rate,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=block,
+                    device=self.device,
+                )
             stream.start()
             self._stream = stream
+            self._capture_rate_hz = capture_rate
+            logger.info("Desktop mic active: %s (%d Hz -> 16000 Hz)", dev_name, capture_rate)
         except Exception as exc:
             logger.warning("Desktop mic unavailable: %s", exc)
             self._stream = None
             return False
 
         self._stop_event.clear()
+        self._audio_queue = queue.Queue(maxsize=96)
+        self._reader_thread = threading.Thread(target=self._mic_reader_loop, name="lobo-mic-reader", daemon=True)
         self._thread = threading.Thread(target=self._run_loop, name="lobo-desktop-mic", daemon=True)
+        self._reader_thread.start()
         self._thread.start()
         return True
 
     def stop(self) -> None:
         self._stop_event.set()
+        try:
+            self._audio_queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._reader_thread and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=1.5)
+        self._reader_thread = None
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._thread = None
@@ -928,27 +1466,44 @@ class DesktopMicVoiceEngine(_BaseVoiceEngine):
                 pass
             self._stream = None
 
-    def _run_loop(self) -> None:
+    def _mic_reader_loop(self) -> None:
         stream = self._stream
         if stream is None:
             return
+        rate = max(SAMPLE_RATE_HZ, self._capture_rate_hz)
+        read_samples = (
+            VAD_WINDOW_SAMPLES
+            if rate == SAMPLE_RATE_HZ
+            else max(VAD_WINDOW_SAMPLES, int(round(rate * (VAD_WINDOW_SAMPLES / SAMPLE_RATE_HZ))))
+        )
         try:
             while not self._stop_event.is_set():
                 try:
-                    data, _ = stream.read(VAD_WINDOW_SAMPLES)
+                    data, _ = stream.read(read_samples)
                 except Exception as exc:
                     if not self._stop_event.is_set():
                         logger.debug("Desktop mic read ended: %s", exc)
                     break
                 win = np.asarray(data, dtype=np.float32).reshape(-1)
-                if len(win) < VAD_WINDOW_SAMPLES:
-                    padded = np.zeros(VAD_WINDOW_SAMPLES, dtype=np.float32)
-                    padded[: len(win)] = win
-                    win = padded
-                elif len(win) > VAD_WINDOW_SAMPLES:
-                    win = win[:VAD_WINDOW_SAMPLES]
-                self.process_audio_window(win)
+                if rate != SAMPLE_RATE_HZ and len(win) > 1:
+                    target_len = max(1, int(round(len(win) * (SAMPLE_RATE_HZ / rate))))
+                    xp = np.linspace(0.0, 1.0, num=len(win), dtype=np.float32)
+                    x = np.linspace(0.0, 1.0, num=target_len, dtype=np.float32)
+                    win = np.interp(x, xp, win).astype(np.float32)
+                if self._audio_queue.full():
+                    try:
+                        self._audio_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                try:
+                    self._audio_queue.put_nowait(win)
+                except queue.Full:
+                    pass
         finally:
+            try:
+                self._audio_queue.put_nowait(None)
+            except queue.Full:
+                pass
             try:
                 stream.stop()
                 stream.close()
@@ -956,3 +1511,31 @@ class DesktopMicVoiceEngine(_BaseVoiceEngine):
                 pass
             if self._stream is stream:
                 self._stream = None
+
+    def _run_loop(self) -> None:
+        buf = np.zeros((0,), dtype=np.float32)
+        while not self._stop_event.is_set():
+            try:
+                chunk = self._audio_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                break
+            buf = np.concatenate((buf, chunk))
+            while len(buf) >= VAD_WINDOW_SAMPLES and not self._stop_event.is_set():
+                win = buf[:VAD_WINDOW_SAMPLES]
+                buf = buf[VAD_WINDOW_SAMPLES:]
+                self._did_finalize_recent = False
+                self.process_audio_window(win)
+                # Drop stale backlog accumulated during STT decoding so idle wake stays real-time
+                if self._did_finalize_recent and not self.command_listening and self._audio_queue.qsize() > 20:
+                    buf = np.zeros((0,), dtype=np.float32)
+                    while self._audio_queue.qsize() > 6:
+                        try:
+                            dropped = self._audio_queue.get_nowait()
+                            if dropped is None:
+                                self._audio_queue.put_nowait(None)
+                                break
+                        except queue.Empty:
+                            break
+                    break

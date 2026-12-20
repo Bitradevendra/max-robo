@@ -14,16 +14,28 @@ import {
   Square,
   Lock,
   Unlock,
+  Terminal,
+  Loader2,
 } from "lucide-react";
 import { usePetBotStore } from "../../store/usePetBotStore.js";
+import { useI18n } from "../../i18n.js";
 import { webAudioSynth } from "../../services/web-audio-synth.js";
 import { mobilePartnerBridge } from "../../mobile-harness/index.js";
-import { robotConnection } from "../../services/robot-connection.js";
+import {
+  robotConnection,
+  getDesktopLoopbackApiBase,
+} from "../../services/robot-connection.js";
 
-type CommandFilter = "NONE" | "ALL" | "WIDGETS" | "HABITS" | "PHONE";
+type CommandFilter = "NONE" | "ALL" | "DESKTOP" | "WIDGETS" | "HABITS" | "PHONE";
 type LogFilter = "ALL" | "EXECUTED" | "PENDING";
 
-const COMMAND_SAMPLES: { category: "WIDGETS" | "HABITS" | "PHONE"; label: string }[] = [
+const COMMAND_SAMPLES: {
+  category: "DESKTOP" | "WIDGETS" | "HABITS" | "PHONE";
+  label: string;
+}[] = [
+  { category: "DESKTOP", label: "Check git status and summarize recent changes" },
+  { category: "DESKTOP", label: "Take a screenshot and describe what is on screen" },
+  { category: "DESKTOP", label: "Create a Python script to organize my Downloads" },
   { category: "HABITS", label: "Add Meditation 10m to habits" },
   { category: "HABITS", label: "Mark Drink Water complete" },
   { category: "HABITS", label: "Save a note: Call Alex at 5 PM" },
@@ -35,6 +47,7 @@ const COMMAND_SAMPLES: { category: "WIDGETS" | "HABITS" | "PHONE"; label: string
 ];
 
 export const VoiceAndProView: React.FC = () => {
+  const { locale, t } = useI18n();
   const {
     subscription,
     setVoicePersona,
@@ -53,7 +66,17 @@ export const VoiceAndProView: React.FC = () => {
     setGeminiApiKey,
     lastVoiceStatus,
     executeVoiceCommand,
+    desktopHarnessConnected,
+    hermesStatus,
+    isHermesCancelling,
+    fetchHermesHealth,
+    fetchHermesStatus,
+    cancelHermesTask,
   } = usePetBotStore();
+
+  const isDesktopMode = !mobilePartnerBridge.isNative();
+  const isDesktopLoopback = getDesktopLoopbackApiBase() !== null;
+  const showHermesBar = desktopHarnessConnected || isDesktopLoopback;
 
   const [isRecording, setIsRecording] = useState(false);
   const [micFeedback, setMicFeedback] = useState<string | null>(null);
@@ -83,11 +106,42 @@ export const VoiceAndProView: React.FC = () => {
     setGeminiDraft(geminiApiKey);
   }, [geminiApiKey]);
 
+  useEffect(() => {
+    if (!showHermesBar) return;
+    void fetchHermesHealth();
+    const healthTimer = window.setInterval(() => {
+      if (!isSendingCommand && !hermesStatus.active) {
+        void fetchHermesHealth();
+      }
+    }, 10000);
+    return () => window.clearInterval(healthTimer);
+  }, [showHermesBar, fetchHermesHealth, isSendingCommand, hermesStatus.active]);
+
+  useEffect(() => {
+    if (!showHermesBar || (!isSendingCommand && !hermesStatus.active)) return;
+    const immediateTimer = window.setTimeout(() => {
+      void fetchHermesStatus();
+    }, 350);
+    const pollTimer = window.setInterval(() => {
+      void fetchHermesStatus();
+    }, 1200);
+    return () => {
+      window.clearTimeout(immediateTimer);
+      window.clearInterval(pollTimer);
+    };
+  }, [showHermesBar, isSendingCommand, hermesStatus.active, fetchHermesStatus]);
+
+  const handleStopHermesTask = async () => {
+    webAudioSynth.play("TICK");
+    const ok = await cancelHermesTask();
+    setMicFeedback(ok ? "Stop requested for Hermes task." : "Could not stop desktop task.");
+  };
+
   const handleRunCommand = async (text: string, speakOut = false) => {
     if (!text.trim() || isSendingCommand) return;
     setIsSendingCommand(true);
     setCommandInput("");
-    setMicFeedback("Running...");
+    setMicFeedback(t("voice.running"));
     webAudioSynth.play("CHIRP");
 
     try {
@@ -99,7 +153,7 @@ export const VoiceAndProView: React.FC = () => {
       );
       webAudioSynth.play("SUCCESS");
       if (speakOut && !robotConnection.isConnected()) {
-        await mobilePartnerBridge.speakOutLoud(res.spokenText);
+        await mobilePartnerBridge.speakOutLoud(res.spokenText, locale);
       }
     } finally {
       setIsSendingCommand(false);
@@ -109,7 +163,7 @@ export const VoiceAndProView: React.FC = () => {
   const handleDictateCommand = async () => {
     if (isRecording) {
       setIsRecording(false);
-      setMicFeedback("Stopped.");
+      setMicFeedback(t("voice.stopped"));
       try {
         recognitionRef.current?.stop?.();
         recognitionRef.current = null;
@@ -123,10 +177,10 @@ export const VoiceAndProView: React.FC = () => {
 
     if (mobilePartnerBridge.isNative() || !SpeechRec) {
       setIsRecording(true);
-      setMicFeedback("Listening via Android Speech...");
+      setMicFeedback(t("voice.listening"));
       webAudioSynth.play("CHIRP");
       try {
-        const res = await mobilePartnerBridge.recognizeSpeech(7000);
+        const res = await mobilePartnerBridge.recognizeSpeech(7000, locale);
         if (res.success && res.transcript) {
           setCommandInput(res.transcript);
           setIsRecording(false);
@@ -145,11 +199,11 @@ export const VoiceAndProView: React.FC = () => {
       recognitionRef.current = recognition;
       recognition.continuous = false;
       recognition.interimResults = false;
-      recognition.lang = "en-US";
+      recognition.lang = locale;
 
       recognition.onstart = () => {
         setIsRecording(true);
-        setMicFeedback("Listening...");
+        setMicFeedback(t("voice.listening"));
         webAudioSynth.play("CHIRP");
       };
 
@@ -224,13 +278,14 @@ export const VoiceAndProView: React.FC = () => {
     <div className="flex flex-col space-y-4">
       {/* 1. Compact Command Input & Filter Chips */}
       <section className="p-4 sm:p-5 rounded-2xl bg-white border border-zinc-200 space-y-3.5">
-        <div className="flex items-center justify-between gap-2">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
             <h1 className="text-lg font-semibold text-zinc-950 tracking-tight">
-              Voice &amp; Commands
+              {t("voice.title")}
             </h1>
-            <p className="text-xs text-zinc-500">
-              Speak or type commands for Lobo, widgets, or phone actions
+            <p className="text-xs text-zinc-600">
+              {isDesktopMode ? t("voice.subtitleDesktop") : t("voice.subtitleMobile")} ·{" "}
+              <span className="font-mono">{locale}</span>
             </p>
           </div>
 
@@ -242,11 +297,12 @@ export const VoiceAndProView: React.FC = () => {
               className="flex items-center space-x-1 px-3 py-2 rounded-xl text-xs font-semibold border bg-white hover:bg-zinc-100 border-zinc-300 text-zinc-950 transition-colors shrink-0"
             >
               <Square className="w-3 h-3 fill-current" />
-              <span>Stop</span>
+              <span>{t("voice.stop")}</span>
             </button>
             <button
               type="button"
               onClick={() => void handleDictateCommand()}
+              aria-pressed={isRecording}
               className={`flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-colors shrink-0 ${
                 isRecording
                   ? "bg-red-600 border-red-600 text-white"
@@ -254,7 +310,7 @@ export const VoiceAndProView: React.FC = () => {
               }`}
             >
               {isRecording ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-              <span>{isRecording ? "Stop Mic" : "Speak"}</span>
+              <span>{isRecording ? t("voice.stopMic") : t("voice.speak")}</span>
             </button>
           </div>
         </div>
@@ -271,18 +327,68 @@ export const VoiceAndProView: React.FC = () => {
             type="text"
             value={commandInput}
             onChange={(e) => setCommandInput(e.target.value)}
-            placeholder='Try "Mark Water done", "Open Notes", "Start 25m timer"...'
-            className="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-50 border border-zinc-300 focus:border-zinc-950 outline-none text-sm text-zinc-950 placeholder-zinc-400"
+            placeholder={
+              isDesktopMode
+                ? 'Try "Check git status", "Take a screenshot", "Open Notes"...'
+                : 'Try "Mark Water done", "Open Notes", "Start 25m timer"...'
+            }
+            className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-zinc-50 border border-zinc-300 focus:border-zinc-950 outline-none text-sm text-zinc-950 placeholder-zinc-400"
           />
           <button
             type="submit"
             disabled={isSendingCommand || !commandInput.trim()}
-            className="flex items-center space-x-1 px-4 py-2.5 rounded-xl bg-zinc-950 hover:bg-zinc-800 disabled:opacity-40 text-white text-xs font-semibold"
+            className="flex items-center space-x-1 px-4 py-2.5 rounded-xl bg-zinc-950 hover:bg-zinc-800 disabled:opacity-40 text-white text-xs font-semibold shrink-0"
           >
             <Send className="w-3.5 h-3.5" />
-            <span>Run</span>
+            <span>{t("voice.run")}</span>
           </button>
         </form>
+
+        {/* Live Hermes Desktop Agent Bar */}
+        {showHermesBar && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-zinc-50 border border-zinc-200">
+            <div className="flex items-center space-x-2 min-w-0">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  hermesStatus.active
+                    ? "bg-amber-500 animate-pulse"
+                    : hermesStatus.bridgeOnline
+                      ? "bg-emerald-500"
+                      : "bg-zinc-400"
+                }`}
+              />
+              <span className="text-xs font-medium text-zinc-900">
+                {hermesStatus.bridgeOnline ? "Hermes Engine: Ready" : "Hermes Engine: Offline"}
+              </span>
+              {(hermesStatus.active || (isSendingCommand && hermesStatus.currentTool)) && (
+                <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-white border border-zinc-300 text-[11px] font-mono text-zinc-800 truncate max-w-[260px]">
+                  <Terminal className="w-3 h-3 text-zinc-600 shrink-0" />
+                  <span className="truncate">
+                    Running: {hermesStatus.currentTool || "hermes_agent"}
+                  </span>
+                </span>
+              )}
+              {!hermesStatus.active && isSendingCommand && !hermesStatus.currentTool && (
+                <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-white border border-zinc-200 text-[11px] font-mono text-zinc-600">
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <span>Running...</span>
+                </span>
+              )}
+            </div>
+
+            {(hermesStatus.active || (isSendingCommand && isDesktopMode)) && (
+              <button
+                type="button"
+                disabled={isHermesCancelling}
+                onClick={() => void handleStopHermesTask()}
+                className="flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors shrink-0"
+              >
+                <Square className="w-2.5 h-2.5 fill-current" />
+                <span>{isHermesCancelling ? "Stopping..." : "Stop Task"}</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Quick Examples Filter Pills */}
         <div className="flex flex-wrap items-center gap-1.5">
@@ -290,6 +396,7 @@ export const VoiceAndProView: React.FC = () => {
           {(
             [
               { id: "NONE", label: "Hidden" },
+              { id: "DESKTOP", label: "Desktop (Hermes)" },
               { id: "WIDGETS", label: "Screens" },
               { id: "HABITS", label: "Habits & Notes" },
               { id: "PHONE", label: "Phone" },
@@ -420,14 +527,22 @@ export const VoiceAndProView: React.FC = () => {
                 : "bg-white hover:bg-zinc-50 text-zinc-800 border-zinc-300"
             }`}
           >
-            {(hardwareSettings.micSource ?? "HOST") === "ROBOT" ? "Mic: Lobo" : "Mic: Phone"}
+            {(hardwareSettings.micSource ?? "HOST") === "ROBOT"
+              ? "Mic: Lobo"
+              : isDesktopMode
+                ? "Mic: Desktop"
+                : "Mic: Phone"}
           </button>
 
           {/* Lock ESP32 UDP Audio to Phone vs Allow PC/Phone Handoff */}
           <button
             type="button"
             onClick={() => void setVoiceHostLocked(!voiceHostLocked)}
-            title="When locked, ESP32 keeps UDP voice pinned to this phone until toggled or timed out"
+            title={
+              isDesktopMode
+                ? "When locked, ESP32 keeps UDP voice pinned to this PC until toggled or timed out"
+                : "When locked, ESP32 keeps UDP voice pinned to this phone until toggled or timed out"
+            }
             className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
               voiceHostLocked
                 ? "bg-zinc-950 text-white border-zinc-950"
@@ -435,7 +550,9 @@ export const VoiceAndProView: React.FC = () => {
             }`}
           >
             {voiceHostLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-            <span>{voiceHostLocked ? "Audio Lock: Phone" : "Audio: Auto"}</span>
+            <span>
+              {voiceHostLocked ? (isDesktopMode ? "Audio Lock: PC" : "Audio Lock: Phone") : "Audio: Auto"}
+            </span>
           </button>
 
           {/* Mic Options Collapsible Toggle */}
@@ -478,7 +595,7 @@ export const VoiceAndProView: React.FC = () => {
             <div className="text-[11px] text-zinc-700 font-medium">
               Primary: NVIDIA API (Nemotron 3.5 Lightning &amp; Nano Omni Audio)
             </div>
-            <div className="flex items-center space-x-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <input
                 type={showNvidiaPlain ? "text" : "password"}
                 value={nvidiaDraft}
@@ -548,7 +665,7 @@ export const VoiceAndProView: React.FC = () => {
 
         {/* Expanded ONLY when user clicks Voice toggle */}
         {showVoicePicker && (
-          <div className="grid grid-cols-3 gap-2 pt-2 border-t border-zinc-100">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-zinc-100">
             {personas.map((persona) => {
               const selected = subscription.voicePersona === persona.id;
               return (
@@ -587,7 +704,7 @@ export const VoiceAndProView: React.FC = () => {
           <div className="pt-2 border-t border-zinc-100 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="px-2.5 py-1.5 rounded-md bg-zinc-950 text-white text-xs font-medium">
-                Fixed Wake Word: &quot;Hey Lobo&quot; (static 6.0s listening window)
+                Fixed Wake Word: &quot;Hey Max&quot; (static 6.0s listening window)
               </div>
 
               <button

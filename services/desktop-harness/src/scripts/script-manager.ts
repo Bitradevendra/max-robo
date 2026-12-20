@@ -353,14 +353,37 @@ export class ScriptManager {
     };
   }
 
+  private resolveConfinedScriptPath(slug: string, language: ScriptLanguage): string | null {
+    try {
+      const cleanSlug = this.sanitizeScriptName(slug);
+      const ext = EXT_MAP[language];
+      if (!ext || !fs.existsSync(this.scriptsDir)) return null;
+      const realBase = fs.realpathSync(this.scriptsDir);
+      const candidate = path.resolve(realBase, `${cleanSlug}${ext}`);
+      const rel = path.relative(realBase, candidate);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+      if (!fs.existsSync(candidate)) return null;
+      const lst = fs.lstatSync(candidate);
+      if (lst.isSymbolicLink() || !lst.isFile()) return null;
+      const realTarget = fs.realpathSync(candidate);
+      const realRel = path.relative(realBase, realTarget);
+      if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) return null;
+      return realTarget;
+    } catch {
+      return null;
+    }
+  }
+
   public getManifest(rawName: string): ManagedScriptManifest | null {
     try {
       const slug = this.sanitizeScriptName(rawName);
       const metaPath = this.getMetaPath(slug);
       if (!fs.existsSync(metaPath)) return null;
       const parsed = JSON.parse(fs.readFileSync(metaPath, "utf-8")) as ManagedScriptManifest;
-      if (!fs.existsSync(parsed.filePath)) return null;
-      return parsed;
+      // Never trust filePath from .meta.json; recompute & verify realpath confinement inside scriptsDir.
+      const confined = this.resolveConfinedScriptPath(slug, parsed.language);
+      if (!confined) return null;
+      return { ...parsed, name: slug, filename: path.basename(confined), filePath: confined };
     } catch {
       return null;
     }
@@ -372,11 +395,10 @@ export class ScriptManager {
     for (const entry of fs.readdirSync(this.scriptsDir)) {
       if (!entry.endsWith(".meta.json")) continue;
       try {
-        const parsed = JSON.parse(
-          fs.readFileSync(path.join(this.scriptsDir, entry), "utf-8")
-        ) as ManagedScriptManifest;
-        if (parsed.filePath && fs.existsSync(parsed.filePath)) {
-          results.push(parsed);
+        const slug = entry.slice(0, -".meta.json".length);
+        const manifest = this.getManifest(slug);
+        if (manifest) {
+          results.push(manifest);
         }
       } catch {}
     }

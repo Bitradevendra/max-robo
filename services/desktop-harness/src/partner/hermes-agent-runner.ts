@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { EmotionId } from "@petbot/protocol";
 import type { PartnerExecutionResult, StepExecutionRecord } from "./autonomous-partner-agent.js";
 
+export const DEFAULT_HERMES_TIMEOUT_MS = 300_000 as const;
+
 export interface HermesRunnerOptions {
   readonly httpBaseUrl?: string | undefined;
   readonly authToken?: string | undefined;
@@ -12,6 +14,44 @@ export interface HermesRunnerOptions {
   readonly scriptPath?: string | undefined;
   readonly timeoutMs?: number | undefined;
   readonly fetchFn?: typeof fetch | undefined;
+}
+
+export interface HermesAiConfig {
+  readonly nvidiaApiKey?: string | undefined;
+  readonly nvidiaModel?: string | undefined;
+  readonly geminiApiKey?: string | undefined;
+  readonly openaiApiKey?: string | undefined;
+  readonly openrouterApiKey?: string | undefined;
+}
+
+function collectAiConfig(overrides?: HermesAiConfig): Record<string, string> {
+  const out: Record<string, string> = {};
+  const nvidiaKey = (overrides?.nvidiaApiKey ?? process.env["NVIDIA_API_KEY"] ?? "").trim();
+  const nvidiaModel = (overrides?.nvidiaModel ?? process.env["NVIDIA_MODEL"] ?? "").trim();
+  const geminiKey = (
+    overrides?.geminiApiKey ??
+    process.env["GEMINI_API_KEY"] ??
+    process.env["GOOGLE_API_KEY"] ??
+    ""
+  ).trim();
+  const openaiKey = (overrides?.openaiApiKey ?? process.env["OPENAI_API_KEY"] ?? "").trim();
+  const openrouterKey = (overrides?.openrouterApiKey ?? process.env["OPENROUTER_API_KEY"] ?? "").trim();
+  if (nvidiaKey) out["nvidiaApiKey"] = nvidiaKey;
+  if (nvidiaModel) out["nvidiaModel"] = nvidiaModel;
+  if (geminiKey) out["geminiApiKey"] = geminiKey;
+  if (openaiKey) out["openaiApiKey"] = openaiKey;
+  if (openrouterKey) out["openrouterApiKey"] = openrouterKey;
+  return out;
+}
+
+function buildPythonEnvOverrides(aiConfig: Record<string, string>): Record<string, string> {
+  const extra: Record<string, string> = {};
+  if (aiConfig["nvidiaApiKey"]) extra["NVIDIA_API_KEY"] = aiConfig["nvidiaApiKey"];
+  if (aiConfig["nvidiaModel"]) extra["NVIDIA_MODEL"] = aiConfig["nvidiaModel"];
+  if (aiConfig["geminiApiKey"]) extra["GEMINI_API_KEY"] = aiConfig["geminiApiKey"];
+  if (aiConfig["openaiApiKey"]) extra["OPENAI_API_KEY"] = aiConfig["openaiApiKey"];
+  if (aiConfig["openrouterApiKey"]) extra["OPENROUTER_API_KEY"] = aiConfig["openrouterApiKey"];
+  return extra;
 }
 
 export interface HermesRawOutcome {
@@ -111,68 +151,224 @@ function mapRawToPartnerResult(
  * when the voice bridge process is not currently running.
  */
 export class HermesAgentRunner {
-  private readonly httpBaseUrl: string;
-  private readonly authToken: string;
+  private readonly explicitHttpBaseUrl: string | undefined;
+  private readonly explicitAuthToken: string | undefined;
   private readonly pythonBin: string;
   private readonly scriptPath: string;
-  private readonly timeoutMs: number;
+  public readonly timeoutMs: number;
   private readonly fetchFn: typeof fetch;
 
   constructor(options: HermesRunnerOptions = {}) {
     const repoRoot = findRepoRoot();
-    this.httpBaseUrl = (
-      options.httpBaseUrl ??
-      process.env["PETBOT_HERMES_HTTP_URL"] ??
-      "http://127.0.0.1:8447"
-    ).replace(/\/$/, "");
-    this.authToken = (
-      options.authToken ??
-      process.env["PETBOT_HERMES_BRIDGE_TOKEN"] ??
-      process.env["PC_STT_AUTH_TOKEN"] ??
-      ""
-    ).trim();
+    this.explicitHttpBaseUrl = options.httpBaseUrl?.replace(/\/$/, "");
+    this.explicitAuthToken = options.authToken?.trim();
     this.pythonBin = options.pythonBin ?? resolveDefaultPythonBin(repoRoot);
     this.scriptPath =
       options.scriptPath ??
       path.join(repoRoot, "services", "pc-voice-brain", "hermes_desktop_harness.py");
-    this.timeoutMs = options.timeoutMs ?? 75_000;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_HERMES_TIMEOUT_MS;
     this.fetchFn = options.fetchFn ?? fetch;
+  }
+
+  public resolveHttpBaseUrl(): string {
+    return (
+      this.explicitHttpBaseUrl ??
+      (process.env["PETBOT_HERMES_HTTP_URL"] || "http://127.0.0.1:8447")
+    ).replace(/\/$/, "");
+  }
+
+  private resolveAuthToken(): string {
+    return (
+      this.explicitAuthToken ??
+      (process.env["PETBOT_HERMES_BRIDGE_TOKEN"] || process.env["PC_STT_AUTH_TOKEN"] || "")
+    ).trim();
+  }
+
+  private buildBridgeHeaders(jsonBody = false): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (jsonBody) {
+      headers["Content-Type"] = "application/json";
+    }
+    const token = this.resolveAuthToken();
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    return headers;
+  }
+
+  public async getHealth(timeoutMs = 2500): Promise<Record<string, unknown>> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await this.fetchFn(`${this.resolveHttpBaseUrl()}/hermes/health`, {
+        method: "GET",
+        headers: this.buildBridgeHeaders(false),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return {
+          ok: true,
+          bridgeOnline: false,
+          hermesReady: false,
+          status: res.status,
+          error: `Hermes bridge returned HTTP ${res.status}`,
+        };
+      }
+      const data = (await res.json()) as Record<string, unknown>;
+      return {
+        ...data,
+        ok: true,
+        bridgeOnline: true,
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: true,
+        bridgeOnline: false,
+        hermesReady: false,
+        error: msg,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  public async getStatus(timeoutMs = 2500): Promise<Record<string, unknown>> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await this.fetchFn(`${this.resolveHttpBaseUrl()}/hermes/status`, {
+        method: "GET",
+        headers: this.buildBridgeHeaders(false),
+        signal: controller.signal,
+      });
+      if (res.status === 404) {
+        return {
+          ok: true,
+          bridgeOnline: true,
+          active: false,
+          recentSteps: [],
+        };
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          bridgeOnline: true,
+          active: false,
+          recentSteps: [],
+          status: res.status,
+          error: `Hermes status returned HTTP ${res.status}`,
+        };
+      }
+      const data = (await res.json()) as Record<string, unknown>;
+      return {
+        ...data,
+        ok: true,
+        bridgeOnline: true,
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: true,
+        bridgeOnline: false,
+        active: false,
+        recentSteps: [],
+        error: msg,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  public async cancelActiveTask(
+    body: Record<string, unknown> = {},
+    timeoutMs = 4000
+  ): Promise<Record<string, unknown> & { ok: boolean }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await this.fetchFn(`${this.resolveHttpBaseUrl()}/hermes/cancel`, {
+        method: "POST",
+        headers: this.buildBridgeHeaders(true),
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      let parsed: Record<string, unknown> = {};
+      if (text.trim()) {
+        try {
+          const obj = JSON.parse(text);
+          if (obj && typeof obj === "object") {
+            parsed = obj as Record<string, unknown>;
+          }
+        } catch {
+          // ignore non-JSON body
+        }
+      }
+      if (!res.ok) {
+        return {
+          ...parsed,
+          ok: false,
+          bridgeOnline: true,
+          cancelled: false,
+          status: res.status,
+          error: String(parsed["error"] || `Hermes cancel returned HTTP ${res.status}`),
+        };
+      }
+      return {
+        ...parsed,
+        ok: parsed["ok"] !== false,
+        bridgeOnline: true,
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        bridgeOnline: false,
+        cancelled: false,
+        error: msg,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   public async execute(
     command: string,
-    abortSignal?: AbortSignal
+    abortSignal?: AbortSignal,
+    aiConfigOverrides?: HermesAiConfig
   ): Promise<PartnerExecutionResult> {
     const startedAt = Date.now();
     const planId = `hermes_${startedAt}_${Math.random().toString(36).slice(2, 7)}`;
+    const aiConfig = collectAiConfig(aiConfigOverrides);
 
-    const httpOutcome = await this.tryExecuteViaHttp(command, abortSignal);
+    const httpOutcome = await this.tryExecuteViaHttp(command, abortSignal, aiConfig);
     if (httpOutcome) {
       return mapRawToPartnerResult(command, planId, startedAt, httpOutcome);
     }
 
-    const cliOutcome = await this.executeViaPythonCli(command, abortSignal);
+    const cliOutcome = await this.executeViaPythonCli(command, abortSignal, aiConfig);
     return mapRawToPartnerResult(command, planId, startedAt, cliOutcome);
   }
 
   private async tryExecuteViaHttp(
     command: string,
-    abortSignal?: AbortSignal
+    abortSignal?: AbortSignal,
+    aiConfig: Record<string, string> = {}
   ): Promise<HermesRawOutcome | null> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.min(this.timeoutMs, 75_000));
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     const onAbort = () => controller.abort();
     abortSignal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (this.authToken) {
-        headers["Authorization"] = `Bearer ${this.authToken}`;
-      }
-      const res = await this.fetchFn(`${this.httpBaseUrl}/hermes/execute`, {
+      const headers = this.buildBridgeHeaders(true);
+      const payload =
+        Object.keys(aiConfig).length > 0 ? { command, aiConfig } : { command };
+      const res = await this.fetchFn(`${this.resolveHttpBaseUrl()}/hermes/execute`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ command }),
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
       if (!res.ok && res.status === 404) {
@@ -194,7 +390,8 @@ export class HermesAgentRunner {
 
   private async executeViaPythonCli(
     command: string,
-    abortSignal?: AbortSignal
+    abortSignal?: AbortSignal,
+    aiConfig: Record<string, string> = {}
   ): Promise<HermesRawOutcome> {
     if (!fs.existsSync(this.scriptPath)) {
       return {
@@ -209,7 +406,7 @@ export class HermesAgentRunner {
     return new Promise<HermesRawOutcome>((resolve) => {
       const child = spawn(this.pythonBin, [this.scriptPath], {
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env },
+        env: { ...process.env, ...buildPythonEnvOverrides(aiConfig) },
         windowsHide: true,
       });
 

@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from pathlib import Path
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -40,9 +41,17 @@ QUICK_URLS: dict[str, tuple[str, str]] = {
     "chatgpt": ("ChatGPT", "https://chatgpt.com"),
     "gemini": ("Gemini", "https://gemini.google.com"),
     "claude": ("Claude", "https://claude.ai"),
+    "perplexity": ("Perplexity", "https://www.perplexity.ai"),
+    "grok": ("Grok", "https://grok.com"),
     "reddit": ("Reddit", "https://www.reddit.com"),
     "whatsapp": ("WhatsApp Web", "https://web.whatsapp.com"),
     "spotify": ("Spotify Web", "https://open.spotify.com"),
+    "linkedin": ("LinkedIn", "https://www.linkedin.com"),
+    "instagram": ("Instagram", "https://www.instagram.com"),
+    "notion": ("Notion", "https://www.notion.so"),
+    "figma": ("Figma", "https://www.figma.com"),
+    "x": ("X", "https://x.com"),
+    "twitter": ("X", "https://x.com"),
     "localhost": ("localhost", "http://127.0.0.1:8080"),
 }
 
@@ -117,6 +126,25 @@ WINDOWS_APP_BINARIES: dict[str, tuple[str, list[str]]] = {
     "camera": ("Camera", ["microsoft.windows.camera:"]),
     "spotify": ("Spotify", ["spotify.exe"]),
     "discord": ("Discord", ["Discord.exe", "discord"]),
+    "task manager": ("Task Manager", ["taskmgr.exe"]),
+    "taskmgr": ("Task Manager", ["taskmgr.exe"]),
+    "paint": ("Paint", ["mspaint.exe"]),
+    "mspaint": ("Paint", ["mspaint.exe"]),
+    "ms paint": ("Paint", ["mspaint.exe"]),
+    "painting": ("Paint", ["mspaint.exe"]),
+    "paint app": ("Paint", ["mspaint.exe"]),
+    "cmd": ("Command Prompt", ["cmd.exe"]),
+    "command prompt": ("Command Prompt", ["cmd.exe"]),
+    "snipping tool": ("Snipping Tool", ["SnippingTool.exe"]),
+    "snip": ("Snipping Tool", ["SnippingTool.exe"]),
+    "photos": ("Photos", ["ms-photos:"]),
+    "store": ("Microsoft Store", ["ms-windows-store:"]),
+    "microsoft store": ("Microsoft Store", ["ms-windows-store:"]),
+    "word": ("Microsoft Word", ["winword.exe"]),
+    "excel": ("Microsoft Excel", ["excel.exe"]),
+    "powerpoint": ("Microsoft PowerPoint", ["powerpnt.exe"]),
+    "vlc": ("VLC", ["vlc.exe", r"C:\Program Files\VideoLAN\VLC\vlc.exe"]),
+    "telegram": ("Telegram", ["Telegram.exe"]),
 }
 
 _DESKTOP_TOOLS_REGISTERED = False
@@ -358,8 +386,24 @@ def chrome_control(action: str, target: str = "") -> str:
         if not found:
             return json.dumps({"ok": False, "error": "Google Chrome binary is not installed."})
         _, exe = found
-        ok = launch_detached([exe, "--remote-debugging-port=9222"])
-        return json.dumps({"ok": ok, "action": act, "port": 9222, "binary": exe})
+        # Chrome 136+ blocks --remote-debugging-port on the default profile; always pass a dedicated profile dir.
+        profile_dir = (
+            os.getenv("LOBO_CHROME_CDP_PROFILE")
+            or str(Path(__file__).resolve().parents[2] / ".tmp" / "chrome-cdp-profile")
+        )
+        Path(profile_dir).mkdir(parents=True, exist_ok=True)
+        cmd = [
+            exe,
+            "--remote-debugging-port=9222",
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        if tgt:
+            resolved = resolve_quick_url(tgt)
+            cmd.append(resolved[1] if resolved else (tgt if "://" in tgt else f"https://{tgt}"))
+        ok = launch_detached(cmd)
+        return json.dumps({"ok": ok, "action": act, "port": 9222, "profileDir": profile_dir, "binary": exe})
 
     if act == "list_tabs":
         try:
@@ -431,6 +475,8 @@ def chrome_control(action: str, target: str = "") -> str:
 def desktop_app(action: str, app_name: str = "") -> str:
     """Launch or focus an Ubuntu desktop app cleanly without shell guessing."""
     act = (action or "launch").strip().lower()
+    if act in ("open", "start", "run", ""):
+        act = "launch"
     name = (app_name or "").strip()
     if not name:
         return json.dumps({"ok": False, "error": "app_name is required."})
@@ -452,7 +498,7 @@ def desktop_app(action: str, app_name: str = "") -> str:
                         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
                         capture_output=True,
                         text=True,
-                        timeout=3.5,
+                        timeout=8.0,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                     out = res.stdout.strip()
@@ -462,6 +508,12 @@ def desktop_app(action: str, app_name: str = "") -> str:
                     pass
             return json.dumps({"ok": False, "error": f"Application '{name}' not found."})
         display, exe = found
+        if sys.platform == "win32" and exe.endswith(":"):
+            try:
+                os.startfile(exe)  # type: ignore[attr-defined]
+                return json.dumps({"ok": True, "action": "launch", "app": display, "binary": exe, "via": "uri"})
+            except Exception as exc:
+                return json.dumps({"ok": False, "error": f"Could not open '{display}': {exc}"})
         ok = launch_detached([exe])
         return json.dumps({"ok": ok, "action": "launch", "app": display, "binary": exe})
 

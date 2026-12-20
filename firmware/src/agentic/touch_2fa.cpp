@@ -283,7 +283,8 @@ void Touch2FAManager::handleChallenge(const uint8_t* payload, size_t len) {
     if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
 #endif
 
-    // Preempt screen: Alert audio chime + Alert expression
+    // Clear bottom listening/task overlays and preempt screen: Alert chime + Alert expression
+    petbot::firmware::ui::UIManager::instance().setListeningHud(false, 0, "");
     petbot::hal::AudioHal::instance().playProceduralSound(petbot::hal::SoundId::AlarmChime);
     petbot::firmware::ui::ExpressionEngine::instance().setEmotion(petbot::protocol::EmotionId::Alert);
 
@@ -291,12 +292,12 @@ void Touch2FAManager::handleChallenge(const uint8_t* payload, size_t len) {
                   nextChallenge.actionTitle, nextChallenge.riskTier, nextChallenge.expiresInMs);
 }
 
-void Touch2FAManager::sendResponse(const char* decision, uint32_t touchTimestampMs) {
+void Touch2FAManager::sendResponse(const ActiveChallenge& challengeSnap, const char* decision, uint32_t touchTimestampMs) {
     char sigHex[129]{0};
-    computeSignature(m_challenge.challengeId, m_challenge.nonce, decision, touchTimestampMs, sigHex);
+    computeSignature(challengeSnap.challengeId, challengeSnap.nonce, decision, touchTimestampMs, sigHex);
 
     JsonDocument doc;
-    doc["challengeId"] = m_challenge.challengeId;
+    doc["challengeId"] = challengeSnap.challengeId;
     doc["decision"] = decision;
     doc["touchTimestampMs"] = touchTimestampMs;
     doc["signatureHex"] = sigHex;
@@ -315,6 +316,36 @@ void Touch2FAManager::sendResponse(const char* decision, uint32_t touchTimestamp
     Serial.printf("[Touch2FA] Response sent: Decision=%s, SigLen=%u\n", decision, static_cast<unsigned>(strlen(sigHex)));
 }
 
+void Touch2FAManager::dismissModal(const char* challengeId, bool approved) {
+#ifdef ESP32
+    if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return;
+    }
+#endif
+    bool matched = false;
+    if (m_challenge.active) {
+        if (challengeId == nullptr || challengeId[0] == '\0' ||
+            std::strcmp(m_challenge.challengeId, challengeId) == 0) {
+            m_challenge.active = false;
+            m_resolution = approved ? ModalResolution::Approved : ModalResolution::Denied;
+            m_resolutionStartMs = millis();
+            matched = true;
+        }
+    }
+#ifdef ESP32
+    if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+    if (matched) {
+        petbot::hal::AudioHal::instance().playProceduralSound(
+            approved ? petbot::hal::SoundId::HappyTrill : petbot::hal::SoundId::Tick
+        );
+        petbot::firmware::ui::ExpressionEngine::instance().setTemporaryEmotion(
+            approved ? petbot::protocol::EmotionId::Happy : petbot::protocol::EmotionId::Focused,
+            1500
+        );
+    }
+}
+
 bool Touch2FAManager::handleTouch(const TouchGestureEvent& evt) {
 #ifdef ESP32
     if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
@@ -331,6 +362,13 @@ bool Touch2FAManager::handleTouch(const TouchGestureEvent& evt) {
 
     const uint32_t now = millis();
     const uint32_t touchTs = std::max<uint32_t>(1U, now);
+    // 180ms guard against accidental palm/ear bounce right as the 2FA modal preempts the screen
+    if (now >= m_challenge.startMs && (now - m_challenge.startMs) < 180u) {
+#ifdef ESP32
+        if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
+#endif
+        return true;
+    }
 
     // 0. Physical Side Flank Sensor or 2-Sensor Dual Tap = TOGGLE DETAILS / INSPECT
     if (evt.gesture == petbot::hal::TouchGesture::SideTap ||
@@ -344,14 +382,15 @@ bool Touch2FAManager::handleTouch(const TouchGestureEvent& evt) {
         return true;
     }
 
-    // 1. Physical Left Head Sensor = REJECT / DENY (Explicit Cancellation)
-    if (evt.gesture == petbot::hal::TouchGesture::LeftTap ||
-        evt.gesture == petbot::hal::TouchGesture::LeftDoubleTap ||
-        evt.gesture == petbot::hal::TouchGesture::LeftLongPress ||
+    // 1. Physical Right Head Sensor = DENY / REJECT (Explicit Cancellation, fail-closed on ambiguous holds)
+    if (evt.gesture == petbot::hal::TouchGesture::RightTap ||
+        evt.gesture == petbot::hal::TouchGesture::RightDoubleTap ||
+        evt.gesture == petbot::hal::TouchGesture::RightLongPress ||
+        evt.gesture == petbot::hal::TouchGesture::RightPinchTap ||
+        evt.gesture == petbot::hal::TouchGesture::RightPinchLongPress ||
         evt.gesture == petbot::hal::TouchGesture::CrossChordTap ||
         evt.gesture == petbot::hal::TouchGesture::CrossChordLongPress ||
         evt.gesture == petbot::hal::TouchGesture::LongPress) {
-        
         m_challenge.active = false;
         m_resolution = ModalResolution::Denied;
         m_resolutionStartMs = now;
@@ -359,8 +398,7 @@ bool Touch2FAManager::handleTouch(const TouchGestureEvent& evt) {
 #ifdef ESP32
         if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
 #endif
-        m_challenge = snap;
-        sendResponse("DENIED_LONG_PRESS", touchTs);
+        sendResponse(snap, "DENIED_LONG_PRESS", touchTs);
 
         petbot::hal::AudioHal::instance().playProceduralSound(petbot::hal::SoundId::AlarmChime);
         petbot::firmware::ui::ExpressionEngine::instance().setTemporaryEmotion(
@@ -369,21 +407,20 @@ bool Touch2FAManager::handleTouch(const TouchGestureEvent& evt) {
         return true;
     }
 
-    // 2. Physical Right Head Sensor & Right Pinch = APPROVE / AUTHORIZE (Cryptographic Approval)
-    if (evt.gesture == petbot::hal::TouchGesture::RightTap ||
-        evt.gesture == petbot::hal::TouchGesture::RightDoubleTap ||
-        evt.gesture == petbot::hal::TouchGesture::RightLongPress ||
-        evt.gesture == petbot::hal::TouchGesture::RightPinchTap ||
-        evt.gesture == petbot::hal::TouchGesture::RightPinchLongPress ||
+    // 2. Physical Left Head Sensor = APPROVE / AUTHORIZE (Cryptographic Hardware Approval)
+    if (evt.gesture == petbot::hal::TouchGesture::LeftTap ||
+        evt.gesture == petbot::hal::TouchGesture::LeftDoubleTap ||
+        evt.gesture == petbot::hal::TouchGesture::LeftLongPress ||
         evt.gesture == petbot::hal::TouchGesture::SingleTap) {
 
         m_challenge.active = false;
         m_resolution = ModalResolution::Approved;
         m_resolutionStartMs = now;
+        const ActiveChallenge snap = m_challenge;
 #ifdef ESP32
         if (m_mutex != nullptr) xSemaphoreGive(m_mutex);
 #endif
-        sendResponse("APPROVED_SINGLE_TAP", touchTs);
+        sendResponse(snap, "APPROVED_SINGLE_TAP", touchTs);
 
         petbot::hal::AudioHal::instance().playProceduralSound(petbot::hal::SoundId::HappyTrill);
         petbot::firmware::ui::ExpressionEngine::instance().setTemporaryEmotion(
@@ -402,6 +439,7 @@ bool Touch2FAManager::handleTouch(const TouchGestureEvent& evt) {
 void Touch2FAManager::update(uint32_t nowMs) {
     bool timedOut = false;
     bool clearedBadge = false;
+    ActiveChallenge timeoutSnap{};
 
 #ifdef ESP32
     if (m_mutex != nullptr && xSemaphoreTake(m_mutex, pdMS_TO_TICKS(10)) != pdTRUE) {
@@ -414,6 +452,7 @@ void Touch2FAManager::update(uint32_t nowMs) {
             m_challenge.active = false;
             m_resolution = ModalResolution::Denied;
             m_resolutionStartMs = nowMs;
+            timeoutSnap = m_challenge;
             timedOut = true;
         }
     }
@@ -429,7 +468,7 @@ void Touch2FAManager::update(uint32_t nowMs) {
 #endif
 
     if (timedOut) {
-        sendResponse("TIMEOUT", std::max<uint32_t>(1U, nowMs));
+        sendResponse(timeoutSnap, "TIMEOUT", std::max<uint32_t>(1U, nowMs));
     }
 
     if (timedOut) {
@@ -550,15 +589,15 @@ void Touch2FAManager::render(Canvas128x160& canvas) noexcept {
                         petbot::hal::colors::Gray, petbot::hal::colors::Black, 1, true);
     }
 
-    // Physical Instruction Footer (Outlined DENY vs Solid White APPROVE)
-    canvas.fillRoundRect(8, 93, 68, 30, 4, petbot::hal::colors::Black);
-    canvas.drawRoundRect(8, 93, 68, 30, 4, petbot::hal::colors::Gray);
-    canvas.drawText(22, 97, "[LEFT]", petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
-    canvas.drawText(22, 109, "REJECT", petbot::hal::colors::White, petbot::hal::colors::Black, 1, true);
+    // Physical Instruction Footer (Solid White LEFT=APPROVE vs Outlined RIGHT=DENY)
+    canvas.fillRoundRect(8, 93, 68, 30, 4, petbot::hal::colors::White);
+    canvas.drawText(24, 97, "[LEFT]", petbot::hal::colors::Black, petbot::hal::colors::White, 1, true);
+    canvas.drawText(21, 109, "APPROVE", petbot::hal::colors::Black, petbot::hal::colors::White, 1, true);
 
-    canvas.fillRoundRect(84, 93, 68, 30, 4, petbot::hal::colors::White);
-    canvas.drawText(95, 97, "[RIGHT]", petbot::hal::colors::Black, petbot::hal::colors::White, 1, true);
-    canvas.drawText(95, 109, "APPROVE", petbot::hal::colors::Black, petbot::hal::colors::White, 1, true);
+    canvas.fillRoundRect(84, 93, 68, 30, 4, petbot::hal::colors::Black);
+    canvas.drawRoundRect(84, 93, 68, 30, 4, petbot::hal::colors::Gray);
+    canvas.drawText(97, 97, "[RIGHT]", petbot::hal::colors::LightGray, petbot::hal::colors::Black, 1, true);
+    canvas.drawText(106, 109, "DENY", petbot::hal::colors::White, petbot::hal::colors::Black, 1, true);
 }
 
 } // namespace petbot::firmware::agentic

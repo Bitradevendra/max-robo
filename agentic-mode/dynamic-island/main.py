@@ -107,7 +107,7 @@ class ControlBall(QPushButton):
         self._current_anim.addAnimation(s_anim)
         
         if delay > 0:
-            QTimer.singleShot(delay, self._current_anim.start)
+            QTimer.singleShot(delay, Qt.TimerType.CoarseTimer, self._current_anim.start)
         else:
             self._current_anim.start()
 
@@ -294,6 +294,7 @@ class DynamicIsland(QWidget):
         self.month_bg_anim.setEasingCurve(QEasingCurve.Type.InOutSine)
 
         self.power_timer = QTimer(self)
+        self.power_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self.power_timer.timeout.connect(self.check_power_status)
         self.power_timer.start(2000)
         
@@ -356,7 +357,7 @@ class DynamicIsland(QWidget):
         
                                   
         self.event_title, self.event_text = "", ""
-        self.revert_timer = QTimer(self); self.revert_timer.setSingleShot(True); self.revert_timer.timeout.connect(lambda: self.change_state("Idle"))
+        self.revert_timer = QTimer(self); self.revert_timer.setTimerType(Qt.TimerType.CoarseTimer); self.revert_timer.setSingleShot(True); self.revert_timer.timeout.connect(lambda: self.change_state("Idle"))
         self.hover_delay_timer = QTimer(self)
         self.hover_delay_timer.setSingleShot(True)
         self.hover_delay_timer.timeout.connect(self._on_hover_delay_elapsed)
@@ -372,7 +373,7 @@ class DynamicIsland(QWidget):
         if hasattr(self, "brain_client"):
             self.brain_client.start()
         
-        self.master_timer = QTimer(self); self.master_timer.timeout.connect(self.update_content); self.master_timer.start(1000)
+        self.master_timer = QTimer(self); self.master_timer.setTimerType(Qt.TimerType.CoarseTimer); self.master_timer.timeout.connect(self.update_content); self.master_timer.start(1000)
         self.anim_timer = QTimer(self); self.anim_timer.timeout.connect(self.update_animation); self.anim_timer.start(16)
         self.hit_timer = QTimer(self); self.hit_timer.timeout.connect(self.check_mouse_position); self.hit_timer.start(25)
         
@@ -554,15 +555,20 @@ class DynamicIsland(QWidget):
         can_anim = (self.current_state in ("Hover", "Notify") and self.features[self.current_feature_index] == "media") or\
                    (self.current_state == "Idle" and self.features[self.current_feature_index] == "media" and self.media_state in ("Playing", "Paused"))
 
-        if self.lobo_state == "WAITING_2FA":
+        if self.lobo_state in ("WAITING_2FA", "WAITING_PASSKEY"):
             pulse = 0.5 + 0.5 * math.sin(self.gradient_phase * 8.0 * math.pi)
             warn_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            warn_grad.setColorAt(0.0, QColor(127, 29, 29, int(130 + 60 * pulse)))
-            warn_grad.setColorAt(1.0, QColor(146, 64, 14, int(110 + 50 * pulse)))
+            if self.lobo_state == "WAITING_PASSKEY":
+                warn_grad.setColorAt(0.0, QColor(120, 53, 15, int(130 + 50 * pulse)))
+                warn_grad.setColorAt(1.0, QColor(30, 58, 138, int(110 + 50 * pulse)))
+                border_color = QColor("#f59e0b") if pulse > 0.45 else QColor("#38bdf8")
+            else:
+                warn_grad.setColorAt(0.0, QColor(127, 29, 29, int(130 + 60 * pulse)))
+                warn_grad.setColorAt(1.0, QColor(146, 64, 14, int(110 + 50 * pulse)))
+                border_color = QColor("#ef4444") if pulse > 0.45 else QColor("#f59e0b")
             painter.setBrush(warn_grad)
             painter.setPen(Qt.PenStyle.NoPen)
             self._draw_shape(painter, rect, radius)
-            border_color = QColor("#ef4444") if pulse > 0.45 else QColor("#f59e0b")
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(border_color, 2.2))
             self._draw_shape(painter, p_rect, radius)
@@ -706,6 +712,8 @@ class DynamicIsland(QWidget):
     charging_phase = pyqtProperty(float, get_charging_phase, set_charging_phase)
 
     def setup_autostart(self):
+        if os.getenv("LOBO_ENABLE_AUTOSTART", "0").strip().lower() not in ("1", "true", "yes"):
+            return
         try:
             app_path = sys.executable if getattr(sys, 'frozen', False) else f'"{sys.executable}" "{sys.argv[0]}"'
             key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE)
@@ -741,7 +749,7 @@ class DynamicIsland(QWidget):
         )
         self.btn_voice.setObjectName("MediaButton")
         self.btn_voice.setFixedSize(26, 26)
-        self.btn_voice.setToolTip("Ask LOBO (Ctrl+Shift+L)")
+        self.btn_voice.setToolTip("Ask Max (Ctrl+Shift+L)")
         self.btn_voice.clicked.connect(self.trigger_lobo_voice)
         self.btn_voice.show()
         self.perf_widget = QWidget(); self.perf_layout = QHBoxLayout(self.perf_widget); self.perf_layout.setContentsMargins(0, 0, 0, 0); self.perf_layout.setSpacing(8)
@@ -814,6 +822,9 @@ class DynamicIsland(QWidget):
         self.brain_client.transcript_received.connect(self.on_brain_transcript_received)
         self.brain_client.island_config_received.connect(self.apply_island_config)
         self.brain_client.island_test_received.connect(self.on_island_test_received)
+        self.brain_client.passkey_challenge_received.connect(self.on_brain_passkey_challenge)
+        self.brain_client.passkey_status_received.connect(self.on_brain_passkey_status)
+        self.brain_client.passkey_resolved_received.connect(self.on_brain_passkey_resolved)
 
     def update_island_geometry(self, rect, radius):
         if not hasattr(self, 'island_root'): return
@@ -1381,7 +1392,7 @@ class DynamicIsland(QWidget):
         self.dash_conn_label = QLabel("Brain Offline")
         self.dash_conn_label.setStyleSheet("font-size: 10px; color: #94a3b8; border: none; background: transparent;")
         self.dash_voice_btn = _PillActionButton(
-            "Ask LOBO (Ctrl+Shift+L)",
+            "Ask Max (Ctrl+Shift+L)",
             icon=qta.icon("mdi.microphone", color="white"),
             on_press_cancel=self._cancel_hover_expand,
             parent=self,
@@ -1401,7 +1412,7 @@ class DynamicIsland(QWidget):
         top_row.addWidget(self.dash_voice_btn)
         vc_layout.addLayout(top_row)
 
-        self.dash_reply_label = QLabel("Click Ask LOBO or press Ctrl+Shift+L to speak.")
+        self.dash_reply_label = QLabel("Click Ask Max, press Ctrl+Shift+L, or say \"Hey Max\".")
         self.dash_reply_label.setWordWrap(True)
         self.dash_reply_label.setStyleSheet("font-size: 11px; color: #e2e8f0; border: none; background: transparent;")
         vc_layout.addWidget(self.dash_reply_label)
@@ -1461,6 +1472,52 @@ class DynamicIsland(QWidget):
         self.dash_2fa_card.hide()
         root.addWidget(self.dash_2fa_card)
 
+        # 2b. Per-Connection Desktop Passkey Card (shown on first task after Max connects)
+        self.dash_passkey_card = QFrame()
+        self.dash_passkey_card.setStyleSheet(
+            "QFrame { background-color: rgba(56, 189, 248, 22); border: 1px solid rgba(56, 189, 248, 120); border-radius: 14px; }"
+        )
+        pk_layout = QVBoxLayout(self.dash_passkey_card)
+        pk_layout.setContentsMargins(12, 10, 12, 10)
+        pk_layout.setSpacing(6)
+        pk_hdr = QLabel("SESSION PASSKEY REQUIRED")
+        pk_hdr.setStyleSheet("font-size: 9px; font-weight: 800; color: #38bdf8; letter-spacing: 0.8px; border: none; background: transparent;")
+        self.dash_passkey_msg_label = QLabel("Enter passkey to unlock Max Lobo for this session.")
+        self.dash_passkey_msg_label.setWordWrap(True)
+        self.dash_passkey_msg_label.setStyleSheet("font-size: 11px; color: #e2e8f0; border: none; background: transparent;")
+        self.dash_passkey_input = QLineEdit()
+        self.dash_passkey_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.dash_passkey_input.setPlaceholderText("Enter passkey")
+        self.dash_passkey_input.setMaxLength(32)
+        self.dash_passkey_input.setStyleSheet(
+            "QLineEdit { background-color: rgba(15, 23, 42, 200); border: 1px solid rgba(148, 163, 184, 120); "
+            "border-radius: 8px; color: #ffffff; padding: 6px 10px; font-size: 13px; }"
+            "QLineEdit:focus { border: 1px solid #38bdf8; }"
+        )
+        self.dash_passkey_input.returnPressed.connect(self.submit_passkey)
+        pk_btn_row = QHBoxLayout()
+        pk_btn_row.setSpacing(8)
+        self.dash_pk_unlock_btn = QPushButton("Unlock")
+        self.dash_pk_unlock_btn.setStyleSheet(
+            "QPushButton { background-color: #0284c7; color: #ffffff; border: none; border-radius: 8px; padding: 6px 12px; font-weight: 700; font-size: 11px; }"
+            "QPushButton:hover { background-color: #0369a1; }"
+        )
+        self.dash_pk_unlock_btn.clicked.connect(self.submit_passkey)
+        self.dash_pk_cancel_btn = QPushButton("Cancel")
+        self.dash_pk_cancel_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(255, 255, 255, 24); color: #e2e8f0; border: none; border-radius: 8px; padding: 6px 12px; font-weight: 600; font-size: 11px; }"
+            "QPushButton:hover { background-color: rgba(255, 255, 255, 42); }"
+        )
+        self.dash_pk_cancel_btn.clicked.connect(self.cancel_passkey)
+        pk_btn_row.addWidget(self.dash_pk_unlock_btn)
+        pk_btn_row.addWidget(self.dash_pk_cancel_btn)
+        pk_layout.addWidget(pk_hdr)
+        pk_layout.addWidget(self.dash_passkey_msg_label)
+        pk_layout.addWidget(self.dash_passkey_input)
+        pk_layout.addLayout(pk_btn_row)
+        self.dash_passkey_card.hide()
+        root.addWidget(self.dash_passkey_card)
+
         # 3. Live Media Widget
         self._dash_media_widgets = self._build_media_card_widgets()
         self.dash_media_card = self._dash_media_widgets["card"]
@@ -1499,6 +1556,8 @@ class DynamicIsland(QWidget):
         h = 176
         if self.lobo_state == "WAITING_2FA" and self.island_remote_cfg.get("show_2fa_buttons", True):
             h += 102
+        if self.lobo_state == "WAITING_PASSKEY":
+            h += 126
         if self._has_active_media() and self.island_remote_cfg.get("show_media_pill", True):
             h += 88
         return int(round(self.DASH_W * self._size_scale)), h
@@ -1544,6 +1603,7 @@ class DynamicIsland(QWidget):
             "TOOL_CALL": "#f59e0b",
             "SPEAKING": "#22c55e",
             "WAITING_2FA": "#ef4444",
+            "WAITING_PASSKEY": "#f59e0b",
             "HAPPY": "#4ade80",
         }
         col = state_colors.get(self.lobo_state, "#38bdf8")
@@ -1560,7 +1620,7 @@ class DynamicIsland(QWidget):
         snippet = (
             self.lobo_detail
             if self.lobo_state not in ("IDLE", "HAPPY") and self.lobo_detail
-            else (self.lobo_last_reply or self.lobo_detail or "Click Ask LOBO or press Ctrl+Shift+L.")
+            else (self.lobo_last_reply or self.lobo_detail or "Click Ask Max, press Ctrl+Shift+L, or say \"Hey Max\".")
         )
         snippet_str = str(snippet).strip()
         if len(snippet_str) > 130:
@@ -1577,6 +1637,9 @@ class DynamicIsland(QWidget):
                 or "Approve sensitive action"
             )
             self.dash_2fa_action_label.setText(str(action_title)[:88])
+
+        if hasattr(self, "dash_passkey_card"):
+            self.dash_passkey_card.setVisible(self.lobo_state == "WAITING_PASSKEY")
 
         self._sync_media_widgets()
 
@@ -1604,7 +1667,7 @@ class DynamicIsland(QWidget):
             self.island_remote_cfg.get("hover_to_expand", True)
             and self.current_state == "Idle"
             and not self.is_dialog_open
-            and self.lobo_state != "WAITING_2FA"
+            and self.lobo_state not in ("WAITING_2FA", "WAITING_PASSKEY")
         ):
             self.change_state("Hover")
 
@@ -1613,7 +1676,7 @@ class DynamicIsland(QWidget):
             self.island_remote_cfg.get("hover_to_expand", True)
             and self.current_state == "Idle"
             and not self.is_dialog_open
-            and self.lobo_state != "WAITING_2FA"
+            and self.lobo_state not in ("WAITING_2FA", "WAITING_PASSKEY")
             and not self.hover_delay_timer.isActive()
         ):
             self.hover_delay_timer.start(180)
@@ -1635,6 +1698,56 @@ class DynamicIsland(QWidget):
             self.lobo_detail = "Denied from Dynamic Island"
             self._sync_lobo_dashboard()
 
+    def submit_passkey(self):
+        if not hasattr(self, "dash_passkey_input") or not hasattr(self, "brain_client"):
+            return
+        val = self.dash_passkey_input.text().strip()
+        if not val:
+            return
+        self.brain_client.send_passkey_submit(val)
+        self.dash_passkey_input.clear()
+
+    def cancel_passkey(self):
+        if hasattr(self, "dash_passkey_input"):
+            self.dash_passkey_input.clear()
+        if hasattr(self, "brain_client"):
+            self.brain_client.send_passkey_cancel()
+
+    def on_brain_passkey_challenge(self, info):
+        msg = str((info or {}).get("prompt") or "Enter passkey to unlock Max Lobo for this session.")
+        self.lobo_state = "WAITING_PASSKEY"
+        self.lobo_detail = "Passkey Required"
+        if hasattr(self, "dash_passkey_msg_label"):
+            self.dash_passkey_msg_label.setText(msg)
+            self.dash_passkey_msg_label.setStyleSheet("font-size: 11px; color: #e2e8f0; border: none; background: transparent;")
+        if hasattr(self, "dash_passkey_input"):
+            self.dash_passkey_input.clear()
+        self.execute_liquid_transition()
+        self.update_feature_view()
+        self.raise_()
+        self.activateWindow()
+        if hasattr(self, "dash_passkey_input"):
+            QTimer.singleShot(120, Qt.TimerType.CoarseTimer, self.dash_passkey_input.setFocus)
+
+    def on_brain_passkey_status(self, info):
+        err = str((info or {}).get("error") or "Wrong passkey.")
+        if hasattr(self, "dash_passkey_msg_label"):
+            self.dash_passkey_msg_label.setText(err)
+            self.dash_passkey_msg_label.setStyleSheet("font-size: 11px; font-weight: 700; color: #fca5a5; border: none; background: transparent;")
+        if hasattr(self, "dash_passkey_input"):
+            self.dash_passkey_input.clear()
+            self.dash_passkey_input.setFocus()
+
+    def on_brain_passkey_resolved(self, info):
+        ok = bool((info or {}).get("ok", False))
+        if hasattr(self, "dash_passkey_input"):
+            self.dash_passkey_input.clear()
+        if self.lobo_state == "WAITING_PASSKEY":
+            self.lobo_state = "THINKING" if ok else "IDLE"
+            self.lobo_detail = "Unlocked!" if ok else str((info or {}).get("error") or "Locked")
+            self.execute_liquid_transition()
+        self.update_feature_view()
+
 
 
     def _format_lobo_ticker(self):
@@ -1653,9 +1766,11 @@ class DynamicIsland(QWidget):
             return text[:42] + ("..." if len(text) > 42 else "")
         if state == "WAITING_2FA":
             return "2FA CONSENT REQUIRED"
+        if state == "WAITING_PASSKEY":
+            return "PASSKEY REQUIRED"
         if state == "HAPPY":
-            return detail[:32] if detail else "LOBO Happy!"
-        return "LOBO Ready"
+            return detail[:32] if detail else "Max Happy!"
+        return "Max Ready"
 
     def on_brain_connection_changed(self, connected):
         was_connected = self.brain_connected
@@ -1788,7 +1903,7 @@ class DynamicIsland(QWidget):
         now = time.monotonic()
         if (now - self._last_voice_trigger_ts) < 0.6:
             return
-        if self.lobo_state in ("LISTENING", "THINKING", "TOOL_CALL", "WAITING_2FA"):
+        if self.lobo_state in ("LISTENING", "THINKING", "TOOL_CALL", "WAITING_2FA", "WAITING_PASSKEY"):
             return
         self._cancel_hover_expand()
         if hasattr(self, "brain_client") and self.brain_client.send_voice_trigger():
@@ -1798,7 +1913,7 @@ class DynamicIsland(QWidget):
                 self.update_content()
                 self._sync_lobo_dashboard()
         else:
-            self.show_notification("LOBO Brain", "Offline", f"Cannot reach {getattr(self.brain_client, 'ws_url', 'BrainBus')}")
+            self.show_notification("Max Brain", "Offline", f"Cannot reach {getattr(self.brain_client, 'ws_url', 'BrainBus')}")
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and not self.is_editing_tasks:
@@ -1829,11 +1944,11 @@ class DynamicIsland(QWidget):
         show_face = bool(self.island_remote_cfg.get("show_mini_face", True))
         show_media = bool(self.island_remote_cfg.get("show_media_pill", True))
         show_voice = bool(self.island_remote_cfg.get("show_voice_transcript", True))
-        if self.lobo_state == "WAITING_2FA":
-            self.lobo_eyes.set_state("WAITING_2FA")
+        if self.lobo_state in ("WAITING_2FA", "WAITING_PASSKEY"):
+            self.lobo_eyes.set_state("WAITING_2FA" if self.lobo_state == "WAITING_2FA" else "THINKING")
             self.lobo_eyes.setVisible(show_face)
             self.status_icon.hide()
-            self.status_text.setText("2FA CONSENT REQUIRED")
+            self.status_text.setText("2FA CONSENT REQUIRED" if self.lobo_state == "WAITING_2FA" else "PASSKEY REQUIRED")
             self._sync_lobo_dashboard()
             self.update()
             return
@@ -1843,7 +1958,7 @@ class DynamicIsland(QWidget):
                 self.status_icon.hide()
                 self.lobo_eyes.set_state(self.lobo_state)
                 self.lobo_eyes.setVisible(show_face)
-                self.status_text.setText(self._format_lobo_ticker() if show_voice else f"LOBO {self.lobo_state}")
+                self.status_text.setText(self._format_lobo_ticker() if show_voice else f"Max {self.lobo_state}")
                 self.update()
                 return
 
@@ -1876,7 +1991,7 @@ class DynamicIsland(QWidget):
                 self.lobo_eyes.set_state("IDLE")
                 self.lobo_eyes.setVisible(show_face)
                 now = datetime.datetime.now(); ts = now.strftime("%I:%M %p").lstrip("0")
-                self.status_text.setText(f"LOBO · {ts}")
+                self.status_text.setText(f"Max · {ts}")
             else:
                 self.lobo_eyes.set_state("IDLE")
                 self.lobo_eyes.setVisible(show_face)
@@ -1968,7 +2083,7 @@ class DynamicIsland(QWidget):
             self.month_panel,
             self.basics_panel,
         )
-        if self.lobo_state == "WAITING_2FA":
+        if self.lobo_state in ("WAITING_2FA", "WAITING_PASSKEY"):
             for p in all_panels:
                 p.setVisible(p is self.lobo_dashboard_panel)
             self.perf_widget.hide(); self.media_controls.hide()
@@ -2005,7 +2120,7 @@ class DynamicIsland(QWidget):
             self.status_icon.hide()
             self.lobo_eyes.set_state(self.lobo_state)
             self.lobo_eyes.show()
-            self.status_text.setText("LOBO Control Center")
+            self.status_text.setText("Max Control Center")
             self._sync_lobo_dashboard()
         elif feature == "perf":
             self.lobo_eyes.hide(); self.status_icon.show()
@@ -2127,7 +2242,7 @@ class DynamicIsland(QWidget):
 
     def execute_liquid_transition(self):
         if self.is_charging: w, h = 850, 40
-        elif self.lobo_state == "WAITING_2FA":
+        elif self.lobo_state in ("WAITING_2FA", "WAITING_PASSKEY"):
             w, h = self._get_lobo_dashboard_size()
         elif self.current_state == "Idle":
             if self.lobo_state in ("LISTENING", "THINKING", "TOOL_CALL", "SPEAKING"):
@@ -2159,7 +2274,7 @@ class DynamicIsland(QWidget):
         def set_bg_target(anim, current_val, target_val):
             anim.stop(); anim.setStartValue(current_val); anim.setEndValue(target_val); anim.start()
 
-        is_hover = (self.current_state != "Idle" and self.current_state != "Notify" and self.lobo_state != "WAITING_2FA")
+        is_hover = (self.current_state != "Idle" and self.current_state != "Notify" and self.lobo_state not in ("WAITING_2FA", "WAITING_PASSKEY"))
         feat = self.features[self.current_feature_index] if is_hover else None
 
                                         
@@ -2176,8 +2291,8 @@ class DynamicIsland(QWidget):
         self.opacity_anim.setStartValue(1.0); self.opacity_anim.setKeyValueAt(0.3, 0.0); self.opacity_anim.setEndValue(1.0)
         self.island_w_anim.setStartValue(self._island_w); self.island_w_anim.setEndValue(w)
         self.island_h_anim.setStartValue(self._island_h); self.island_h_anim.setEndValue(h)
-        QTimer.singleShot(250, self.update_feature_view)
-        QTimer.singleShot(250, lambda: self.reset_content_slide(w))
+        QTimer.singleShot(250, Qt.TimerType.CoarseTimer, self.update_feature_view)
+        QTimer.singleShot(250, Qt.TimerType.CoarseTimer, lambda: self.reset_content_slide(w))
         self.anim_group.start()
 
     def reset_content_slide(self, target_w):
@@ -2259,7 +2374,7 @@ class DynamicIsland(QWidget):
             self.revert_timer.stop()
             if (
                 self.island_remote_cfg.get("hover_to_expand", True)
-                and self.lobo_state != "WAITING_2FA"
+                and self.lobo_state not in ("WAITING_2FA", "WAITING_PASSKEY")
                 and self.current_state == "Idle"
                 and not self.hover_delay_timer.isActive()
             ):
@@ -2296,7 +2411,7 @@ class DynamicIsland(QWidget):
 
         menu.addSeparator()
         brain_status = "Connected" if self.brain_connected else "Offline"
-        voice_action = menu.addAction(f"Ask LOBO Voice (Ctrl+Shift+L) [{brain_status}]")
+        voice_action = menu.addAction(f"Ask Max Voice (Ctrl+Shift+L) [{brain_status}]")
         voice_action.triggered.connect(self.trigger_lobo_voice)
 
         menu.addSeparator(); qa = menu.addAction("Quit"); qa.triggered.connect(self.close); menu.exec(self.mapToGlobal(event.pos()))
@@ -2319,6 +2434,15 @@ class DynamicIsland(QWidget):
         super().closeEvent(event)
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv); island = DynamicIsland(); island.show()
-    QTimer.singleShot(100, lambda: (island.update_island_geometry(island.get_island_rect(), island.get_current_radius()), island.content_container.move(0, 0), island.update()))
+    app = QApplication(sys.argv)
+    try:
+        from PyQt6.QtGui import QFont
+
+        # Provide Telugu/Devanagari glyph fallback so Qt stops logging missing script 17 warnings
+        QFont.insertSubstitutions("Segoe UI Variable Display", ["Nirmala UI", "Segoe UI"])
+        QFont.insertSubstitutions("Segoe UI", ["Nirmala UI"])
+    except Exception:
+        pass
+    island = DynamicIsland(); island.show()
+    QTimer.singleShot(100, Qt.TimerType.CoarseTimer, lambda: (island.update_island_geometry(island.get_island_rect(), island.get_current_radius()), island.content_container.move(0, 0), island.update()))
     sys.exit(app.exec())

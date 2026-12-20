@@ -112,9 +112,10 @@ def test_tts_catalog_contains_indian_and_global_languages() -> None:
     assert "edge_voices" not in catalog
     languages = catalog["languages"]
 
-    expected = {"en-us", "en-gb", "hi", "ja", "cmn", "es", "fr-fr", "it", "pt-br"}
+    expected = {"en-us", "en-gb", "hi", "ja", "cmn", "es", "fr-fr", "it", "pt-br", "te-IN"}
     assert set(languages.keys()) == expected
-    assert "te-IN" not in languages
+    assert languages["te-IN"]["requires_fallback"] is True
+    assert languages["te-IN"]["engine"] == "os_or_online_fallback"
     assert "ta-IN" not in languages
     assert languages["en-us"]["default_voice"] == "af_heart"
     assert languages["hi"]["default_voice"] == "hf_alpha"
@@ -293,7 +294,8 @@ def test_rest_api_full_endpoints(tmp_path: Path) -> None:
             data = json.loads(resp.read().decode("utf-8"))
             assert data["engine"] == "kokoro"
             assert "en-us" in data["languages"]
-            assert "te-IN" not in data["languages"]
+            assert "te-IN" in data["languages"]
+            assert data["languages"]["te-IN"]["requires_fallback"] is True
 
         # GET /api/screens
         with urllib.request.urlopen(f"{base_url}/api/screens") as resp:

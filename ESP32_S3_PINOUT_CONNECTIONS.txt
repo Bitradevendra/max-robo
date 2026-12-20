@@ -71,7 +71,7 @@ Dual-Touch Sensors     Left VCC         3.3V           3.3V      CRITICAL: 3.3V 
 --------------------------------------------------------------------------------
 MicroSD SPI Socket     VCC              5V or 3.3V     5V / 3.3V Check module regulator
 (Vault File Storage)   GND              GND            0V        System Common Ground
-                       CS               GPIO 38        3.3V      SD Dedicated Chip Select
+                       CS               GPIO 38        3.3V      SD Dedicated CS (NOTE: shares onboard RGB LED on DevKitC-1 v1.1)
                        MOSI / DI        GPIO 39        3.3V      SD SPI Master-Out-Slave-In
                        MISO / DO        GPIO 40        3.3V      SD SPI Master-In-Slave-Out
                        SCK / CLK        GPIO 41        3.3V      SD SPI Clock
@@ -174,7 +174,7 @@ MicroSD SPI Socket     VCC              5V or 3.3V     5V / 3.3V Check module re
    +-------------------+          +-------------------+
    | VCC               +--------->+ 5V Booster (or 3.3V)
    | GND               +--------->+ GND               |
-   | CS                +--------->+ GPIO 38           |
+   | CS                +--------->+ GPIO 38           | (shares onboard RGB LED on DevKitC-1 v1.1)
    | MOSI / DI         +--------->+ GPIO 39           |
    | MISO / DO         +--------->+ GPIO 40           |
    | SCK / CLK         +--------->+ GPIO 41           |
@@ -220,10 +220,16 @@ SwipeRightToLeft               Slide Top-R -> Top-L         Previous Page (200ms
 ================================================================================
 5. CRITICAL HARDWARE RULES & SAFETY PRECAUTIONS
 ================================================================================
-1. STRICT OCTAL PSRAM RESTRICTION (GPIO 33 - 37):
-   The ESP32-S3 N16R8 has 8MB Octal PSRAM wired internally to GPIO 33, 34, 35, 
-   36, and 37. NEVER connect any external jumper wire to these pins, or the board 
-   will immediately kernel panic and fail to boot.
+1. STRICT OCTAL PSRAM & FLASH RESTRICTION (GPIO 26 - 37; incl. GPIO 35 - 37):
+   On ESP32-S3 N16R8 octal PSRAM modules, GPIO 35, 36, and 37 (and internal
+   Flash/PSRAM bus pins GPIO 26 - 34) are RESERVED / UNAVAILABLE. NEVER connect
+   any external jumper wire to GPIO 26 - 37, or the board will crash / fail to boot.
+   Firmware rejects GPIO 26 - 37 in both `setpin` and NVS boot revalidation.
+
+1b. GPIO 38 ONBOARD RGB LED NOTE (ESP32-S3-DevKitC-1 v1.1):
+   GPIO 38 shares the onboard WS2812 RGB LED on ESP32-S3-DevKitC-1 v1.1 boards.
+   If using GPIO 38 for MicroSD CS, ensure the onboard RGB LED is left unused /
+   unpowered (or remap `sd_cs` via `setpin sd_cs <gpio>` if LED activity interferes).
 
 2. SYSTEM COMMON GROUND:
    All modules (TFT, Mic, Amp, Touch Sensors, MicroSD, Booster) MUST share a 

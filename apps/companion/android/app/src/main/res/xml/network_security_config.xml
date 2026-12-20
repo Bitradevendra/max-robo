@@ -1,12 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Allow cleartext local LAN WebSocket traffic to dynamic robot DHCP IPs (ws://<robot-ip>:8443/ws).
-         All external cloud/Gemini/NVIDIA/OpenAI API endpoints strictly connect over HTTPS/WSS. -->
-    <base-config cleartextTrafficPermitted="true">
+    <!-- Fail closed: disable global cleartext traffic. Only loopback and petbot.local mDNS
+         are permitted over plain HTTP/WS until robot WSS/TLS 1.3 provisioning is enabled. -->
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">petbot.local</domain>
+    </domain-config>
     <domain-config cleartextTrafficPermitted="false">
         <domain includeSubdomains="true">integrate.api.nvidia.com</domain>
         <domain includeSubdomains="true">nvidia.com</domain>

@@ -15,6 +15,7 @@ import io
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -38,9 +39,9 @@ from tools.computer_use.backend import (
 
 logger = logging.getLogger(__name__)
 
-_MAX_UIA_ELEMENTS = 140
-_MAX_UIA_DEPTH = 8
-_MAX_UIA_WALK_SEC = 1.25
+_MAX_UIA_ELEMENTS = 180
+_MAX_UIA_DEPTH = 16
+_MAX_UIA_WALK_SEC = 2.5
 
 _INTERACTIVE_UIA_TYPES = {
     "ButtonControl",
@@ -233,11 +234,47 @@ def _send_unicode_text_win32(text: str) -> None:
         raise RuntimeError(f"Win32 SendInput sent {sent}/{len(inputs)} keyboard events")
 
 
-def _enum_visible_windows() -> list[dict[str, Any]]:
+_IGNORED_WINDOW_TITLES: frozenset[str] = frozenset(
+    {
+        "program manager",
+        "nvidia geforce overlay",
+        "windows input experience",
+        "windows default lock screen",
+        "microsoft text input application",
+        "default ime",
+        "msctfime ui",
+    }
+)
+
+
+def _is_window_cloaked(hwnd: int) -> bool:
+    """Return True when DWM reports a UWP/background window as cloaked (hidden off-screen)."""
+    try:
+        val = ctypes.c_int(0)
+        # DWMWA_CLOAKED == 14
+        res = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            14,
+            ctypes.byref(val),
+            ctypes.sizeof(val),
+        )
+        return res == 0 and val.value != 0
+    except Exception:
+        return False
+
+
+def _enum_visible_windows(include_minimized: bool = False) -> list[dict[str, Any]]:
     if sys.platform != "win32":
         return []
+    import win32con
     import win32gui
     import win32process
+
+    fg_hwnd = 0
+    try:
+        fg_hwnd = int(win32gui.GetForegroundWindow() or 0)
+    except Exception:
+        fg_hwnd = 0
 
     windows: list[dict[str, Any]] = []
 
@@ -245,8 +282,15 @@ def _enum_visible_windows() -> list[dict[str, Any]]:
         try:
             if not win32gui.IsWindowVisible(hwnd):
                 return True
+            if not include_minimized and win32gui.IsIconic(hwnd):
+                return True
+            if _is_window_cloaked(hwnd):
+                return True
+            ex_style = int(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE))
+            if ex_style & win32con.WS_EX_TOOLWINDOW:
+                return True
             title = (win32gui.GetWindowText(hwnd) or "").strip()
-            if not title:
+            if not title or title.lower() in _IGNORED_WINDOW_TITLES:
                 return True
             rect = win32gui.GetWindowRect(hwnd)
             w = max(0, rect[2] - rect[0])
@@ -262,6 +306,7 @@ def _enum_visible_windows() -> list[dict[str, Any]]:
                     "app": app_name,
                     "title": title,
                     "bounds": [int(rect[0]), int(rect[1]), int(w), int(h)],
+                    "is_foreground": int(hwnd) == fg_hwnd,
                 }
             )
         except Exception:
@@ -269,6 +314,8 @@ def _enum_visible_windows() -> list[dict[str, Any]]:
         return True
 
     win32gui.EnumWindows(_cb, None)
+    # Foreground window first, then largest real visible app windows
+    windows.sort(key=lambda w: (0 if w.get("is_foreground") else 1, -(w["bounds"][2] * w["bounds"][3])))
     return windows
 
 
@@ -300,6 +347,119 @@ def _capture_screen_region(region: Optional[tuple[int, int, int, int]] = None) -
             return img, int(x), int(y), int(img.width), int(img.height)
         img = ImageGrab.grab(all_screens=False).convert("RGB")
         return img, 0, 0, int(img.width), int(img.height)
+
+
+def _extract_winrt_ocr_elements(
+    img: Any,
+    *,
+    origin_x: int,
+    origin_y: int,
+    app_name: str,
+    pid: int,
+    hwnd: int,
+    seq: int,
+    start_idx: int,
+    existing_boxes: list[tuple[int, int, int, int]],
+    max_add: int = 80,
+) -> list[UIElement]:
+    """Extract offline clickable text bounding boxes via Windows 11 WinRT OCR (~150ms, zero VRAM)."""
+    if sys.platform != "win32" or img is None or max_add <= 0:
+        return []
+    try:
+        import asyncio
+        import winsdk.windows.graphics.imaging as wimg  # type: ignore
+        import winsdk.windows.media.ocr as wocr  # type: ignore
+        import winsdk.windows.storage.streams as wstream  # type: ignore
+    except Exception:
+        return []
+
+    def _overlaps(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+        ax1, ay1, aw, ah = a
+        bx1, by1, bw, bh = b
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax1 + aw, bx1 + bw), min(ay1 + ah, by1 + bh)
+        if ix2 <= ix1 or iy2 <= iy1:
+            return False
+        inter = (ix2 - ix1) * (iy2 - iy1)
+        return inter >= 0.55 * max(1, min(aw * ah, bw * bh))
+
+    async def _run_ocr() -> list[tuple[str, int, int, int, int]]:
+        buf = io.BytesIO()
+        # Uncompressed BMP eliminates expensive 1920x1080 zlib PNG encode/decode overhead in WinRT OCR.
+        img.convert("RGB").save(buf, format="BMP")
+        raw_bmp = buf.getvalue()
+        ras = wstream.InMemoryRandomAccessStream()
+        writer = wstream.DataWriter(ras)
+        writer.write_bytes(raw_bmp)
+        await writer.store_async()
+        await writer.flush_async()
+        ras.seek(0)
+        decoder = await wimg.BitmapDecoder.create_async(ras)
+        bmp = await decoder.get_software_bitmap_async()
+        engine = wocr.OcrEngine.try_create_from_user_profile_languages()
+        if engine is None:
+            return []
+        result = await engine.recognize_async(bmp)
+        rows: list[tuple[str, int, int, int, int]] = []
+        for line in result.lines:
+            words = list(line.words)
+            if not words:
+                continue
+            text = str(line.text or "").strip()
+            if len(text) < 2:
+                continue
+            x1 = min(int(w.bounding_rect.x) for w in words)
+            y1 = min(int(w.bounding_rect.y) for w in words)
+            x2 = max(int(w.bounding_rect.x + w.bounding_rect.width) for w in words)
+            y2 = max(int(w.bounding_rect.y + w.bounding_rect.height) for w in words)
+            rw, rh = max(1, x2 - x1), max(1, y2 - y1)
+            rows.append((text[:120], x1, y1, rw, rh))
+        return rows
+
+    try:
+        try:
+            asyncio.get_running_loop()
+            # Avoid nested event-loop collision if invoked directly on an asyncio thread
+            box: list[list[tuple[str, int, int, int, int]]] = []
+            t = threading.Thread(target=lambda: box.append(asyncio.run(_run_ocr())), daemon=True)
+            t.start()
+            t.join(timeout=3.0)
+            ocr_rows = box[0] if box else []
+        except RuntimeError:
+            ocr_rows = asyncio.run(_run_ocr())
+    except Exception as exc:
+        logger.debug("WinRT OCR fallback skipped cleanly: %s", exc)
+        return []
+
+    added: list[UIElement] = []
+    idx = start_idx
+    for text, rx, ry, rw, rh in ocr_rows:
+        if len(added) >= max_add:
+            break
+        rect_rel = (rx, ry, rw, rh)
+        if any(_overlaps(rect_rel, eb) for eb in existing_boxes):
+            continue
+        existing_boxes.append(rect_rel)
+        abs_cx = int(origin_x + rx + rw // 2)
+        abs_cy = int(origin_y + ry + rh // 2)
+        added.append(
+            UIElement(
+                index=idx,
+                role="Text",
+                label=text,
+                bounds=(max(0, rx), max(0, ry), rw, rh),
+                app=app_name,
+                pid=pid,
+                window_id=hwnd,
+                attributes={
+                    "abs_center": (abs_cx, abs_cy),
+                    "source": "winrt_ocr",
+                },
+                element_token=f"ocr_{seq}_{idx}",
+            )
+        )
+        idx += 1
+    return added
 
 
 def _draw_som_annotations(img: Any, elements: list[UIElement]) -> Any:
@@ -412,6 +572,9 @@ class Win32ComputerUseBackend(ComputerUseBackend):
             for w in windows:
                 if stem and (stem in w["app"].lower() or stem in w["title"].lower()):
                     return w
+            return None
+        if window_id is not None or pid is not None:
+            return None
         if sys.platform == "win32":
             fg_hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
             for w in windows:
@@ -447,6 +610,134 @@ class Win32ComputerUseBackend(ComputerUseBackend):
             message=f"Focused {win['app']} ({win['title']})." if focused else f"Could not focus {win['app']}.",
         )
 
+    _PARENT_CONTEXT_TYPES = frozenset(
+        {
+            "ListItem",
+            "DataItem",
+            "TreeItem",
+            "Group",
+            "Pane",
+            "TabItem",
+            "ToolBar",
+            "Menu",
+            "MenuBar",
+            "Table",
+            "DataGrid",
+        }
+    )
+    _PASSWORD_HINT_RE = re.compile(r"\b(?:password|passwd|pwd|passcode|pin\s*code|secret\s*key|api\s*key|token)\b", re.IGNORECASE)
+
+    @classmethod
+    def _extract_uia_state(
+        cls,
+        ctrl: Any,
+        ctype: str,
+        name: str,
+        automation_id: str,
+        *,
+        parent_label: str = "",
+    ) -> dict[str, Any]:
+        """Read compact live UIA control state safely with strict password redaction."""
+        short_type = ctype.removesuffix("Control")
+        state: dict[str, Any] = {}
+        if parent_label and parent_label != name:
+            state["parent_label"] = parent_label[:56]
+
+        try:
+            is_en = getattr(ctrl, "IsEnabled", True)
+            if is_en is False:
+                state["enabled"] = False
+        except Exception:
+            pass
+        try:
+            if getattr(ctrl, "HasKeyboardFocus", False) is True:
+                state["focused"] = True
+        except Exception:
+            pass
+        try:
+            ht = str(getattr(ctrl, "HelpText", "") or "").strip()
+            if ht and ht.lower() != name.lower():
+                state["help_text"] = ht[:80]
+        except Exception:
+            pass
+        try:
+            acc = str(getattr(ctrl, "AcceleratorKey", "") or "").strip()
+            if acc:
+                state["shortcut"] = acc[:32]
+        except Exception:
+            pass
+
+        is_pwd = False
+        try:
+            is_pwd = bool(getattr(ctrl, "IsPassword", False))
+        except Exception:
+            is_pwd = False
+        if not is_pwd and short_type in ("Edit", "Document") and cls._PASSWORD_HINT_RE.search(f"{name} {automation_id}"):
+            is_pwd = True
+
+        if short_type in ("Edit", "Document", "ComboBox", "Text"):
+            try:
+                vp = ctrl.GetValuePattern()
+                if vp is not None:
+                    if getattr(vp, "IsReadOnly", False) is True:
+                        state["readonly"] = True
+                    raw_val = getattr(vp, "Value", None)
+                    if raw_val not in (None, ""):
+                        state["value"] = "<redacted>" if is_pwd else str(raw_val).replace("\r", " ").replace("\n", " ")[:80]
+                    elif is_pwd:
+                        state["is_password"] = True
+            except Exception:
+                if is_pwd:
+                    state["is_password"] = True
+
+        if short_type in ("CheckBox", "ToggleButton", "RadioButton", "Button"):
+            try:
+                tp = ctrl.GetTogglePattern()
+                if tp is not None:
+                    ts = getattr(tp, "ToggleState", None)
+                    if ts == 1:
+                        state["checked"] = True
+                    elif ts == 0:
+                        state["checked"] = False
+                    elif ts == 2:
+                        state["checked"] = "indeterminate"
+            except Exception:
+                pass
+
+        if short_type in ("TabItem", "ListItem", "TreeItem", "RadioButton", "CheckBox", "Button", "DataItem", "MenuItem"):
+            try:
+                sp = ctrl.GetSelectionItemPattern()
+                if sp is not None and getattr(sp, "IsSelected", False) is True:
+                    state["selected"] = True
+            except Exception:
+                pass
+
+        if short_type in ("ComboBox", "MenuItem", "TreeItem", "SplitButton", "Button"):
+            try:
+                ep = ctrl.GetExpandCollapsePattern()
+                if ep is not None:
+                    es = getattr(ep, "ExpandCollapseState", None)
+                    # UIA ExpandCollapseState: 0=Collapsed, 1=Expanded, 2=PartiallyExpanded, 3=LeafNode
+                    if es in (1, 2):
+                        state["expanded"] = True
+                    elif es == 0:
+                        state["expanded"] = False
+            except Exception:
+                pass
+
+        if short_type in ("Slider", "Spinner", "ProgressBar"):
+            try:
+                rp = ctrl.GetRangeValuePattern()
+                if rp is not None:
+                    rv = getattr(rp, "Value", None)
+                    if rv is not None:
+                        state["value"] = str(round(float(rv), 2))
+            except Exception:
+                pass
+
+        return state
+
+
     def _walk_uia_elements(
         self,
         hwnd: int,
@@ -458,6 +749,7 @@ class Win32ComputerUseBackend(ComputerUseBackend):
         app_name: str,
         pid: int,
     ) -> tuple[list[UIElement], dict[int, Any]]:
+        self._last_uia_scroll_pct: Optional[float] = None
         if sys.platform != "win32" or not hwnd:
             return [], {}
         import uiautomation as auto
@@ -474,15 +766,28 @@ class Win32ComputerUseBackend(ComputerUseBackend):
                 root = auto.ControlFromHandle(hwnd)
                 if root is None:
                     return [], {}
-                queue: list[tuple[Any, int]] = [(root, 0)]
+                queue: list[tuple[Any, int, str]] = [(root, 0, "")]
                 while queue and len(elements) < _MAX_UIA_ELEMENTS and time.monotonic() < deadline:
-                    ctrl, depth = queue.pop(0)
+                    ctrl, depth, parent_label = queue.pop(0)
                     if depth > _MAX_UIA_DEPTH:
                         continue
                     try:
+                        next_parent = parent_label
                         if depth > 0:
                             ctype = str(getattr(ctrl, "ControlTypeName", "") or "")
+                            short_type = ctype.removesuffix("Control")
                             name = str(getattr(ctrl, "Name", "") or "").strip()
+                            if short_type in self._PARENT_CONTEXT_TYPES and name and len(name) <= 64:
+                                next_parent = name
+                            if self._last_uia_scroll_pct is None and short_type in ("Document", "Pane", "List", "DataGrid", "Tree"):
+                                try:
+                                    scr = ctrl.GetScrollPattern()
+                                    if scr is not None and getattr(scr, "VerticallyScrollable", False):
+                                        vpct = float(getattr(scr, "VerticalScrollPercent", -1.0))
+                                        if 0.0 <= vpct <= 100.0:
+                                            self._last_uia_scroll_pct = round(vpct, 1)
+                                except Exception:
+                                    pass
                             rect = getattr(ctrl, "BoundingRectangle", None)
                             if rect is not None and not getattr(ctrl, "IsOffscreen", False):
                                 rw = int(rect.right - rect.left)
@@ -504,34 +809,44 @@ class Win32ComputerUseBackend(ComputerUseBackend):
                                     if sig not in seen_rects and (ctype in _INTERACTIVE_UIA_TYPES or len(elements) < 50):
                                         seen_rects.add(sig)
                                         idx = len(elements) + 1
+                                        aid = str(getattr(ctrl, "AutomationId", "") or "")[:80]
+                                        ui_state = self._extract_uia_state(
+                                            ctrl,
+                                            ctype,
+                                            name,
+                                            aid,
+                                            parent_label=parent_label,
+                                        )
+                                        attrs: dict[str, Any] = {
+                                            "abs_center": (
+                                                int(rect.left + rw // 2),
+                                                int(rect.top + rh // 2),
+                                            ),
+                                            "automation_id": aid,
+                                        }
+                                        attrs.update(ui_state)
                                         el = UIElement(
                                             index=idx,
-                                            role=ctype.removesuffix("Control") or "Element",
+                                            role=short_type or "Element",
                                             label=name[:120],
                                             bounds=(max(0, rx), max(0, ry), rw, rh),
                                             app=app_name,
                                             pid=pid,
                                             window_id=hwnd,
-                                            attributes={
-                                                "abs_center": (
-                                                    int(rect.left + rw // 2),
-                                                    int(rect.top + rh // 2),
-                                                ),
-                                                "automation_id": str(getattr(ctrl, "AutomationId", "") or "")[:80],
-                                            },
+                                            attributes=attrs,
                                             element_token=f"w32_{seq}_{idx}",
                                         )
                                         elements.append(el)
                                         handles[idx] = {
                                             "abs_center": el.attributes["abs_center"],
-                                            "automation_id": el.attributes["automation_id"],
+                                            "automation_id": aid,
                                             "name": name[:120],
                                             "hwnd": hwnd,
                                         }
                         if depth < _MAX_UIA_DEPTH:
                             children = ctrl.GetChildren() or []
-                            for child in children[:60]:
-                                queue.append((child, depth + 1))
+                            for child in children[:100]:
+                                queue.append((child, depth + 1, next_parent))
                     except Exception:
                         continue
         except Exception as exc:
@@ -593,6 +908,25 @@ class Win32ComputerUseBackend(ComputerUseBackend):
                 app_name=target_app,
                 pid=target_pid,
             )
+
+        # Fuse offline Windows 11 WinRT OCR bounding boxes when UIA is sparse (Electron, UWP,
+        # Chrome, Settings, WhatsApp) so click(element=N) works even if cloud vision is down.
+        if clean_mode in {"som", "ax"} and len(elements) < 35 and img is not None:
+            existing_boxes = [tuple(int(v) for v in el.bounds) for el in elements]
+            ocr_elements = _extract_winrt_ocr_elements(
+                img,
+                origin_x=ox,
+                origin_y=oy,
+                app_name=target_app or "Desktop",
+                pid=target_pid,
+                hwnd=target_hwnd,
+                seq=self._capture_seq,
+                start_idx=len(elements) + 1,
+                existing_boxes=existing_boxes,
+                max_add=max(0, _MAX_UIA_ELEMENTS - len(elements)),
+            )
+            if ocr_elements:
+                elements.extend(ocr_elements)
 
         with self._lock:
             self._capture_origin = (ox, oy)
@@ -705,8 +1039,16 @@ class Win32ComputerUseBackend(ComputerUseBackend):
             with self._lock:
                 hwnd = int((self._last_target or {}).get("window_id") or 0)
             if hwnd:
-                _force_foreground_hwnd(hwnd)
-                time.sleep(0.08)
+                already_fg = False
+                try:
+                    import win32gui
+
+                    already_fg = int(win32gui.GetForegroundWindow() or 0) == hwnd
+                except Exception:
+                    already_fg = False
+                if not already_fg:
+                    _force_foreground_hwnd(hwnd)
+                    time.sleep(0.05)
 
     def click(
         self,

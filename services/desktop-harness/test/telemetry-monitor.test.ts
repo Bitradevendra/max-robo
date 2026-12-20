@@ -72,18 +72,32 @@ describe("TelemetryMonitor Real-Time PC Broadcaster & Smart Meeting Detector", (
     expect(monitor.detectDeepWork("YouTube - Relaxing Music", "chrome.exe")).toBe(false);
   });
 
-  it("broadcasts compact telemetry frame to connected robot session", async () => {
+  it("broadcasts compact telemetry frame to connected robot and companion sessions", async () => {
     const mockServer = {
       sendToRobot: vi.fn().mockReturnValue(true),
+      broadcastToCompanions: vi.fn(),
     };
 
     monitor.setServer(mockServer as any);
+    monitor.setMockState({
+      cpuTempC: 67,
+      gpuTempC: 72,
+      cpuGhz: 4.4,
+      vramUsedGb: 5.2,
+      vramTotalGb: 12.0,
+      gpuPowerW: 155,
+      fanRpm: 1950,
+    });
 
     const snapshot = await monitor.sample();
     const sent = monitor.broadcast(snapshot);
 
     expect(sent).toBe(true);
     expect(mockServer.sendToRobot).toHaveBeenCalledWith(
+      FrameType.HARNESS_RPC_REQ,
+      expect.any(Uint8Array)
+    );
+    expect(mockServer.broadcastToCompanions).toHaveBeenCalledWith(
       FrameType.HARNESS_RPC_REQ,
       expect.any(Uint8Array)
     );
@@ -96,6 +110,9 @@ describe("TelemetryMonitor Real-Time PC Broadcaster & Smart Meeting Detector", (
     expect(rpcReq.params["actionId"]).toBe("TELEMETRY_SYNC");
     expect(rpcReq.params["cpuPercent"]).toBe(snapshot.cpuLoadPct);
     expect(rpcReq.params["ramPercent"]).toBe(snapshot.ramUsedPct);
+    expect(rpcReq.params["cpuTempC"]).toBe(67);
+    expect(rpcReq.params["gpuTempC"]).toBe(72);
+    expect(rpcReq.params["vramUsedGb"]).toBe(5.2);
     expect(rpcReq.params["meetingActive"]).toBe(snapshot.inMeeting);
     expect(rpcReq.params["deepWorkActive"]).toBe(snapshot.inDeepWorkIde);
   });

@@ -7,7 +7,7 @@ This document contains copy-paste commands for configuring, building, flashing, 
 ## 1. Quick Info & Pinout Verification
 
 - **Target MCU:** ESP32-S3-WROOM-1 / ESP32-S3-DevKitC-1 N16R8 (16MB Flash QIO, 8MB PSRAM OPI)
-- **Active Hotspot IP:** `10.123.97.185` (detected from `hostname -I`)
+- **Active Hotspot IP:** `<YOUR_HOST_IP>` (detected from `hostname -I` or `ipconfig`)
 - **Brain Port:** `8443` (Binary Protobuf / PB wire protocol)
 - **Critical Safety Rule:** GPIOs 33, 34, 35, 36, 37 are dedicated internally to 8MB Octal PSRAM. **Zero external peripherals connected to GPIO 33-37.**
 
@@ -46,9 +46,12 @@ Edit `agentic-mode/esp32-firmware/include/config.h`:
 ```c
 #define WIFI_SSID "YOUR_HOTSPOT_NAME"
 #define WIFI_PASSWORD "YOUR_HOTSPOT_PASSWORD"
-#define BRAIN_HOST_IP "10.123.97.185"  // Replace with your laptop's IP
+#define BRAIN_HOST_IP "<YOUR_HOST_IP>"  // Replace with your laptop's IP
 #define BRAIN_PORT 8443
-#define LOBO_HMAC_SECRET "b00b027352087d52523fb0d724a6dcee91694b4fc4e42511b8bdd6b8cae4ffd6"
+// Rotate immediately if a previously committed secret was ever used.
+// Generate a fresh 32-byte key with: openssl rand -hex 32
+// Leave empty "" only if DEVICE_SHARED_SECRET_HEX is unset in .env.
+#define LOBO_HMAC_SECRET "<64-HEX-CHAR-SECRET-FROM-DEVICE_SHARED_SECRET_HEX>"
 ```
 
 ---
@@ -61,8 +64,8 @@ Plug the ESP32-S3 into your laptop via USB (use the **USB** or **UART** port on 
 # Check detected USB serial devices
 ls -l /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
 
-# Or using PlatformIO:
-cd /home/rohith/Downloads/desktop_robo/agentic-mode
+# Or using PlatformIO (from repo root):
+cd agentic-mode
 .venv/bin/pio device list
 ```
 
@@ -78,8 +81,8 @@ cd /home/rohith/Downloads/desktop_robo/agentic-mode
 ## 4. Build Firmware
 
 ```bash
-cd /home/rohith/Downloads/desktop_robo/agentic-mode/esp32-firmware
-/home/rohith/Downloads/desktop_robo/agentic-mode/.venv/bin/pio run
+cd agentic-mode/esp32-firmware
+../.venv/bin/pio run
 ```
 
 ---
@@ -88,14 +91,14 @@ cd /home/rohith/Downloads/desktop_robo/agentic-mode/esp32-firmware
 
 Auto-detect port and flash:
 ```bash
-cd /home/rohith/Downloads/desktop_robo/agentic-mode/esp32-firmware
-/home/rohith/Downloads/desktop_robo/agentic-mode/.venv/bin/pio run -t upload
+cd agentic-mode/esp32-firmware
+../.venv/bin/pio run -t upload
 ```
 
 Or specify the port explicitly (e.g., `/dev/ttyACM0` or `/dev/ttyUSB0`):
 ```bash
-cd /home/rohith/Downloads/desktop_robo/agentic-mode/esp32-firmware
-/home/rohith/Downloads/desktop_robo/agentic-mode/.venv/bin/pio run -t upload --upload-port /dev/ttyACM0
+cd agentic-mode/esp32-firmware
+../.venv/bin/pio run -t upload --upload-port /dev/ttyACM0
 ```
 
 ---
@@ -105,8 +108,8 @@ cd /home/rohith/Downloads/desktop_robo/agentic-mode/esp32-firmware
 View live ESP32-S3 boot logs, WiFi connection, and WebSocket status:
 
 ```bash
-cd /home/rohith/Downloads/desktop_robo/agentic-mode/esp32-firmware
-/home/rohith/Downloads/desktop_robo/agentic-mode/.venv/bin/pio device monitor
+cd agentic-mode/esp32-firmware
+../.venv/bin/pio device monitor
 ```
 *(Press `Ctrl+C` or `Ctrl+]` to exit monitor)*
 
@@ -117,7 +120,7 @@ cd /home/rohith/Downloads/desktop_robo/agentic-mode/esp32-firmware
 On your laptop, launch the Brain server:
 
 ```bash
-cd /home/rohith/Downloads/desktop_robo/agentic-mode
+cd agentic-mode
 source .venv/bin/activate
 python brain/main.py
 ```
@@ -132,6 +135,6 @@ The Brain will listen on:
 ## 8. Run All Automated Verification Tests
 
 ```bash
-cd /home/rohith/Downloads/desktop_robo/agentic-mode
+cd agentic-mode
 HF_HUB_OFFLINE=1 .venv/bin/pytest -v
 ```

@@ -237,7 +237,7 @@ export class HardwareVerifier {
     const widgetPkg: WidgetPackage = {
       manifest: {
         id: "hw_diag_widget",
-        name: "Hardware Diagnostic Widget",
+        name: "HW Diagnostic Widget",
         version: "1.0.0",
         author: "PetBot HW Suite",
         iconId: 1,
@@ -296,7 +296,7 @@ export class HardwareVerifier {
               name: "160x128 TFT & PSRAM Widget Deploy",
               passed: true,
               durationMs,
-              details: `Deployed ${bytecode.length}B PBWG bytecode to Octal PSRAM. 60FPS ST7735 render confirmed.`,
+              details: `Deployed ${bytecode.length}B PBWG bytecode and received widget-frame ACK (physical render FPS is not measured by this single-frame check).`,
             });
           }
         } catch {}

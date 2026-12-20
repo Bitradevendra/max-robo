@@ -892,6 +892,20 @@ public static class CoreAudioMute {
         args: ["microsoft.windows.camera:"],
         matchTerms: ["windowscamera", "camera"],
       },
+      paint: { filePath: "mspaint.exe", matchTerms: ["mspaint", "paint"] },
+      mspaint: { filePath: "mspaint.exe", matchTerms: ["mspaint", "paint"] },
+      "ms paint": { filePath: "mspaint.exe", matchTerms: ["mspaint", "paint"] },
+      painting: { filePath: "mspaint.exe", matchTerms: ["mspaint", "paint"] },
+      "paint app": { filePath: "mspaint.exe", matchTerms: ["mspaint", "paint"] },
+      cmd: { filePath: "cmd.exe", matchTerms: ["cmd"] },
+      "command prompt": { filePath: "cmd.exe", matchTerms: ["cmd"] },
+      "snipping tool": { filePath: "SnippingTool.exe", matchTerms: ["snippingtool", "screenclippinghost", "snip"] },
+      photos: { filePath: "explorer.exe", args: ["ms-photos:"], matchTerms: ["photos", "microsoft.photos"] },
+      store: { filePath: "explorer.exe", args: ["ms-windows-store:"], matchTerms: ["winstore", "store"] },
+      word: { filePath: "winword.exe", matchTerms: ["winword", "word"] },
+      excel: { filePath: "excel.exe", matchTerms: ["excel"] },
+      powerpoint: { filePath: "powerpnt.exe", matchTerms: ["powerpnt", "powerpoint"] },
+      vlc: { filePath: "vlc.exe", matchTerms: ["vlc"] },
     };
 
     const mapped = quickLaunch[low];
@@ -993,7 +1007,7 @@ public static class CoreAudioMute {
       }
 
       $matchedInfo = "";
-      for ($attempt = 0; $attempt -lt 5; $attempt++) {
+      for ($attempt = 0; $attempt -lt 12; $attempt++) {
         $procs = @(Get-Process -ErrorAction SilentlyContinue);
         $withWindow = $procs | Where-Object {
           $hit = $false;
@@ -1035,8 +1049,8 @@ public static class CoreAudioMute {
           }
         }
 
-        if ($attempt -lt 4) {
-          Start-Sleep -Milliseconds 125;
+        if ($attempt -lt 11) {
+          Start-Sleep -Milliseconds 200;
         }
       }
 

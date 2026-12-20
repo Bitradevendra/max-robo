@@ -22,6 +22,9 @@ export const RobotProvisionModal: React.FC = () => {
     connectBle,
     connectToHost,
     connectionState,
+    bridgeEsp32WifiConnected,
+    bridgeEsp32Ip,
+    setBridgeEsp32Status,
   } = usePetBotStore();
 
   const [ssid, setSsid] = useState(wifiProvisionConfig.ssid);
@@ -37,17 +40,45 @@ export const RobotProvisionModal: React.FC = () => {
   useEffect(() => {
     if (isProvisionModalOpen) {
       setSsid(wifiProvisionConfig.ssid);
-      setHarnessHost(wifiProvisionConfig.harnessHost);
+      setHarnessHost(bridgeEsp32Ip || wifiProvisionConfig.harnessHost);
       setHarnessPort(String(wifiProvisionConfig.harnessPort));
       setStage("IDLE");
-      setConnectStatus(null);
+      setConnectStatus(
+        bridgeEsp32WifiConnected && bridgeEsp32Ip
+          ? `Lobo is already connected wirelessly via PC Voice Bridge (${bridgeEsp32Ip}) — no Bluetooth pairing needed!`
+          : null
+      );
       setIsLinking(false);
+      void (async () => {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 1400);
+          const resp = await fetch("http://127.0.0.1:8447/health", { signal: ctrl.signal });
+          clearTimeout(timer);
+          if (!resp.ok) return;
+          const health = (await resp.json()) as { esp32WifiConnected?: boolean; esp32Ip?: string };
+          const wifiOk = Boolean(health.esp32WifiConnected);
+          const ip = String(health.esp32Ip || "").trim() || null;
+          setBridgeEsp32Status(wifiOk, ip);
+          if (wifiOk && ip) {
+            setHarnessHost(ip);
+            setConnectStatus(
+              `Lobo is already connected wirelessly via PC Voice Bridge (${ip}) — no Bluetooth pairing needed!`
+            );
+          }
+        } catch {
+          // ignore if PC Voice Bridge is stopped
+        }
+      })();
     }
   }, [
     isProvisionModalOpen,
     wifiProvisionConfig.ssid,
     wifiProvisionConfig.harnessHost,
     wifiProvisionConfig.harnessPort,
+    bridgeEsp32WifiConnected,
+    bridgeEsp32Ip,
+    setBridgeEsp32Status,
   ]);
 
   if (!isProvisionModalOpen) return null;
@@ -102,17 +133,83 @@ export const RobotProvisionModal: React.FC = () => {
 
   const handleDirectConnect = async () => {
     webAudioSynth.play("TICK");
-    const host = harnessHost.trim() || "petbot.local";
+    const configuredHost = harnessHost.trim() || "petbot.local";
     const port = parseInt(harnessPort, 10) || 8443;
     setIsLinking(true);
-    setConnectStatus(`Connecting to ${host}:${port}...`);
+    setConnectStatus("Checking PC Voice Bridge & LAN for Lobo...");
     try {
-      const ok = await connectToHost(host, port);
-      setConnectStatus(
-        ok
-          ? `Connected to ${host}:${port}`
-          : `No response at ${host}:${port}. Check Wi-Fi and robot power.`
-      );
+      // 1. Ask local PC Voice Bridge (:8447/health) for auto-discovered ESP32 IPv4 (avoids Windows mDNS failures)
+      let discoveredIp = "";
+      let bridgeWifiConnected = false;
+      let bridgeEspConnected = false;
+      let pcLanIp = "";
+      let bridgeAlive = false;
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 1400);
+        const resp = await fetch("http://127.0.0.1:8447/health", { signal: ctrl.signal });
+        clearTimeout(timer);
+        if (resp.ok) {
+          const health = (await resp.json()) as {
+            ok?: boolean;
+            esp32Ip?: string;
+            esp32Connected?: boolean;
+            esp32WifiConnected?: boolean;
+            pcLanIp?: string;
+          };
+          bridgeAlive = Boolean(health.ok);
+          discoveredIp = String(health.esp32Ip || "").trim();
+          bridgeWifiConnected = Boolean(health.esp32WifiConnected);
+          bridgeEspConnected = Boolean(health.esp32Connected);
+          pcLanIp = String(health.pcLanIp || "").trim();
+        }
+      } catch {
+        // Mobile or PC bridge not running; fall through to direct host connect
+      }
+
+      if (bridgeWifiConnected && discoveredIp) {
+        // Do NOT open a second browser WebSocket using localStorage's unpaired Ed25519 key;
+        // PC Voice Bridge already holds the paired key and authenticated Wi-Fi WS link.
+        setHarnessHost(discoveredIp);
+        webAudioSynth.play("SUCCESS");
+        setConnectStatus(
+          `Lobo is connected & authenticated wirelessly via PC Bridge (${discoveredIp}:${port}). Ready for voice tasks!`
+        );
+        return;
+      }
+
+      if (bridgeEspConnected && !bridgeWifiConnected) {
+        setConnectStatus(
+          "Only Bluetooth relay is active — waiting for Wi-Fi WS authentication. Ensure Lobo & laptop share the same 2.4 GHz Wi-Fi."
+        );
+        return;
+      }
+
+      const candidates = discoveredIp && discoveredIp !== configuredHost
+        ? [discoveredIp, configuredHost]
+        : [configuredHost];
+      for (const cand of candidates) {
+        setConnectStatus(`Connecting to ${cand}:${port}...`);
+        const ok = await connectToHost(cand, port);
+        if (ok) {
+          setHarnessHost(cand);
+          webAudioSynth.play("SUCCESS");
+          setConnectStatus(`Connected to ${cand}:${port}`);
+          return;
+        }
+      }
+
+      webAudioSynth.play("WARNING");
+      if (bridgeAlive) {
+        const netHint = pcLanIp && pcLanIp !== "127.0.0.1" ? ` (PC IP: ${pcLanIp})` : "";
+        setConnectStatus(
+          `PC Voice Brain is running${netHint}, but Lobo wasn't found on IPv4 Wi-Fi. Connect laptop & Lobo to the same 2.4 GHz IPv4 Wi-Fi (or check robot power).`
+        );
+      } else {
+        setConnectStatus(
+          `No response at ${configuredHost}:${port}. Start PC Voice Bridge with 'pnpm start:desktop' (Windows mDNS for petbot.local often times out), or enter Lobo's IPv4 under Advanced Host.`
+        );
+      }
     } finally {
       setIsLinking(false);
     }
@@ -141,7 +238,8 @@ export const RobotProvisionModal: React.FC = () => {
           <button
             type="button"
             onClick={handleClose}
-            className="p-2 rounded-lg text-zinc-500 hover:text-zinc-950 hover:bg-zinc-100"
+            aria-label="Close"
+            className="p-2 rounded-lg text-zinc-600 hover:text-zinc-950 hover:bg-zinc-100"
             title="Close"
           >
             <X className="w-4 h-4" />
@@ -155,7 +253,13 @@ export const RobotProvisionModal: React.FC = () => {
               <Bluetooth className="w-4 h-4 text-zinc-800" strokeWidth={1.75} />
               <div>
                 <div className="text-xs font-semibold text-zinc-950">Direct Pair</div>
-                <div className="text-[11px] font-mono text-zinc-500">{connectionState}</div>
+                <div className="text-[11px] font-mono text-zinc-500">
+                  {connectionState === "AGENTIC_ONLINE"
+                    ? "CONNECTED"
+                    : bridgeEsp32WifiConnected
+                      ? `WI-FI BRIDGE CONNECTED${bridgeEsp32Ip ? ` (${bridgeEsp32Ip})` : ""}`
+                      : connectionState}
+                </div>
               </div>
             </div>
             <div className="flex items-center space-x-1.5">
@@ -231,7 +335,8 @@ export const RobotProvisionModal: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowPass(!showPass)}
-                  className="absolute right-3 top-3 text-zinc-500 hover:text-zinc-950"
+                  aria-label={showPass ? "Hide Password" : "Show Password"}
+                  className="absolute right-3 top-3 text-zinc-600 hover:text-zinc-950"
                   title={showPass ? "Hide Password" : "Show Password"}
                 >
                   {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}

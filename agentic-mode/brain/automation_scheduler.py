@@ -17,6 +17,7 @@ import asyncio
 import datetime as _dt
 import json
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -144,6 +145,7 @@ class AutomationScheduler:
         self.tick_interval_sec = float(tick_interval_sec)
 
         self._running_ids: set[str] = set()
+        self._file_lock = threading.RLock()
         self._task: Optional[asyncio.Task[None]] = None
         self._stop_event: Optional[asyncio.Event] = None
         self._init_defaults()
@@ -161,19 +163,21 @@ class AutomationScheduler:
             self._write(BUILTIN_AUTOMATION_TEMPLATES)
 
     def _read(self) -> list[dict[str, Any]]:
-        try:
-            if self.automations_file.is_file():
-                data = json.loads(self.automations_file.read_text(encoding="utf-8"))
-                if isinstance(data, list):
-                    return data
-        except Exception as exc:
-            logger.warning("Failed to read automations.json: %s", exc)
-        return [dict(t) for t in BUILTIN_AUTOMATION_TEMPLATES]
+        with self._file_lock:
+            try:
+                if self.automations_file.is_file():
+                    data = json.loads(self.automations_file.read_text(encoding="utf-8"))
+                    if isinstance(data, list):
+                        return data
+            except Exception as exc:
+                logger.warning("Failed to read automations.json: %s", exc)
+            return [dict(t) for t in BUILTIN_AUTOMATION_TEMPLATES]
 
     def _write(self, automations: list[dict[str, Any]]) -> None:
-        tmp = self.automations_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(automations, indent=2), encoding="utf-8")
-        tmp.replace(self.automations_file)
+        with self._file_lock:
+            tmp = self.automations_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(automations, indent=2), encoding="utf-8")
+            tmp.replace(self.automations_file)
 
     def list_automations(self) -> list[dict[str, Any]]:
         return self._read()
@@ -182,30 +186,32 @@ class AutomationScheduler:
         return [dict(t) for t in BUILTIN_AUTOMATION_TEMPLATES]
 
     def save_automation(self, item: dict[str, Any]) -> list[dict[str, Any]]:
-        automations = self._read()
-        aid = str(item.get("id") or "").strip() or f"auto-{int(time.time() * 1000)}"
-        item = {**item, "id": aid}
-        item.setdefault("enabled", True)
-        item.setdefault("notify_esp32", True)
-        item.setdefault("requires_2fa", False)
-        item.setdefault("schedule_type", "manual")
-        item.setdefault("schedule_time", "")
-        item.setdefault("interval_minutes", 0)
-        item.setdefault("last_status", "idle")
+        with self._file_lock:
+            automations = self._read()
+            aid = str(item.get("id") or "").strip() or f"auto-{int(time.time() * 1000)}"
+            item = {**item, "id": aid}
+            item.setdefault("enabled", True)
+            item.setdefault("notify_esp32", True)
+            item.setdefault("requires_2fa", False)
+            item.setdefault("schedule_type", "manual")
+            item.setdefault("schedule_time", "")
+            item.setdefault("interval_minutes", 0)
+            item.setdefault("last_status", "idle")
 
-        idx = next((i for i, a in enumerate(automations) if a.get("id") == aid), None)
-        if idx is not None:
-            automations[idx].update(item)
-        else:
-            automations.append(item)
+            idx = next((i for i, a in enumerate(automations) if a.get("id") == aid), None)
+            if idx is not None:
+                automations[idx].update(item)
+            else:
+                automations.append(item)
 
-        self._write(automations)
-        return automations
+            self._write(automations)
+            return automations
 
     def delete_automation(self, auto_id: str) -> list[dict[str, Any]]:
-        automations = [a for a in self._read() if a.get("id") != auto_id]
-        self._write(automations)
-        return automations
+        with self._file_lock:
+            automations = [a for a in self._read() if a.get("id") != auto_id]
+            self._write(automations)
+            return automations
 
     def generate_automation(self, prompt: str, hermes_agent: Any = None) -> dict[str, Any]:
         """Use Hermes to compile a natural language automation prompt into a laptop scheduler job."""

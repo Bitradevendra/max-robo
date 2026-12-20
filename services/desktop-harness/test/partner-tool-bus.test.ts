@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { WebSocket } from "ws";
 import {
   FrameType,
@@ -161,9 +162,15 @@ describe("Autonomous Desktop Partner Harness - Headless Tool Bus & Robot Live HU
     const portRes = await toolBus.executeTool("dev_inspect_ports", {});
     expect(Array.isArray(portRes.openPorts)).toBe(true);
 
-    // 3. Dev git status
-    const gitRes = await toolBus.executeTool("dev_git_status", { repoPath: process.cwd() });
-    expect(gitRes.isGitRepo).toBe(true);
+    // 3. Dev git status (use isolated temp git repo so test passes on clean exports without .git)
+    const gitFixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "petbot-git-fixture-"));
+    try {
+      execFileSync("git", ["init"], { cwd: gitFixtureDir, stdio: "ignore" });
+      const gitRes = await toolBus.executeTool("dev_git_status", { repoPath: gitFixtureDir });
+      expect(gitRes.isGitRepo).toBe(true);
+    } finally {
+      fs.rmSync(gitFixtureDir, { recursive: true, force: true });
+    }
 
     // 4. OS clipboard read/write
     const clipRes = await toolBus.executeTool("os_clipboard_read_write", {

@@ -93,6 +93,11 @@ public:
      */
     void render(Canvas128x160& canvas) noexcept;
 
+    /**
+     * Dismiss an active 2FA modal when resolved externally (e.g., via Dynamic Island).
+     */
+    void dismissModal(const char* challengeId, bool approved);
+
     [[nodiscard]] bool isModalActive() const noexcept {
         return m_challenge.active || (m_resolution != ModalResolution::None);
     }
@@ -114,7 +119,7 @@ private:
         char outSigHex[129]
     );
 
-    void sendResponse(const char* decision, uint32_t touchTimestampMs);
+    void sendResponse(const ActiveChallenge& challengeSnap, const char* decision, uint32_t touchTimestampMs);
 
     uint8_t m_deviceSecret[32]{0};
     bool m_secretLoaded{false};

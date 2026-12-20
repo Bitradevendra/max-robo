@@ -49,6 +49,7 @@ function loadMonorepoSecretEnv(): void {
   }
 }
 
+export * from "./auth-rbac.js";
 export * from "./security/crypto-vault.js";
 export * from "./transport/harness-server.js";
 export * from "./telemetry/system-telemetry.js";
@@ -94,12 +95,12 @@ if (isDirectEntry) {
   };
   let port =
     parsePort(process.env["HARNESS_PORT"]) ??
-    parsePort(process.env["PORT"]) ??
     DEFAULT_HARNESS_PORT;
   let host = process.env["HARNESS_HOST"]?.trim() || undefined;
   let bonjourEnabled = process.env["HARNESS_NO_BONJOUR"] === "1" ? false : undefined;
   let enableTelemetryBroadcasting = process.env["HARNESS_NO_TELEMETRY"] === "1" ? false : undefined;
   let allowPairingMode = process.env["HARNESS_ALLOW_PAIRING"] === "1";
+  let allowLoopbackAutoPair = process.env["HARNESS_ALLOW_LOOPBACK_AUTOPAIR"] === "1";
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--port" && args[i + 1]) {
@@ -117,6 +118,10 @@ if (isDirectEntry) {
       enableTelemetryBroadcasting = false;
     } else if (args[i] === "--allow-pairing") {
       allowPairingMode = true;
+    } else if (args[i] === "--allow-loopback-autopair") {
+      allowLoopbackAutoPair = true;
+    } else if (args[i] === "--no-loopback-autopair") {
+      allowLoopbackAutoPair = false;
     }
   }
 
@@ -131,6 +136,7 @@ if (isDirectEntry) {
     scriptsDir,
     automationsDir,
     allowPairingMode,
+    allowLoopbackAutoPair,
   });
 
   daemon

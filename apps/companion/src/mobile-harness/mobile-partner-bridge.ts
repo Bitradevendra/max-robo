@@ -1400,11 +1400,17 @@ export class MobilePartnerBridge {
     return true;
   }
 
-  public async recognizeSpeech(timeoutMs = 7000): Promise<{ success: boolean; transcript: string; error?: string }> {
+  public async recognizeSpeech(
+    timeoutMs = 7000,
+    lang?: string
+  ): Promise<{ success: boolean; transcript: string; error?: string }> {
     const plugin = this.getNativePlugin();
     if (plugin?.recognizeSpeech) {
       try {
-        const res = await plugin.recognizeSpeech({ timeoutMs });
+        const res = await plugin.recognizeSpeech({
+          timeoutMs,
+          ...(lang ? { lang, language: lang } : {}),
+        });
         return {
           success: Boolean(res?.success),
           transcript: String(res?.transcript || ""),
@@ -1527,13 +1533,16 @@ export class MobilePartnerBridge {
     return () => this.phoneCommandEndedListeners.delete(listener);
   }
 
-  public async speakOutLoud(text: string): Promise<boolean> {
+  public async speakOutLoud(text: string, lang?: string): Promise<boolean> {
     const clean = text.trim();
     if (!clean) return false;
     const plugin = this.getNativePlugin();
     if (plugin?.speakOutLoud) {
       try {
-        const res = await plugin.speakOutLoud({ text: clean });
+        const res = await plugin.speakOutLoud({
+          text: clean,
+          ...(lang ? { lang, language: lang } : {}),
+        });
         return Boolean(res?.success);
       } catch {
         return false;
@@ -1542,7 +1551,9 @@ export class MobilePartnerBridge {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
         window.speechSynthesis.cancel();
-        window.speechSynthesis.speak(new SpeechSynthesisUtterance(clean));
+        const utterance = new SpeechSynthesisUtterance(clean);
+        if (lang) utterance.lang = lang;
+        window.speechSynthesis.speak(utterance);
         return true;
       } catch {
         return false;

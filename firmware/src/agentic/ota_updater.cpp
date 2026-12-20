@@ -192,6 +192,10 @@ bool OtaUpdater::init() {
 }
 
 bool OtaUpdater::setTrustedPublicKeyHex(const char* pubKeyHex) noexcept {
+#ifndef PETBOT_ALLOW_DEV_OTA_KEY_OVERRIDE
+    (void)pubKeyHex;
+    return false;
+#else
     if (pubKeyHex == nullptr || pubKeyHex[0] == '\0') {
         m_hasRuntimeTrustedPubKey = false;
         crypto::secureZero(m_trustedPubKey, sizeof(m_trustedPubKey));
@@ -207,6 +211,7 @@ bool OtaUpdater::setTrustedPublicKeyHex(const char* pubKeyHex) noexcept {
     std::memcpy(m_trustedPubKey, parsed, sizeof(m_trustedPubKey));
     m_hasRuntimeTrustedPubKey = true;
     return true;
+#endif
 }
 
 bool OtaUpdater::loadTrustedPublicKey(uint8_t outPk[32]) const noexcept {
@@ -214,6 +219,18 @@ bool OtaUpdater::loadTrustedPublicKey(uint8_t outPk[32]) const noexcept {
         return false;
     }
 
+    // Prefer compile-time pinned root key so NVS/BLE cannot replace the OTA trust anchor.
+#ifdef PETBOT_OTA_SIGNING_PUBKEY_HEX
+    {
+        uint8_t pk[32]{0};
+        if (crypto::parseHex(PETBOT_OTA_SIGNING_PUBKEY_HEX, pk, sizeof(pk)) && !crypto::isAllZero(pk, sizeof(pk))) {
+            std::memcpy(outPk, pk, 32);
+            return true;
+        }
+    }
+#endif
+
+#ifdef PETBOT_ALLOW_DEV_OTA_KEY_OVERRIDE
     if (m_hasRuntimeTrustedPubKey && !crypto::isAllZero(m_trustedPubKey, 32)) {
         std::memcpy(outPk, m_trustedPubKey, 32);
         return true;
@@ -247,15 +264,6 @@ bool OtaUpdater::loadTrustedPublicKey(uint8_t outPk[32]) const noexcept {
         }
     }
 #endif
-
-#ifdef PETBOT_OTA_SIGNING_PUBKEY_HEX
-    {
-        uint8_t pk[32]{0};
-        if (crypto::parseHex(PETBOT_OTA_SIGNING_PUBKEY_HEX, pk, sizeof(pk)) && !crypto::isAllZero(pk, sizeof(pk))) {
-            std::memcpy(outPk, pk, 32);
-            return true;
-        }
-    }
 #endif
 
     return false;

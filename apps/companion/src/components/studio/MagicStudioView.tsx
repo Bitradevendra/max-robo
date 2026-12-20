@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { usePetBotStore } from "../../store/usePetBotStore.js";
+import { useI18n } from "../../i18n.js";
 import { VirtualPetDeviceFrame } from "../simulator/VirtualPetDeviceFrame.js";
 import { webAudioSynth } from "../../services/web-audio-synth.js";
 import {
@@ -56,6 +57,7 @@ const QUICK_REFINEMENTS = [
 ];
 
 export const MagicStudioView: React.FC = () => {
+  const { t } = useI18n();
   const {
     connectionState,
     setProvisionModalOpen,
@@ -132,7 +134,7 @@ export const MagicStudioView: React.FC = () => {
       )}
 
       {/* Compact Section Switcher + Honest Connection Status */}
-      <div className="flex items-center justify-between gap-2 bg-white border border-zinc-200 rounded-2xl p-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-zinc-200 rounded-2xl p-1.5">
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -143,7 +145,7 @@ export const MagicStudioView: React.FC = () => {
                 : "text-zinc-600 hover:text-zinc-950"
             }`}
           >
-            Automations
+            {t("studio.automations")}
           </button>
           <button
             type="button"
@@ -154,7 +156,7 @@ export const MagicStudioView: React.FC = () => {
                 : "text-zinc-600 hover:text-zinc-950"
             }`}
           >
-            Screen Builder
+            {t("studio.screenBuilder")}
           </button>
         </div>
 
@@ -164,10 +166,10 @@ export const MagicStudioView: React.FC = () => {
           className="px-2.5 py-1 rounded-lg bg-zinc-50 hover:bg-zinc-100 border border-zinc-200 text-[11px] font-medium text-zinc-700"
         >
           {isHardwareConnected
-            ? "Connected"
+            ? t("pill.connected")
             : isPreviewMode
-              ? "Preview"
-              : "Not Connected · Pair"}
+              ? t("pill.preview")
+              : t("studio.notConnectedPair")}
         </button>
       </div>
 
@@ -204,8 +206,9 @@ export const MagicStudioView: React.FC = () => {
                   type="button"
                   onClick={undoDraft}
                   disabled={undoStack.length === 0}
+                  aria-label={t("studio.undo")}
                   className="p-1.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-700 disabled:opacity-40"
-                  title="Undo"
+                  title={t("studio.undo")}
                 >
                   <Undo2 className="w-3.5 h-3.5" />
                 </button>
@@ -213,8 +216,9 @@ export const MagicStudioView: React.FC = () => {
                   type="button"
                   onClick={redoDraft}
                   disabled={redoStack.length === 0}
+                  aria-label={t("studio.redo")}
                   className="p-1.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-700 disabled:opacity-40"
-                  title="Redo"
+                  title={t("studio.redo")}
                 >
                   <Redo2 className="w-3.5 h-3.5" />
                 </button>
@@ -224,7 +228,7 @@ export const MagicStudioView: React.FC = () => {
                   className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-medium"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  <span>{canDeploy ? "Save to Lobo" : "Save"}</span>
+                  <span>{canDeploy ? t("studio.saveToLobo") : t("studio.save")}</span>
                 </button>
               </div>
             </div>

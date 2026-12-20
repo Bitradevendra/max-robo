@@ -63,6 +63,7 @@ import {
   hexToBytes,
   signHandshakeChallenge,
 } from "./ed25519-signer.js";
+import { mobilePartnerBridge } from "../mobile-harness/mobile-partner-bridge.js";
 
 export type ConnectionState =
   | "SEARCHING"
@@ -197,6 +198,23 @@ function buildSafeWebSocketUrl(host: string, port: number, path: string): string
   return parsed.toString();
 }
 
+/**
+ * Returns the base URL for loopback Desktop Harness HTTP APIs when running
+ * on desktop web (`!isNative` and loopback hostname), or `null` otherwise.
+ * Uses same-origin `""` when hosted on `:8788` and `http://127.0.0.1:8788`
+ * when served from another local dev port (e.g. Vite `:5173`).
+ */
+export function getDesktopLoopbackApiBase(): string | null {
+  if (mobilePartnerBridge.isNative()) return null;
+  if (typeof window === "undefined" || !window.location) return null;
+  const host = (window.location.hostname || "").trim().toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
+    return null;
+  }
+  const port = String(window.location.port || "").trim();
+  return port === "8788" ? "" : "http://127.0.0.1:8788";
+}
+
 export type HarnessRpcSource = "robot" | "desktop_harness";
 export interface HarnessRpcContext {
   readonly source: HarnessRpcSource;
@@ -228,12 +246,17 @@ export class RobotConnectionManager {
   private bleServer: BluetoothRemoteGATTServer | null = null;
   private rxCharacteristic: BluetoothRemoteGATTCharacteristic | null = null;
   private txCharacteristic: BluetoothRemoteGATTCharacteristic | null = null;
+  private bleConnectInFlight = false;
+  private bleDisconnectListener: (() => void) | null = null;
+  private bleTxValueListener: ((event: Event) => void) | null = null;
   private nativeBlePlugin: any = null;
   private nativeBleMtuPayloadBytes: number = BLE_MTU_SAFE_BYTES;
   private nativeBleRxListener: { remove?: () => Promise<void> } | null = null;
   private nativeBleDiscListener: { remove?: () => Promise<void> } | null = null;
   private silentWsUpgradeInFlight = false;
   private nativeWriteChain: Promise<boolean> = Promise.resolve(true);
+  private webBleWriteChain: Promise<boolean> = Promise.resolve(true);
+  private bleRelayUpstreamListeners = new Set<(rawBytes: Uint8Array) => void>();
   private webSocket: WebSocket | null = null;
   private lastConnectionError: string | null = null;
   private primaryChallengeResponded = false;
@@ -328,9 +351,75 @@ export class RobotConnectionManager {
   }
 
   constructor() {
-    this.bleParser.onFrame((frame) => this.handleInboundFrame(frame));
+    this.bleParser.onFrame((frame) => {
+      this.handleInboundFrame(frame);
+      if (
+        frame.header.frameType === FrameType.TOUCH_2FA_RESPONSE ||
+        frame.header.frameType === FrameType.HARNESS_RPC_RES
+      ) {
+        const raw = encodeFrame(
+          frame.header.frameType,
+          frame.payload,
+          frame.header.seqId,
+          frame.header.flags
+        );
+        for (const listener of this.bleRelayUpstreamListeners) {
+          try {
+            listener(raw);
+          } catch {
+            // ignore listener errors
+          }
+        }
+      }
+    });
     this.wsParser.onFrame((frame) => this.handleInboundFrame(frame));
     this.desktopParser.onFrame((frame) => this.handleDesktopInboundFrame(frame));
+  }
+
+  public isBleConnected(): boolean {
+    if (this.nativeBlePlugin && this.nativeBleConnected) {
+      return true;
+    }
+    return Boolean(this.rxCharacteristic && (!this.bleServer || this.bleServer.connected));
+  }
+
+  public onBleRelayUpstreamFrame(listener: (rawBytes: Uint8Array) => void): () => void {
+    this.bleRelayUpstreamListeners.add(listener);
+    return () => {
+      this.bleRelayUpstreamListeners.delete(listener);
+    };
+  }
+
+  public async sendBleRelayBytes(bytes: Uint8Array, preferNoResponse = false): Promise<boolean> {
+    if (!this.isBleConnected() || bytes.byteLength === 0) {
+      return false;
+    }
+    if (this.nativeBlePlugin) {
+      const nextWrite = this.nativeWriteChain.then(async () => {
+        if (!this.nativeBlePlugin) return false;
+        try {
+          const chunkSize = Math.max(20, this.nativeBleMtuPayloadBytes);
+          for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+            const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+            let bin = "";
+            for (let j = 0; j < slice.length; j++) {
+              bin += String.fromCharCode(slice[j]!);
+            }
+            const res = await this.nativeBlePlugin.writeBleRx({
+              base64: btoa(bin),
+              noResponse: preferNoResponse,
+            });
+            if (!res?.success) return false;
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      this.nativeWriteChain = nextWrite;
+      return nextWrite;
+    }
+    return this.writeWebBleBytes(bytes, preferNoResponse);
   }
 
   // --- Public Listener Registrations ---
@@ -662,45 +751,97 @@ export class RobotConnectionManager {
       return false;
     }
 
+    if (this.bleConnectInFlight) {
+      this.lastConnectionError = "Bluetooth connection is already in progress. Please wait a moment and try again.";
+      return false;
+    }
+
+    this.bleConnectInFlight = true;
+    this.lastConnectionError = null;
     this.setState("SEARCHING");
 
     try {
-      this.bleDevice = await navigator.bluetooth.requestDevice({
+      const selectedDevice = await navigator.bluetooth.requestDevice({
         filters: [{ services: [BLE_SERVICE_UUID] }],
         optionalServices: [BLE_SERVICE_UUID],
       });
 
-      if (!this.bleDevice.gatt) {
+      // Detach any listeners left on a previously cached BluetoothDevice / characteristic
+      if (this.bleDevice && this.bleDisconnectListener) {
+        this.bleDevice.removeEventListener("gattserverdisconnected", this.bleDisconnectListener);
+        this.bleDisconnectListener = null;
+      }
+      if (this.txCharacteristic && this.bleTxValueListener) {
+        this.txCharacteristic.removeEventListener("characteristicvaluechanged", this.bleTxValueListener);
+        this.bleTxValueListener = null;
+      }
+
+      this.bleDevice = selectedDevice;
+
+      if (!selectedDevice.gatt) {
         this.lastConnectionError = "Selected device has no GATT server.";
         return false;
       }
 
-      this.setState("BLE_FOUND");
-      this.bleServer = await this.bleDevice.gatt.connect();
+      if (selectedDevice.gatt.connected) {
+        this.bleServer = selectedDevice.gatt;
+      } else {
+        try {
+          this.bleServer = await selectedDevice.gatt.connect();
+        } catch (connectErr) {
+          const msg = connectErr instanceof Error ? connectErr.message : String(connectErr);
+          if (/already in progress/i.test(msg)) {
+            await new Promise((r) => setTimeout(r, 500));
+            this.bleServer = selectedDevice.gatt.connected
+              ? selectedDevice.gatt
+              : await selectedDevice.gatt.connect();
+          } else {
+            throw connectErr;
+          }
+        }
+      }
 
       const service = await this.bleServer.getPrimaryService(BLE_SERVICE_UUID);
       this.rxCharacteristic = await service.getCharacteristic(BLE_CHAR_RX_UUID);
       this.txCharacteristic = await service.getCharacteristic(BLE_CHAR_TX_UUID);
+      this.setState("BLE_FOUND");
 
-      await this.txCharacteristic.startNotifications();
-      this.txCharacteristic.addEventListener(
-        "characteristicvaluechanged",
-        (event: Event) => {
-          const char = event.target as BluetoothRemoteGATTCharacteristic;
-          if (char.value) {
-            const bytes = new Uint8Array(char.value.buffer, char.value.byteOffset, char.value.byteLength);
-            this.bleParser.push(bytes);
-          }
+      this.bleTxValueListener = (event: Event) => {
+        const char = event.target as BluetoothRemoteGATTCharacteristic;
+        if (char.value) {
+          const bytes = new Uint8Array(char.value.buffer, char.value.byteOffset, char.value.byteLength);
+          this.bleParser.push(bytes);
         }
-      );
+      };
+      this.txCharacteristic.addEventListener("characteristicvaluechanged", this.bleTxValueListener);
+      await this.txCharacteristic.startNotifications();
 
-      this.bleDevice.addEventListener("gattserverdisconnected", () => {
+      this.bleDisconnectListener = () => {
+        if (this.bleDevice === selectedDevice) {
+          this.disconnect();
+        }
+      };
+      selectedDevice.addEventListener("gattserverdisconnected", this.bleDisconnectListener);
+
+      // Give Windows/NimBLE GATT CCCD notification setup ~250ms to settle before first write
+      await new Promise((r) => setTimeout(r, 250));
+      if (!this.bleServer.connected) {
+        this.lastConnectionError = "GATT connection dropped right after enabling notifications.";
         this.disconnect();
-      });
-
+        return false;
+      }
+      this.lastConnectionError = null;
       const handshakeOk = await this.performHandshakeAndUpgrade();
       if (!handshakeOk) {
-        this.lastConnectionError = "Bluetooth connected, but the authenticated handshake could not be sent.";
+        const rawErr = this.lastConnectionError || "";
+        const isEncDisconnect = /gatt server is disconnected|device is disconnected|already in progress|not permitted|encryption|insufficient/i.test(
+          rawErr
+        );
+        const hint = isEncDisconnect
+          ? " — Windows Bluetooth may still be negotiating encrypted pairing or have a stale bond. Remove 'PetBot-Agent' in Windows Settings and pair fresh, or just use Wi-Fi via pnpm start:desktop (no Bluetooth needed)."
+          : "";
+        const detail = rawErr ? ` (${rawErr})` : "";
+        this.lastConnectionError = `Bluetooth connected, but the authenticated handshake could not be sent.${detail}${hint}`;
         this.disconnect();
         return false;
       }
@@ -710,6 +851,8 @@ export class RobotConnectionManager {
         err instanceof Error ? err.message : "Bluetooth pairing canceled or failed.";
       this.disconnect();
       return false;
+    } finally {
+      this.bleConnectInFlight = false;
     }
   }
 
@@ -1076,11 +1219,16 @@ export class RobotConnectionManager {
       const savedDesktopPortRaw = this.readSavedHost("petbot_saved_desktop_port");
       const savedDesktopPort = savedDesktopPortRaw ? Number(savedDesktopPortRaw) : 8788;
 
+      const isDesktopWeb = !mobilePartnerBridge.isNative();
+      const locHostRaw =
+        isDesktopWeb && typeof window !== "undefined" ? window.location?.hostname : undefined;
+
       const knownHosts = Array.from(
         new Set(
           [
             opts?.preferredRobotHost,
             opts?.preferredDesktopHost,
+            locHostRaw,
             savedRobot,
             savedDesktop,
             this.currentHostIp,
@@ -1137,13 +1285,18 @@ export class RobotConnectionManager {
           }
         }
         pushDesktop(opts?.preferredDesktopHost, opts?.preferredDesktopPort ?? 8788);
-        pushDesktop(savedDesktop, savedDesktopPort || 8788);
-        if (typeof window !== "undefined" && window.location?.hostname) {
-          const locHost = window.location.hostname;
-          if (locHost && locHost !== "localhost") {
+        if (isDesktopWeb && locHostRaw) {
+          const locHost = locHostRaw.trim();
+          if (locHost) {
             pushDesktop(locHost, 8788);
+            if (locHost === "localhost") {
+              pushDesktop("127.0.0.1", 8788);
+            } else if (locHost === "127.0.0.1") {
+              pushDesktop("localhost", 8788);
+            }
           }
         }
+        pushDesktop(savedDesktop, savedDesktopPort || 8788);
 
         for (const cand of desktopCandidates) {
           const ok = await this.connectDesktopHarness(cand.host, cand.port, opts?.wsFactory);
@@ -1268,14 +1421,23 @@ export class RobotConnectionManager {
       this.webSocket = null;
     }
 
+    if (this.bleDevice && this.bleDisconnectListener) {
+      this.bleDevice.removeEventListener("gattserverdisconnected", this.bleDisconnectListener);
+      this.bleDisconnectListener = null;
+    }
+    if (this.txCharacteristic && this.bleTxValueListener) {
+      this.txCharacteristic.removeEventListener("characteristicvaluechanged", this.bleTxValueListener);
+      this.bleTxValueListener = null;
+    }
+
     if (this.bleServer && this.bleServer.connected) {
       try {
         this.bleServer.disconnect();
       } catch {
         // ignore
       }
-      this.bleServer = null;
     }
+    this.bleServer = null;
 
     this.nativeBleConnected = false;
     this.robotFirmwareVersion = null;
@@ -1296,6 +1458,7 @@ export class RobotConnectionManager {
     this.bleDevice = null;
     this.rxCharacteristic = null;
     this.txCharacteristic = null;
+    this.webBleWriteChain = Promise.resolve(true);
     this.isSimulatorMode = false;
     this.primaryChallengeResponded = false;
     this.primaryChallengeSeenCallback = null;
@@ -1355,6 +1518,12 @@ export class RobotConnectionManager {
     const handshakeBytes = encodeControlPayload(HelloHandshakeSchema, handshake);
     if (!(await this.sendRawFrame(FrameType.HELLO_HANDSHAKE, handshakeBytes, FLAG_ACK_REQUIRED))) {
       return false;
+    }
+
+    // Give BLE GATT a short breather so firmware processes HELLO_HANDSHAKE & emits notify cleanly
+    const isBleOnly = !this.webSocket && !this.isSimulatorMode && Boolean(this.rxCharacteristic || this.nativeBleConnected);
+    if (isBleOnly) {
+      await new Promise((r) => setTimeout(r, 60));
     }
 
     // 2. Transition Robot to AGENTIC_CONNECTED
@@ -1538,13 +1707,13 @@ export class RobotConnectionManager {
       }
 
       case FrameType.HEARTBEAT_PING: {
-        // Respond strictly over the desktop WebSocket and never pollute robot telemetry with PC metrics
+        // Reply back to the robot on the active robot transport (BLE/WS), never to the desktop socket.
         const pongBytes = encodeControlPayload(HeartbeatPayloadSchema, {
           timestampUs: Math.round(performance.now() * 1000),
-          batteryPercent: 100,
-          wifiRssi: 0,
+          batteryPercent: this.telemetry.batteryPct,
+          wifiRssi: this.telemetry.rssi,
         });
-        void this.sendDesktopRawFrame(
+        void this.sendRawFrame(
           FrameType.HEARTBEAT_PONG,
           pongBytes,
           FLAG_PRIORITY_REALTIME
@@ -1777,8 +1946,11 @@ export class RobotConnectionManager {
           for (const listener of this.desktopHarnessRpcReqListeners) {
             listener(rpcReq, ctx);
           }
-          for (const listener of this.harnessRpcReqListeners) {
-            listener(rpcReq, ctx);
+          // Do not also fan out to robot harnessRpcReqListeners; store handler routes non-telemetry RPCs once.
+          if (this.desktopHarnessRpcReqListeners.size === 0) {
+            for (const listener of this.harnessRpcReqListeners) {
+              listener(rpcReq, ctx);
+            }
           }
         } catch (err) {
           console.error("Failed to decode Desktop Harness RPC Req:", err);
@@ -1826,6 +1998,34 @@ export class RobotConnectionManager {
       this.notifyTelemetry();
     }
     return success;
+  }
+
+  /**
+   * Switches a built-in native firmware page cleanly via navigate_widget RPC
+   * without downgrading native C++ vector rendering to generic bytecode containers.
+   */
+  public async syncNativeWidgetSelection(
+    widgetId: string,
+    pageId: string,
+    extraParams: Record<string, unknown> = {}
+  ): Promise<boolean> {
+    if (this.isSimulatorMode) {
+      this.telemetry.activeWidgetId = widgetId;
+      this.notifyTelemetry();
+      return true;
+    }
+    if (!this.isConnected()) {
+      return false;
+    }
+    return await this.sendHarnessRpcRequest({
+      callId: `nav_${Date.now()}`,
+      method: "navigate_widget",
+      params: {
+        pageId,
+        widgetId,
+        ...extraParams,
+      },
+    });
   }
 
   /**
@@ -2461,22 +2661,168 @@ export class RobotConnectionManager {
    * Writes raw UTF-8 JSON directly to BLE RX for firmware standalone JSON commands
    * such as Wi-Fi provisioning (`{ cmd: "wifi_config", ssid, password }`).
    */
+  private writeWebBleBytes(bytes: Uint8Array, preferNoResponse: boolean): Promise<boolean> {
+    const nextWrite = this.webBleWriteChain.then(async () => {
+      const ch = this.rxCharacteristic;
+      if (!ch) return false;
+      if (this.bleServer && !this.bleServer.connected) {
+        this.lastConnectionError = "GATT Server is disconnected.";
+        return false;
+      }
+
+      const props = (ch as unknown as { properties?: BluetoothCharacteristicProperties }).properties;
+      const supportsWriteWithResp = props ? Boolean(props.write) : true;
+      const supportsWriteNoResp = props ? Boolean(props.writeWithoutResponse) : true;
+
+      // Fast single-packet path for low-latency BLE audio (e.g., 156B 8kHz IMA ADPCM frames)
+      if (
+        preferNoResponse &&
+        supportsWriteNoResp &&
+        bytes.byteLength <= 200 &&
+        typeof ch.writeValueWithoutResponse === "function"
+      ) {
+        try {
+          await ch.writeValueWithoutResponse(new Uint8Array(bytes));
+          this.lastConnectionError = null;
+          return true;
+        } catch (err) {
+          this.lastConnectionError = err instanceof Error ? err.message : String(err);
+          const msg = this.lastConnectionError;
+          if (/gatt server is disconnected|device is disconnected|networkerror/i.test(msg)) {
+            return false;
+          }
+        }
+      }
+
+      const writeChunk = async (chunk: Uint8Array, withResp: boolean): Promise<void> => {
+        const payload = new Uint8Array(chunk);
+        if (withResp && supportsWriteWithResp && typeof ch.writeValueWithResponse === "function") {
+          await ch.writeValueWithResponse(payload);
+        } else if (!withResp && supportsWriteNoResp && typeof ch.writeValueWithoutResponse === "function") {
+          await ch.writeValueWithoutResponse(payload);
+        } else if (supportsWriteWithResp && typeof ch.writeValue === "function") {
+          await ch.writeValue(payload);
+        } else if (supportsWriteNoResp && typeof ch.writeValueWithoutResponse === "function") {
+          await ch.writeValueWithoutResponse(payload);
+        } else if (supportsWriteWithResp && typeof ch.writeValueWithResponse === "function") {
+          await ch.writeValueWithResponse(payload);
+        } else {
+          throw new Error("BLE RX characteristic does not expose a compatible write method");
+        }
+      };
+
+      const isDisconnectedError = (err: unknown): boolean => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return /gatt server is disconnected|device is disconnected|networkerror/i.test(msg);
+      };
+      const isBusyError = (err: unknown): boolean => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return /already in progress|gatt operation/i.test(msg);
+      };
+
+      const trySend = async (chunkSize: number, withResp: boolean, gapMs: number): Promise<"ok" | "retry_smaller" | "disconnected"> => {
+        if (this.bleServer && !this.bleServer.connected) {
+          this.lastConnectionError = "GATT Server is disconnected.";
+          return "disconnected";
+        }
+        for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+          if (this.bleServer && !this.bleServer.connected) {
+            this.lastConnectionError = "GATT Server is disconnected.";
+            return "disconnected";
+          }
+          const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+          let ok = false;
+          let busyRetries = 0;
+          let stdRetries = 0;
+          while (true) {
+            try {
+              await writeChunk(slice, withResp);
+              ok = true;
+              break;
+            } catch (err) {
+              this.lastConnectionError = err instanceof Error ? err.message : String(err);
+              if (isDisconnectedError(err) || (this.bleServer && !this.bleServer.connected)) {
+                return "disconnected";
+              }
+              if (isBusyError(err) && busyRetries < 3) {
+                busyRetries++;
+                await new Promise((r) => setTimeout(r, 450 * busyRetries));
+                continue;
+              }
+              if (!isBusyError(err) && stdRetries < 1) {
+                stdRetries++;
+                await new Promise((r) => setTimeout(r, 35));
+                continue;
+              }
+              return "retry_smaller";
+            }
+          }
+          if (!ok) return "retry_smaller";
+          if (i + chunkSize < bytes.byteLength) {
+            await new Promise((r) => setTimeout(r, gapMs));
+          }
+        }
+        this.lastConnectionError = null;
+        return "ok";
+      };
+
+      // Use 180B chunks with 35ms pacing (verified live on Windows Intel BT + ESP32-S3 NimBLE 1.4.3).
+      // Respect advertised characteristic properties and never call writeValueWithoutResponse
+      // on a write-with-response-only (WRITE | WRITE_ENC) characteristic.
+      const primaryChunk = Math.min(180, BLE_MTU_SAFE_BYTES);
+      const primaryWithResp = !preferNoResponse || !supportsWriteNoResp || !supportsWriteWithResp
+        ? supportsWriteWithResp
+        : false;
+      const first = await trySend(primaryChunk, primaryWithResp, 35);
+      if (first === "ok") return true;
+      if (first === "disconnected") return false;
+
+      if (preferNoResponse && !primaryWithResp && supportsWriteWithResp) {
+        await new Promise((r) => setTimeout(r, 60));
+        const second = await trySend(primaryChunk, true, 40);
+        if (second === "ok") return true;
+        if (second === "disconnected") return false;
+      }
+
+      if (supportsWriteWithResp) {
+        await new Promise((r) => setTimeout(r, 80));
+        const smallResp = await trySend(20, true, 25);
+        if (smallResp === "ok") return true;
+        if (smallResp === "disconnected") return false;
+      }
+
+      if (supportsWriteNoResp) {
+        await new Promise((r) => setTimeout(r, 80));
+        return (await trySend(20, false, 25)) === "ok";
+      }
+      return false;
+    });
+    this.webBleWriteChain = nextWrite.catch(() => false);
+    return nextWrite;
+  }
+
   public async writeBleJsonPayload(payload: Record<string, unknown>): Promise<boolean> {
     const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
     if (this.nativeBlePlugin) {
       const nextWrite = this.nativeWriteChain.then(async () => {
         if (!this.nativeBlePlugin) return false;
         try {
-          let bin = "";
-          for (let j = 0; j < jsonBytes.length; j++) {
-            bin += String.fromCharCode(jsonBytes[j]!);
+          const chunkSize = Math.max(20, this.nativeBleMtuPayloadBytes);
+          for (let i = 0; i < jsonBytes.length; i += chunkSize) {
+            const slice = jsonBytes.subarray(i, Math.min(i + chunkSize, jsonBytes.length));
+            let bin = "";
+            for (let j = 0; j < slice.length; j++) {
+              bin += String.fromCharCode(slice[j]!);
+            }
+            const res = await this.nativeBlePlugin.writeBleRx({
+              base64: btoa(bin),
+              noResponse: false,
+            });
+            if (!res?.success) return false;
           }
-          const res = await this.nativeBlePlugin.writeBleRx({
-            base64: btoa(bin),
-            noResponse: false,
-          });
-          return Boolean(res?.success);
-        } catch {
+          return true;
+        } catch (err) {
+          this.lastConnectionError = err instanceof Error ? err.message : String(err);
           return false;
         }
       });
@@ -2485,12 +2831,7 @@ export class RobotConnectionManager {
     }
 
     if (this.rxCharacteristic) {
-      try {
-        await this.rxCharacteristic.writeValueWithoutResponse(jsonBytes);
-        return true;
-      } catch {
-        return false;
-      }
+      return this.writeWebBleBytes(jsonBytes, false);
     }
 
     return false;
@@ -2812,16 +3153,7 @@ export class RobotConnectionManager {
     }
 
     if (this.rxCharacteristic) {
-      try {
-        // BLE MTU safe fragmentation
-        for (let i = 0; i < frame.byteLength; i += BLE_MTU_SAFE_BYTES) {
-          const slice = frame.subarray(i, Math.min(i + BLE_MTU_SAFE_BYTES, frame.byteLength));
-          await this.rxCharacteristic.writeValueWithoutResponse(new Uint8Array(slice));
-        }
-        return true;
-      } catch {
-        return false;
-      }
+      return this.writeWebBleBytes(frame, withoutResponse);
     }
 
     return false;

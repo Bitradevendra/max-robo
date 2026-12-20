@@ -373,10 +373,17 @@ export class HeadlessPartnerToolBus {
             await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script]);
           }
         } else {
-          const args = ["-r", dest];
-          if (Array.isArray(rawSource)) args.push(...rawSource);
-          else args.push(rawSource);
-          await execFileAsync("zip", args);
+          const sources = Array.isArray(rawSource) ? rawSource.map(String) : [String(rawSource)];
+          const destZip = path.resolve(String(dest));
+          if (fs.existsSync(destZip)) {
+            fs.rmSync(destZip, { force: true });
+          }
+          for (const source of sources) {
+            const sourcePath = path.resolve(source);
+            await execFileAsync("zip", ["-r", destZip, path.basename(sourcePath)], {
+              cwd: path.dirname(sourcePath),
+            });
+          }
         }
         return { destinationZip: dest, success: true };
       },
@@ -407,7 +414,7 @@ export class HeadlessPartnerToolBus {
             await execFileAsync("powershell.exe", ["-NoProfile", "-Command", script]);
           }
         } else {
-          await execFileAsync("unzip", ["-o", archive, "-d", dest]);
+          await execFileAsync("unzip", ["-o", String(archive), "-d", String(dest)]);
         }
         return { extractedTo: dest, success: true };
       },
@@ -498,7 +505,7 @@ export class HeadlessPartnerToolBus {
             const timer = setTimeout(() => {
               srv.off("frame", onStartAck);
               resolve({});
-            }, 500);
+            }, 2500);
             const onStartAck = ({
               frame,
             }: {
@@ -512,6 +519,7 @@ export class HeadlessPartnerToolBus {
                 resolve({
                   transferId: ack.transferId,
                   failed:
+                    ack.status === SdVaultStatus.CRC_MISMATCH_RETRY ||
                     ack.status === SdVaultStatus.DISK_FULL ||
                     Number(ack.status) > SdVaultStatus.COMPLETED,
                   completed: ack.status === SdVaultStatus.COMPLETED,
@@ -559,7 +567,9 @@ export class HeadlessPartnerToolBus {
               if (frame?.header?.frameType !== FrameType.SD_VAULT_ACK || !frame.payload) return;
               try {
                 const ack = decodeSdVaultAck(frame.payload);
+                if (ack.transferId !== transferId) return;
                 if (
+                  ack.status === SdVaultStatus.CRC_MISMATCH_RETRY ||
                   ack.status === SdVaultStatus.DISK_FULL ||
                   Number(ack.status) > SdVaultStatus.COMPLETED
                 ) {
@@ -1283,7 +1293,8 @@ export class HeadlessPartnerToolBus {
         appName: { type: "string", required: true },
       },
       execute: async (params, context) => {
-        const action = String(params["action"] || "launch").toLowerCase() as "launch" | "focus" | "close";
+        const rawAct = String(params["action"] || "launch").toLowerCase();
+        const action = (["open", "start", "run", ""].includes(rawAct) ? "launch" : rawAct) as "launch" | "focus" | "close";
         const appName = String(params["appName"] || params["app"] || "");
         if (context.osAdapter.appControl) {
           return context.osAdapter.appControl(action, appName);

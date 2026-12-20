@@ -83,6 +83,51 @@ python -m pip install -r agentic-mode/requirements.txt
 
 The pinned agentic requirements include Hermes Agent, faster-whisper, Kokoro TTS, Silero VAD, audio capture, WebSockets, and the runtime backends used by the AI brain.
 
+## Download Speech Models
+
+Models are intentionally excluded from the source ZIP because they are large and are downloaded separately on the first computer. The application can download Kokoro automatically when it starts, but the commands below make the setup explicit and let you verify the downloads before launching LOBO.
+
+From the repository root, with the Python environment activated:
+
+Windows PowerShell:
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\agentic-mode).Path
+$env:HF_HOME = (Resolve-Path .\models\huggingface -ErrorAction SilentlyContinue).Path
+if (-not $env:HF_HOME) { New-Item -ItemType Directory -Force .\models\huggingface | Out-Null; $env:HF_HOME = (Resolve-Path .\models\huggingface).Path }
+
+# Download Faster-Whisper base.en and its local Hugging Face snapshot.
+python -c "from faster_whisper import WhisperModel; WhisperModel('base.en', device='cpu', compute_type='int8')"
+
+# Download the Silero VAD model used by the microphone pipeline.
+python -c "from silero_vad import load_silero_vad; load_silero_vad(onnx=True)"
+
+# Download Kokoro ONNX and its voice table into the repository.
+python -c "import sys; from pathlib import Path; sys.path.insert(0, str(Path('agentic-mode').resolve())); from brain.tts_kokoro import ensure_kokoro_models; ensure_kokoro_models(Path('agentic-mode/models/kokoro/kokoro-v1.0.onnx'), Path('agentic-mode/models/kokoro/voices-v1.0.bin'))"
+```
+
+Ubuntu/Linux:
+
+```bash
+export PYTHONPATH="$PWD/agentic-mode"
+export HF_HOME="$PWD/models/huggingface"
+mkdir -p "$HF_HOME"
+
+python -c "from faster_whisper import WhisperModel; WhisperModel('base.en', device='cpu', compute_type='int8')"
+python -c "from silero_vad import load_silero_vad; load_silero_vad(onnx=True)"
+python -c "import sys; from pathlib import Path; sys.path.insert(0, str(Path('agentic-mode').resolve())); from brain.tts_kokoro import ensure_kokoro_models; ensure_kokoro_models(Path('agentic-mode/models/kokoro/kokoro-v1.0.onnx'), Path('agentic-mode/models/kokoro/voices-v1.0.bin'))"
+```
+
+`WHISPER_MODEL=base.en` is the default. To use another Faster-Whisper model, change `WHISPER_MODEL` in `agentic-mode/.env` and run the same preload command with that model name. The first download requires internet access; later runs can use the local cache. Keep `HF_HOME` set consistently on the new computer so the model cache is reused.
+
+## One-Prompt Setup For A Coding Agent
+
+After unzipping this folder, give a coding agent the following instruction from the repository root:
+
+> Read `README.md`, install the prerequisites, enable pnpm, run `pnpm install`, clone Hermes Agent into `vendor/hermes-agent`, create the Python virtual environment, install `agentic-mode/requirements.txt`, copy both `.env.example` files to `.env`, ask me for the LLM provider/API key instead of inventing one, download the Faster-Whisper, Silero VAD, and Kokoro models using the commands in **Download Speech Models**, run `pnpm codegen:headers`, run the relevant tests, and start LOBO with the Windows or Ubuntu launcher. Do not commit secrets, dependencies, caches, or downloaded models.
+
+The agent must still ask you for a real cloud API key, local Ollama choice, hardware serial port, and any Android signing values. These cannot be packaged safely or inferred from the ZIP.
+
 ## Environment Configuration
 
 The repository never includes real credentials. Create the local files from the checked-in templates:
@@ -110,7 +155,40 @@ openssl rand -hex 32
 
 Set the result as `DEVICE_SHARED_SECRET_HEX` in `agentic-mode/.env`. Leave it blank only when running without hardware authentication.
 
-## Verify the Workspace
+## Architecture Overview
+
+```mermaid
+flowchart LR
+  subgraph HW["ESP32-S3 N16R8 Robot"]
+    TFT["TFT 160x128 / Touch Ears"]
+    MIC["I2S Mic + Amp"]
+    SD["MicroSD / NVS"]
+  end
+
+  subgraph HOST["Windows 11 / Linux Host"]
+    PCV["pc-voice-brain\nWhisper STT + Kokoro TTS\nBrainBus :8765 / :8443\nLAN STT :8447"]
+    HERMES["Hermes Agent Harness\nterminal / browser_exec / computer_use"]
+    DH["desktop-harness :8788\nRBAC + Audit + Sandbox"]
+    UI["Unified Companion / Legacy UI\nen / te / hi + Onboarding"]
+  end
+
+  subgraph MOB["Android Companion"]
+    APK["React/Capacitor APK + Artemis Helper"]
+  end
+
+  HW <-->|"PET1 WS :8443 / UDP :8445,:8446\n(legacy stack uses PB WS)"| PCV
+  HW <-->|"PET1 WS + HMAC-SHA256"| DH
+  PCV <-->|"HTTP Bearer / Tool Bridge"| DH
+  PCV <--> HERMES
+  UI <-->|"WS :8765 / HTTP :8788"| DH
+  UI <-->|"WS :8765"| PCV
+  APK <-->|"LAN WS + :8447/stt"| PCV
+  APK <-->|"LAN WS / HTTP"| DH
+```
+
+> Note: The repository contains two parallel stacks: the root stack (`firmware/`, `apps/companion/`, `services/`, `packages/`, `tools/`) using **PET1** framing, and the legacy stack (`agentic-mode/`) using **PB** framing. Pick one stack for a live demo.
+
+## Verification, Coverage & Benchmarks
 
 Generate shared C/C++ protocol headers:
 
@@ -118,7 +196,7 @@ Generate shared C/C++ protocol headers:
 pnpm codegen:headers
 ```
 
-Build all TypeScript packages and applications:
+Build all TypeScript packages and applications (clean ordering runs `@petbot/protocol#build` before `@petbot/widget-schema#codegen:headers`):
 
 ```bash
 pnpm build
@@ -132,6 +210,31 @@ pnpm test:e2e
 pnpm test:firmware
 pnpm lint
 ```
+
+Run Python backend tests and coverage (`pytest-cov` is listed in `agentic-mode/requirements.txt`):
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest agentic-mode\tests --cov=agentic-mode\brain --cov-report=term-missing
+.\.venv\Scripts\python.exe -m pytest services\pc-voice-brain\test_pc_voice_brain.py -q
+```
+
+Run Phase-2 reproducible benchmarks (writes JSON reports to `storage/bench/`; pass `--wav-dir` with recorded human `.wav` files for rubric submission, otherwise the report is explicitly labeled `synthetic_kokoro`):
+
+```powershell
+.\.venv\Scripts\python.exe tools\bench_voice_latency.py
+.\.venv\Scripts\python.exe tools\bench_intent_40.py
+```
+
+## Security, RBAC & Policy Controls
+
+| Variable | Effect |
+| --- | --- |
+| `LOBO_OWNER_PASSWORD_HASH` / `PETBOT_OWNER_PASSWORD_HASH` | Scrypt owner/admin password hash enabling login & `403` wrong-role enforcement |
+| `LOBO_STRICT_PHASE2_POLICY=1` / `PETBOT_STRICT_PHASE2_POLICY=1` | Restricts ordinary/non-admin actions to `open_app`, `timer`, `reminder`, `music`, `lock_screen` + hardware-signed `shutdown`/`delete` |
+| `LOBO_REQUIRE_COMMAND_HMAC=1` / `PETBOT_REQUIRE_COMMAND_HMAC=1` | Enforces per-command HMAC-SHA256 + timestamp freshness + replay nonce checks |
+| `LOBO_ALLOW_UI_2FA=1` / `PETBOT_ALLOW_PREAPPROVED_HOSTED=1` | Opt-in dev flags (default off) — keep unset for physical ear Touch 2FA enforcement |
+| `LOBO_DEBUG_TRANSCRIPTS=1` | Opt-in verbose speech transcript logging (redacted by default) |
+| `LOBO_LOG_TURN_METRICS=1` | Appends per-turn latency JSONL to `storage/bench/turn_latency.jsonl` |
 
 Some tests require Windows APIs, audio devices, a running simulator, or physical hardware. A successful source build does not by itself prove that every hardware integration is available on the current machine.
 

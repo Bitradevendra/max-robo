@@ -1013,10 +1013,10 @@ export class AutonomousPartnerAgent {
     try {
       if (nvidiaKey) {
         for (const model of [
-          (process.env["NVIDIA_MODEL"] || "").trim() || "nvidia/nemotron-3.5-lightning-30b-a3b",
-          "nvidia/nemotron-3-ultra-550b-a55b",
+          (process.env["NVIDIA_MODEL"] || "").trim() || "nvidia/nemotron-3-ultra-550b-a55b",
+          "qwen/qwen4-35b-a3b",
           "minimaxai/minimax-m3.1-flash",
-          "nvidia/nemotron-3.5-bolt-e4b",
+          "nvidia/nemotron-3.5-lightning-30b-a3b",
         ]) {
           const res = await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
             method: "POST",
@@ -1087,7 +1087,8 @@ export class AutonomousPartnerAgent {
           const data = (await res.json()) as any;
           rawJsonText = String(data?.choices?.[0]?.message?.content || "");
         }
-      } else {
+      }
+      if (!rawJsonText) {
         const model = (process.env["OLLAMA_MODEL"] || "").trim() || "qwen2.5:latest";
         const res = await fetch(`${ollamaHost}/v1/chat/completions`, {
           method: "POST",
@@ -1606,7 +1607,6 @@ export class AutonomousPartnerAgent {
               }
               const beamOut = await this.toolBus.executeTool("file_beam_to_robot_sd", paramsObj, {
                 callerDeviceId: "partner-agent",
-                skipTouch2Fa: true,
               });
               if (beamOut?.verified === true) {
                 this.cachedSdVaultEntries.push({
@@ -1630,12 +1630,17 @@ export class AutonomousPartnerAgent {
               if (destDir) {
                 try { fs.mkdirSync(destDir, { recursive: true }); } catch {}
               }
+              if (typeof sourceDir === "string" && sourceDir.trim()) {
+                const srcCheck = validatePathSafety(sourceDir);
+                if (!srcCheck.safe) {
+                  throw new Error(`Security Sandbox Violation (sourceDirectory): ${srcCheck.reason ?? "Invalid path"}`);
+                }
+              }
               if (this.osAdapter.isMock || !sourceDir || !destDir || !fs.existsSync(sourceDir)) {
                 return this.osAdapter.isMock
                   ? { movedCount: 2, destination: destDir, success: true }
                   : await this.toolBus.executeTool("file_batch_rename", paramsObj, {
                       callerDeviceId: "partner-agent",
-                      skipTouch2Fa: true,
                     });
               }
               const filter = String(paramsObj["filter"] || "").toLowerCase();
@@ -1644,7 +1649,12 @@ export class AutonomousPartnerAgent {
                 if (!entry.isFile()) continue;
                 const low = entry.name.toLowerCase();
                 if (!filter || low.endsWith(".pdf") || low.includes("invoice")) {
-                  fs.renameSync(path.join(sourceDir, entry.name), path.join(destDir, entry.name));
+                  const srcPath = path.join(sourceDir, entry.name);
+                  const dstPath = path.join(destDir, entry.name);
+                  if (!validatePathSafety(srcPath).safe || !validatePathSafety(dstPath).safe) {
+                    throw new Error(`Security Sandbox Violation: unsafe file move '${entry.name}'`);
+                  }
+                  fs.renameSync(srcPath, dstPath);
                   movedCount++;
                 }
               }
@@ -1652,7 +1662,6 @@ export class AutonomousPartnerAgent {
             }
             const out = await this.toolBus.executeTool(toolName, paramsObj, {
               callerDeviceId: "partner-agent",
-              skipTouch2Fa: true,
             });
             if (
               out &&
@@ -1966,6 +1975,10 @@ export class AutonomousPartnerAgent {
   // ==========================================================================
   // 5. High-Level Convenience API
   // ==========================================================================
+
+  public getHermesRunner(): HermesAgentRunner {
+    return this.hermesRunner;
+  }
 
   /**
    * Plans and executes an open-ended command from start to finish.

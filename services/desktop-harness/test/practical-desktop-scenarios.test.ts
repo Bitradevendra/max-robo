@@ -1,8 +1,23 @@
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as crypto from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { EmotionId, RiskTier } from "@petbot/protocol";
+import WebSocket from "ws";
+import {
+  EmotionId,
+  FrameStreamParser,
+  FrameType,
+  HarnessRpcReqSchema,
+  HarnessRpcResSchema,
+  HelloHandshakeSchema,
+  RiskTier,
+  decodeControlPayload,
+  encodeControlPayload,
+  encodeFrame,
+  type HelloHandshake,
+} from "@petbot/protocol";
 import {
   AuditLogger,
   CapabilitySandbox,
@@ -369,4 +384,318 @@ describe("Practical Desktop Agent Scenarios & Guardrails", () => {
     });
     expect(csrfRes.status).toBe(403);
   }, 20000);
+
+  it("forwards live NVIDIA and Gemini aiConfig keys from HermesAgentRunner to /hermes/execute", async () => {
+    const { HermesAgentRunner } = await import("../src/partner/hermes-agent-runner.js");
+    const prevNv = process.env["NVIDIA_API_KEY"];
+    const prevModel = process.env["NVIDIA_MODEL"];
+    const prevGem = process.env["GEMINI_API_KEY"];
+    const payloads: Array<{ command?: string; aiConfig?: Record<string, string> }> = [];
+
+    process.env["NVIDIA_API_KEY"] = "nvapi-unit-test-forward";
+    process.env["NVIDIA_MODEL"] = "nvidia/nemotron-3.5-lightning-30b-a3b";
+    process.env["GEMINI_API_KEY"] = "gem-unit-test-forward";
+
+    try {
+      const runner = new HermesAgentRunner({
+        httpBaseUrl: "http://127.0.0.1:8447",
+        fetchFn: async (_url, init) => {
+          payloads.push(JSON.parse(String(init?.body ?? "{}")));
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              completed: true,
+              final_response: "Done.",
+              spoken_reply: "Done.",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        },
+      });
+      const res = await runner.execute("check disk usage");
+      expect(res.success).toBe(true);
+      expect(payloads).toHaveLength(1);
+      expect(payloads[0]?.command).toBe("check disk usage");
+      expect(payloads[0]?.aiConfig?.["nvidiaApiKey"]).toBe("nvapi-unit-test-forward");
+      expect(payloads[0]?.aiConfig?.["nvidiaModel"]).toBe("nvidia/nemotron-3.5-lightning-30b-a3b");
+      expect(payloads[0]?.aiConfig?.["geminiApiKey"]).toBe("gem-unit-test-forward");
+    } finally {
+      if (prevNv === undefined) delete process.env["NVIDIA_API_KEY"];
+      else process.env["NVIDIA_API_KEY"] = prevNv;
+      if (prevModel === undefined) delete process.env["NVIDIA_MODEL"];
+      else process.env["NVIDIA_MODEL"] = prevModel;
+      if (prevGem === undefined) delete process.env["GEMINI_API_KEY"];
+      else process.env["GEMINI_API_KEY"] = prevGem;
+    }
+  });
+
+  it("serves unified companion SPA on GET /, blocks path traversal, and exposes /api/pairing/status + /api/pairing/window", async () => {
+    const tmp = makeTempDir("lobo-unified-spa-");
+    const distDir = path.join(tmp, "companion-dist");
+    const assetsDir = path.join(distDir, "assets");
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.writeFileSync(path.join(distDir, "index.html"), "<!doctype html><html><body><div id='root'>LOBO</div></body></html>", "utf-8");
+    fs.writeFileSync(path.join(assetsDir, "app.js"), "console.log('lobo');", "utf-8");
+    fs.writeFileSync(path.join(tmp, "secret.txt"), "TOP_SECRET", "utf-8");
+
+    const daemon = new DesktopHarnessDaemon({
+      host: "127.0.0.1",
+      port: 0,
+      bonjourEnabled: false,
+      enableTelemetryBroadcasting: false,
+      allowPairingMode: false,
+      companionDistDir: distDir,
+      vaultOptions: { baseDir: path.join(tmp, "vault") },
+      scriptsDir: path.join(tmp, "scripts"),
+      automationsDir: path.join(tmp, "automations"),
+      osOptions: { mock: true },
+    });
+    daemons.push(daemon);
+    await daemon.start();
+    const base = `http://127.0.0.1:${daemon.getBoundPort()}`;
+
+    // 1. Browser navigation (Accept: text/html) on GET / serves unified SPA index.html
+    const spaRes = await fetch(`${base}/`, { headers: { Accept: "text/html" } });
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.headers.get("content-type")).toContain("text/html");
+    const spaHtml = await spaRes.text();
+    expect(spaHtml).toContain("<div id='root'>LOBO</div>");
+
+    // 2. Static JS asset serves with proper MIME type
+    const jsRes = await fetch(`${base}/assets/app.js`);
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get("content-type")).toContain("application/javascript");
+    expect(await jsRes.text()).toContain("console.log('lobo')");
+
+    // 3. Path traversal is blocked with 403 (using raw http.request to prevent URL normalization)
+    for (const badPath of ["/../secret.txt", "/%2e%2e/secret.txt", "/assets/../../secret.txt"]) {
+      const traversalStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: daemon.getBoundPort(),
+            path: badPath,
+            method: "GET",
+            headers: { Accept: "text/html" },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          }
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(traversalStatus, `Expected 403 for ${badPath}`).toBe(403);
+    }
+
+    // 4. Discovery probe without text/html still returns petbot-desktop-harness JSON
+    const discRes = await fetch(`${base}/`);
+    expect(discRes.status).toBe(200);
+    const discJson = (await discRes.json()) as Record<string, unknown>;
+    expect(discJson["service"]).toBe("petbot-desktop-harness");
+
+    // 5. /api/pairing/status & /api/pairing/window allow loopback Origin, block untrusted CSRF Origin
+    const initialStatus = (await (await fetch(`${base}/api/pairing/status`)).json()) as {
+      ok: boolean;
+      pairingAllowed: boolean;
+      expiresAt: number;
+    };
+    expect(initialStatus.ok).toBe(true);
+    expect(initialStatus.pairingAllowed).toBe(false);
+
+    const csrfWindowRes = await fetch(`${base}/api/pairing/window`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+      body: JSON.stringify({ durationMs: 60000 }),
+    });
+    expect(csrfWindowRes.status).toBe(403);
+
+    const unauthNoOriginRes = await fetch(`${base}/api/pairing/window`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ durationMs: 60000 }),
+    });
+    expect(unauthNoOriginRes.status).toBe(401);
+
+    const loopbackOriginRes = await fetch(`${base}/api/pairing/window`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "http://localhost:5173" },
+      body: JSON.stringify({ durationMs: 60000 }),
+    });
+    expect(loopbackOriginRes.status).toBe(200);
+    const windowJson = (await loopbackOriginRes.json()) as {
+      ok: boolean;
+      pairingAllowed: boolean;
+      expiresAt: number;
+    };
+    expect(windowJson.ok).toBe(true);
+    expect(windowJson.pairingAllowed).toBe(true);
+    expect(windowJson.expiresAt).toBeGreaterThan(Date.now());
+  });
+
+  it("uses 300s default timeout on HermesAgentRunner and proxies /api/hermes/health, /status, /cancel + WS RPCs", async () => {
+    const { HermesAgentRunner, DEFAULT_HERMES_TIMEOUT_MS } = await import("../src/partner/hermes-agent-runner.js");
+    const defaultRunner = new HermesAgentRunner();
+    expect(DEFAULT_HERMES_TIMEOUT_MS).toBe(300_000);
+    expect(defaultRunner.timeoutMs).toBe(300_000);
+
+    // Mock upstream Hermes bridge server (:8447 replacement)
+    let cancelCalled = false;
+    const mockBridge = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/hermes/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, hermesReady: true }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/hermes/status") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            active: true,
+            runId: "run_123",
+            currentTool: "terminal",
+            recentSteps: [{ tool: "terminal", status: "running" }],
+          })
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url === "/hermes/cancel") {
+        cancelCalled = true;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, cancelled: true }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockBridge.listen(0, "127.0.0.1", resolve));
+    const bridgePort = (mockBridge.address() as { port: number }).port;
+
+    const tmp = makeTempDir("lobo-hermes-proxy-");
+    const prevHermesUrl = process.env["PETBOT_HERMES_HTTP_URL"];
+    process.env["PETBOT_HERMES_HTTP_URL"] = `http://127.0.0.1:${bridgePort}`;
+
+    const daemon = new DesktopHarnessDaemon({
+      host: "127.0.0.1",
+      port: 0,
+      bonjourEnabled: false,
+      enableTelemetryBroadcasting: false,
+      allowLoopbackAutoPair: true,
+      vaultOptions: { baseDir: path.join(tmp, "vault") },
+      scriptsDir: path.join(tmp, "scripts"),
+      automationsDir: path.join(tmp, "automations"),
+      osOptions: { mock: true },
+    });
+    daemons.push(daemon);
+    await daemon.start();
+    const base = `http://127.0.0.1:${daemon.getBoundPort()}`;
+
+    try {
+      const healthJson = (await (await fetch(`${base}/api/hermes/health`)).json()) as Record<string, unknown>;
+      expect(healthJson["ok"]).toBe(true);
+      expect(healthJson["bridgeOnline"]).toBe(true);
+      expect(healthJson["hermesReady"]).toBe(true);
+
+      const statusJson = (await (await fetch(`${base}/api/hermes/status`)).json()) as Record<string, unknown>;
+      expect(statusJson["ok"]).toBe(true);
+      expect(statusJson["bridgeOnline"]).toBe(true);
+      expect(statusJson["active"]).toBe(true);
+      expect(statusJson["currentTool"]).toBe("terminal");
+
+      const cancelRes = await fetch(`${base}/api/hermes/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "user_stop" }),
+      });
+      expect(cancelRes.status).toBe(200);
+      const cancelJson = (await cancelRes.json()) as Record<string, unknown>;
+      expect(cancelJson["ok"]).toBe(true);
+      expect(cancelJson["cancelled"]).toBe(true);
+      expect(cancelCalled).toBe(true);
+
+      // WebSocket RPCs: hermes_status & hermes_cancel
+      const keys = crypto.generateKeyPairSync("ed25519");
+      const pubHex = keys.publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("hex");
+      const devId = "hermes-rpc-tester";
+      const ws = new WebSocket(`ws://127.0.0.1:${daemon.getBoundPort()}`);
+      const parser = new FrameStreamParser();
+
+      const rpcResults = await new Promise<Record<string, any>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Hermes WS RPC timeout")), 4000);
+        const collected: Record<string, any> = {};
+        ws.on("message", (d: Buffer) => parser.push(new Uint8Array(d)));
+        parser.onFrame((frame) => {
+          if (frame.header.frameType === FrameType.HELLO_HANDSHAKE) {
+            const srvHello = decodeControlPayload(HelloHandshakeSchema, frame.payload);
+            const nonce = srvHello.authChallengeNonce!;
+            const msg = Buffer.from(`${srvHello.deviceId}|${nonce}|${devId}|${pubHex}`, "utf-8");
+            const sigHex = crypto.sign(null, msg, keys.privateKey).toString("hex");
+            const reply: HelloHandshake = {
+              deviceId: devId,
+              firmwareVersion: "1.0.0",
+              psramFreeBytes: 0,
+              sdCardCapacityBytes: 0,
+              sdCardFreeBytes: 0,
+              ed25519PublicKeyHex: pubHex,
+              capabilities: ["COMPANION_APP"],
+              authChallengeNonce: nonce,
+              authSignatureHex: sigHex,
+            };
+            ws.send(encodeFrame(FrameType.HELLO_HANDSHAKE, encodeControlPayload(HelloHandshakeSchema, reply), 1));
+            ws.send(
+              encodeFrame(
+                FrameType.HARNESS_RPC_REQ,
+                encodeControlPayload(HarnessRpcReqSchema, {
+                  callId: "rpc_hermes_status",
+                  method: "hermes_status",
+                  params: {},
+                }),
+                2
+              )
+            );
+            ws.send(
+              encodeFrame(
+                FrameType.HARNESS_RPC_REQ,
+                encodeControlPayload(HarnessRpcReqSchema, {
+                  callId: "rpc_hermes_cancel",
+                  method: "hermes_cancel",
+                  params: {},
+                }),
+                3
+              )
+            );
+          } else if (frame.header.frameType === FrameType.HARNESS_RPC_RES) {
+            const res = decodeControlPayload(HarnessRpcResSchema, frame.payload);
+            collected[res.callId] = res;
+            if (collected["rpc_hermes_status"] && collected["rpc_hermes_cancel"]) {
+              clearTimeout(timer);
+              resolve(collected);
+            }
+          }
+        });
+        ws.on("error", reject);
+      });
+      ws.close();
+
+      expect(rpcResults["rpc_hermes_status"].success).toBe(true);
+      expect(rpcResults["rpc_hermes_status"].result["currentTool"]).toBe("terminal");
+      expect(rpcResults["rpc_hermes_cancel"].success).toBe(true);
+      expect(rpcResults["rpc_hermes_cancel"].result["cancelled"]).toBe(true);
+
+      // Graceful offline health check when bridge stops
+      await new Promise<void>((resolve) => mockBridge.close(() => resolve()));
+      const offlineHealth = (await (await fetch(`${base}/api/hermes/health`)).json()) as Record<string, unknown>;
+      expect(offlineHealth["ok"]).toBe(true);
+      expect(offlineHealth["bridgeOnline"]).toBe(false);
+    } finally {
+      if (prevHermesUrl === undefined) delete process.env["PETBOT_HERMES_HTTP_URL"];
+      else process.env["PETBOT_HERMES_HTTP_URL"] = prevHermesUrl;
+      await new Promise<void>((resolve) => {
+        if (mockBridge.listening) mockBridge.close(() => resolve());
+        else resolve();
+      });
+    }
+  });
 });

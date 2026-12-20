@@ -60,9 +60,13 @@ class WeatherMonitor(QThread):
         return mapping.get(code, "Unknown")
 
     def run(self):
-        time_since_last = self.update_interval                             
+        next_fetch_at = 0.0
+        retry_backoff_sec = 30
+        last_error_msg = ""
         while self.running:
-            if time_since_last >= self.update_interval or self.force_update:
+            now = time.monotonic()
+            if now >= next_fetch_at or self.force_update:
+                self.force_update = False
                 try:
                     url = f"https://api.open-meteo.com/v1/forecast?latitude={self.lat}&longitude={self.lon}&current_weather=true&hourly=temperature_2m,weathercode"
                     res = requests.get(url, timeout=10).json()
@@ -98,13 +102,21 @@ class WeatherMonitor(QThread):
                             "hourly": hourly_data
                         }
                         self.weather_updated.emit(data)
-                        self.force_update = False
-                        time_since_last = 0
+                        retry_backoff_sec = 30
+                        last_error_msg = ""
+                        next_fetch_at = time.monotonic() + self.update_interval
+                    else:
+                        next_fetch_at = time.monotonic() + retry_backoff_sec
+                        retry_backoff_sec = min(300, retry_backoff_sec * 2)
                 except Exception as e:
-                    print(f"Weather update error: {e}")
+                    err_str = str(e)
+                    if err_str != last_error_msg:
+                        print(f"Weather update unavailable (retrying in {retry_backoff_sec}s): {err_str}")
+                        last_error_msg = err_str
+                    next_fetch_at = time.monotonic() + retry_backoff_sec
+                    retry_backoff_sec = min(300, retry_backoff_sec * 2)
             
-            time.sleep(1)                                      
-            time_since_last += 1
+            time.sleep(1)
 
     def stop(self):
         self.running = False

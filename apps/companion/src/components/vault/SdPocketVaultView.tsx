@@ -1,5 +1,6 @@
 import React, { useState, useRef } from "react";
 import { usePetBotStore } from "../../store/usePetBotStore.js";
+import { useI18n } from "../../i18n.js";
 import {
   Archive,
   ChevronDown,
@@ -44,6 +45,7 @@ const FOLDER_GROUPS: FolderGroup[] = [
 ];
 
 export const SdPocketVaultView: React.FC = () => {
+  const { t } = useI18n();
   const {
     connectionState,
     setProvisionModalOpen,
@@ -253,8 +255,9 @@ export const SdPocketVaultView: React.FC = () => {
           <button
             type="button"
             onClick={() => void handleShowOnScreen(file)}
+            aria-label={t("vault.showOnScreen")}
             className="p-1.5 rounded-lg hover:bg-zinc-200 text-zinc-700"
-            title="Show on Lobo screen"
+            title={t("vault.showOnScreen")}
           >
             <Monitor className="w-3.5 h-3.5" />
           </button>
@@ -262,16 +265,18 @@ export const SdPocketVaultView: React.FC = () => {
         <button
           type="button"
           onClick={() => void handleDownload(file)}
+          aria-label={t("vault.saveToPhone")}
           className="p-1.5 rounded-lg hover:bg-zinc-200 text-zinc-700"
-          title="Save to phone"
+          title={t("vault.saveToPhone")}
         >
           <Download className="w-3.5 h-3.5" />
         </button>
         <button
           type="button"
           onClick={() => void handleDelete(file)}
-          className="p-1.5 rounded-lg hover:bg-red-50 text-zinc-400 hover:text-red-600"
-          title="Delete file"
+          aria-label={t("vault.deleteFile")}
+          className="p-1.5 rounded-lg hover:bg-red-50 text-zinc-500 hover:text-red-600"
+          title={t("vault.deleteFile")}
         >
           <Trash2 className="w-3.5 h-3.5" />
         </button>
@@ -313,15 +318,15 @@ export const SdPocketVaultView: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center space-x-2">
             <HardDrive className="w-4 h-4 text-zinc-800" strokeWidth={1.75} />
-            <h2 className="text-sm font-semibold text-zinc-950">MicroSD File Manager</h2>
-            <span className="text-[11px] font-mono text-zinc-500">
+            <h2 className="text-sm font-semibold text-zinc-950">{t("vault.title")}</h2>
+            <span className="text-[11px] font-mono text-zinc-600">
               {canTransfer && telemetry.sdTotalBytes > 0
                 ? `${formatBytes(telemetry.sdUsedBytes)} / ${formatBytes(telemetry.sdTotalBytes)}`
                 : isHardwareConnected
-                  ? "Mounted"
+                  ? t("vault.mounted")
                   : isPreviewMode
-                    ? "Preview Storage"
-                    : "Disconnected"}
+                    ? t("vault.previewStorage")
+                    : t("vault.disconnected")}
             </span>
           </div>
 
@@ -339,25 +344,27 @@ export const SdPocketVaultView: React.FC = () => {
               className="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-medium"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>Upload</span>
+              <span>{t("vault.upload")}</span>
             </button>
             <button
               type="button"
               onClick={() => void handleSyncPhoneInbox()}
               disabled={isSyncingMobile}
+              aria-label={t("vault.import")}
               className="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-800 text-xs font-medium disabled:opacity-50"
               title="Import staged phone shares"
             >
               <Smartphone className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Import</span>
+              <span className="hidden sm:inline">{t("vault.import")}</span>
             </button>
             <button
               type="button"
               onClick={() => setShowSearch(!showSearch)}
+              aria-label={t("vault.search")}
               className={`p-1.5 rounded-lg border text-zinc-700 ${
                 showSearch ? "bg-zinc-950 text-white border-zinc-950" : "bg-white border-zinc-200"
               }`}
-              title="Filter by filename"
+              title={t("vault.search")}
             >
               <Search className="w-3.5 h-3.5" />
             </button>
@@ -365,8 +372,9 @@ export const SdPocketVaultView: React.FC = () => {
               type="button"
               onClick={() => void handleRefresh()}
               disabled={isRefreshingVault}
+              aria-label={t("vault.refresh")}
               className="p-1.5 rounded-lg bg-white hover:bg-zinc-100 border border-zinc-200 text-zinc-700"
-              title="Refresh MicroSD directory"
+              title={t("vault.refresh")}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingVault ? "animate-spin" : ""}`} />
             </button>
@@ -443,10 +451,8 @@ export const SdPocketVaultView: React.FC = () => {
               <WifiOff className="w-4 h-4 text-zinc-500" />
             </div>
             <div className="min-w-0">
-              <div className="text-xs font-semibold text-zinc-950">Lobo Not Connected</div>
-              <div className="text-[11px] text-zinc-500">
-                Pair Lobo over Wi-Fi or Bluetooth to browse or transfer MicroSD files.
-              </div>
+              <div className="text-xs font-semibold text-zinc-950">{t("vault.notConnected")}</div>
+              <div className="text-[11px] text-zinc-600">{t("vault.notConnectedDesc")}</div>
             </div>
           </div>
           <button
@@ -454,7 +460,7 @@ export const SdPocketVaultView: React.FC = () => {
             onClick={() => setProvisionModalOpen(true)}
             className="px-3 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-medium shrink-0"
           >
-            Connect
+            {t("vault.connect")}
           </button>
         </div>
       ) : visibleFiles.length === 0 ? (

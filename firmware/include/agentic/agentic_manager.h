@@ -9,6 +9,7 @@
 
 #include "petbot_protocol.h"
 #include "apps/app_page.h"
+#include "agentic/telemetry_types.h"
 #include "agentic/agentic_transport.h"
 #include "agentic/widget_registry.h"
 #include "agentic/sd_vault.h"
@@ -31,34 +32,6 @@ using petbot::protocol::EmotionId;
 using petbot::firmware::apps::IAppPage;
 using petbot::hal::Canvas128x160;
 using petbot::hal::TouchGestureEvent;
-
-/**
- * 32-point rolling telemetry sparkline buffer
- */
-constexpr size_t SPARKLINE_POINTS = 32;
-
-/**
- * Thread-safe live PC Desktop Telemetry snapshot
- */
-struct PcTelemetryData {
-    uint8_t cpuPercent{0};
-    uint8_t ramPercent{0};
-    uint8_t gpuPercent{0};
-    char activeApp[48]{"Desktop"};
-    char mediaTrack[48]{"No Track"};
-    bool mediaPlaying{false};
-    uint16_t unreadCount{0};
-    bool meetingActive{false};
-    bool deepWorkActive{false};
-    uint32_t lastBroadcastMs{0};
-    bool isConnected{false};
-
-    // Rolling 32-point history buffers for real-time graphs
-    uint8_t cpuHistory[SPARKLINE_POINTS]{0};
-    uint8_t ramHistory[SPARKLINE_POINTS]{0};
-    uint8_t gpuHistory[SPARKLINE_POINTS]{0};
-    uint8_t historyCount{0};
-};
 
 /**
  * Built-in Live PC Telemetry HUD Page

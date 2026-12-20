@@ -9,12 +9,30 @@ import type { WidgetPackage, EmotionType } from "@petbot/widget-schema";
 import {
   robotConnection,
   encodePcm16ToWavBytes,
+  getDesktopLoopbackApiBase,
   type ConnectionState,
   type RobotTelemetry,
 } from "../services/robot-connection.js";
 import { aiStudioCompiler } from "../services/ai-studio-compiler.js";
 import { automationStudio } from "../services/automation-studio.js";
 import { BUILTIN_WIDGETS } from "./builtin-widgets.js";
+import {
+  CLOCK_FACE_PRESETS,
+  STUDIO_WIDGET_PAGE_MAP,
+  type ClockStyleId,
+  type FocusStyleId,
+  type FocusThemeId,
+  type FocusMotionId,
+  type QuoteAnimId,
+  type QuotePaletteId,
+  type QuoteFontId,
+  type TelemetryStyleId,
+  type AetherThemeId,
+  type MApexPaletteId,
+  type WidgetStudioPrefs,
+  type PcTelemetryLive,
+  type QuoteEntry,
+} from "../components/simulator/widget-studio-renderer.js";
 import { sdVaultClient, type VaultFileItem } from "../services/sd-vault-client.js";
 import {
   mobileHarnessOrchestrator,
@@ -25,6 +43,7 @@ import {
   type MobileTelemetry,
 } from "../mobile-harness/index.js";
 import { webAudioSynth } from "../services/web-audio-synth.js";
+import { getLocaleForLanguage, readStoredLanguage } from "../i18n.js";
 import {
   classifyTask,
   type TaskClassifierContext,
@@ -66,6 +85,20 @@ import {
 export type NavTab = "HUB" | "STUDIO" | "VAULT" | "PRO";
 export type SideDoubleTapAction = "AI_BRIEFING" | "MEDIA_PLAY_PAUSE" | "NEXT_WIDGET";
 
+/** 5-minute RPC timeout for long multi-step Hermes desktop agent tasks. */
+export const DESKTOP_AGENT_RPC_TIMEOUT_MS = 300000;
+
+export interface HermesLiveStatus {
+  bridgeOnline: boolean;
+  active: boolean;
+  runId?: string | null;
+  prompt?: string | null;
+  currentTool?: string | null;
+  recentSteps: Array<Record<string, unknown> | string>;
+  lastResult?: string | null;
+  updatedAt: number;
+}
+
 export interface HardwareSettings {
   volumePct: number;
   brightnessPct: number;
@@ -73,7 +106,7 @@ export interface HardwareSettings {
   vadSensitivity: number;
   silenceReturnSec: 10 | 15 | 30;
   wakeWordEnabled: boolean;
-  wakeWordPhrase: "Hey Lobo";
+  wakeWordPhrase: "Hey Max";
   phoneMicWakeEnabled?: boolean;
   micSource?: "HOST" | "ROBOT";
   sideDoubleTapAction: SideDoubleTapAction;
@@ -145,6 +178,9 @@ export interface PetBotStore {
   desktopHarnessConnected: boolean;
   desktopHarnessHost: string | null;
   desktopHarnessPort: number;
+  bridgeEsp32WifiConnected: boolean;
+  bridgeEsp32Ip: string | null;
+  setBridgeEsp32Status: (connected: boolean, ip?: string | null) => void;
   isAutoDiscoveringMesh: boolean;
   telemetry: RobotTelemetry;
   connect: (preferSimulator?: boolean) => Promise<void>;
@@ -166,6 +202,38 @@ export interface PetBotStore {
   deployWidget: (widget: WidgetPackage) => Promise<boolean>;
   removeWidget: (widgetId: string) => void;
   reorderWidgets: (fromIndex: number, toIndex: number) => void;
+
+  // Integrated Studio Preferences & Real-Time Telemetry State
+  widgetPrefs: WidgetStudioPrefs;
+  pcTelemetry: PcTelemetryLive;
+  updateWidgetPrefs: (
+    patch: Partial<WidgetStudioPrefs>,
+    opts?: { navigatePage?: string }
+  ) => Promise<void>;
+  setClockStyle: (style: ClockStyleId, navigate?: boolean) => Promise<void>;
+  cycleClockFace: (category?: "digital" | "analog") => void;
+  controlFocusTimer: (
+    action: "start" | "pause" | "resume" | "reset" | "break" | "long_break" | "skip",
+    minutes?: number
+  ) => Promise<void>;
+  logHydrationCup: (ml?: number) => void;
+  undoHydration: () => void;
+  deleteHydrationEntry: (entryId: string) => void;
+  resetHydration: () => void;
+  triggerHydrationReminder: () => void;
+  setHydrationConfig: (patch: {
+    targetMl?: number;
+    cupMl?: number;
+    reminderMin?: 0 | 30 | 45 | 60;
+  }) => void;
+  nextQuote: () => void;
+  prevQuote: () => void;
+  selectQuote: (index: number) => void;
+  addQuote: (q: Omit<QuoteEntry, "id">) => void;
+  updateQuote: (q: QuoteEntry) => void;
+  deleteQuote: (id: string) => void;
+  ingestPcTelemetry: (raw: Record<string, unknown>) => void;
+  pushStudioStateToRobot: () => Promise<void>;
 
   // Quick Notes & Daily Habits
   quickNotes: string;
@@ -202,11 +270,16 @@ export interface PetBotStore {
   setGatewayJwtToken: (token: string | null) => void;
   upgradeSubscription: (tier: "FREE" | "PRO") => Promise<void>;
 
-  // Desktop Harness Security & Physical 2FA Feed
+  // Desktop Harness Security & Physical 2FA Feed & Live Hermes Control
   harnessLogs: HarnessLogItem[];
   addHarnessLog: (log: HarnessLogItem) => void;
   active2FaChallenge: Touch2FaChallenge | null;
   respondTo2Fa: (approved: boolean) => Promise<void>;
+  hermesStatus: HermesLiveStatus;
+  isHermesCancelling: boolean;
+  fetchHermesHealth: () => Promise<boolean>;
+  fetchHermesStatus: () => Promise<HermesLiveStatus>;
+  cancelHermesTask: () => Promise<boolean>;
 
   // Native Mobile Partner Harness
   isMobilePartnerActive: boolean;
@@ -367,6 +440,38 @@ function saveStoredJson(key: string, value: unknown): void {
   } catch {}
 }
 
+function normalizeHermesStatusPayload(
+  raw: Record<string, unknown>,
+  fallbackOnline = true
+): HermesLiveStatus {
+  const active = Boolean(raw["active"]);
+  const currentToolRaw = raw["current_tool"] ?? raw["currentTool"];
+  const runIdRaw = raw["run_id"] ?? raw["runId"];
+  const promptRaw = raw["prompt"];
+  const lastResultRaw = raw["last_result"] ?? raw["lastResult"];
+  const stepsRaw = raw["recent_steps"] ?? raw["recentSteps"];
+  const bridgeOnline =
+    raw["bridgeOnline"] !== undefined
+      ? Boolean(raw["bridgeOnline"])
+      : raw["hermesOnline"] !== undefined
+        ? Boolean(raw["hermesOnline"])
+        : raw["ok"] !== undefined
+          ? Boolean(raw["ok"])
+          : fallbackOnline;
+  return {
+    bridgeOnline,
+    active,
+    runId: typeof runIdRaw === "string" && runIdRaw.trim() ? runIdRaw : null,
+    prompt: typeof promptRaw === "string" && promptRaw.trim() ? promptRaw : null,
+    currentTool:
+      typeof currentToolRaw === "string" && currentToolRaw.trim() ? currentToolRaw : null,
+    recentSteps: Array.isArray(stepsRaw) ? stepsRaw : [],
+    lastResult:
+      typeof lastResultRaw === "string" && lastResultRaw.trim() ? lastResultRaw : null,
+    updatedAt: Date.now(),
+  };
+}
+
 export const usePetBotStore = create<PetBotStore>((set, get) => {
   // Bind connection manager events once
   robotConnection.onConnectionStateChange((state) => {
@@ -437,7 +542,24 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
               saveStoredJson("lobo_quick_notes_v1", textNotes);
               set({ quickNotes: textNotes });
             }
+            const ext = r as Record<string, any>;
+            if (ext["widgetConfig"] && typeof ext["widgetConfig"] === "object") {
+              const wc = ext["widgetConfig"] as Record<string, any>;
+              const patch: Partial<WidgetStudioPrefs> = {};
+              if (typeof wc["clockStyle"] === "string") patch.clockStyle = wc["clockStyle"] as ClockStyleId;
+              if (typeof wc["clock24H"] === "boolean") patch.clock24H = wc["clock24H"];
+              if (typeof wc["digitalTimerMode"] === "boolean") patch.digitalTimerMode = wc["digitalTimerMode"];
+              if (typeof wc["focusStyle"] === "string") patch.focusStyle = wc["focusStyle"] as FocusStyleId;
+              if (typeof wc["focusTheme"] === "string") patch.focusTheme = wc["focusTheme"] as FocusThemeId;
+              if (typeof wc["quoteAnim"] === "string") patch.quoteAnim = wc["quoteAnim"] as QuoteAnimId;
+              if (typeof wc["quotePalette"] === "string") patch.quotePalette = wc["quotePalette"] as QuotePaletteId;
+              if (typeof wc["telemetryStyle"] === "string") patch.telemetryStyle = wc["telemetryStyle"] as TelemetryStyleId;
+              if (Object.keys(patch).length > 0) {
+                set((s) => ({ widgetPrefs: { ...s.widgetPrefs, ...patch } }));
+              }
+            }
           }
+          await get().pushStudioStateToRobot();
         })();
       }
     } else if (state === "SEARCHING" || state === "OFFLINE_SIMULATOR") {
@@ -463,6 +585,39 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
     set({ active2FaChallenge: challenge });
   });
 
+  let activeRemoteMobileGoalDepth = 0;
+
+  const syncAiKeysToDesktop = async (waitForHydration = true): Promise<void> => {
+    if (!robotConnection.isDesktopHarnessConnected()) return;
+    // Never push raw API keys automatically over unencrypted ws:// links.
+    const hostUrl = String(get().desktopHarnessHost ?? "");
+    const isEncryptedOrLoopback =
+      hostUrl.startsWith("wss://") ||
+      /^(?:ws:\/\/)?(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(hostUrl);
+    if (!isEncryptedOrLoopback) {
+      return;
+    }
+    if (waitForHydration) {
+      await ensureCredentialsHydrated();
+    }
+    if (!robotConnection.isDesktopHarnessConnected()) return;
+    const st = get();
+    const nvidiaApiKey = (st.nvidiaApiKey || getSavedNvidiaApiKey()).trim();
+    const geminiApiKey = (st.geminiApiKey || getSavedGeminiApiKey()).trim();
+    try {
+      await robotConnection.sendDesktopHarnessRpcAndWait(
+        "sync_ai_settings",
+        {
+          nvidiaApiKey,
+          geminiApiKey,
+        },
+        4000
+      );
+    } catch {
+      // Non-fatal: desktop harness may be restarting or disconnecting
+    }
+  };
+
   robotConnection.onDesktopHarnessStateChange((connected, host) => {
     set((state) => ({
       desktopHarnessConnected: connected,
@@ -470,6 +625,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
     }));
     if (connected) {
       syncPhoneWakeListenerState();
+      void syncAiKeysToDesktop(true);
     }
   });
 
@@ -599,6 +755,55 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
     }
   });
 
+  mobileHarnessOrchestrator.setMobileGoalRunner(async (goal: string) => {
+    activeRemoteMobileGoalDepth += 1;
+    try {
+      const res = await get().executeVoiceCommand(goal);
+      const low = res.spokenText.toLowerCase();
+      const actionFailed = res.actions.some((a) =>
+        /(?:_failed|_denied|_unverified|pc_tool_offline|ask_clarification|error:)/i.test(a)
+      );
+      const textIndicatesFailure =
+        low.includes("couldn't") ||
+        low.includes("could not") ||
+        low.includes("failed") ||
+        low.includes("unavailable") ||
+        low.includes("permission") ||
+        low.includes("ai error") ||
+        low.includes("still finishing") ||
+        low.includes("add your") ||
+        (res.actions.length === 0 && low.includes("enable"));
+      const failed = actionFailed || textIndicatesFailure;
+      return {
+        ok: !failed,
+        verified: !failed,
+        completionState: !failed ? "VERIFIED" : "UNVERIFIED",
+        spokenReply: res.spokenText,
+        actions: res.actions,
+        ...(failed ? { error: res.spokenText } : {}),
+      };
+    } finally {
+      activeRemoteMobileGoalDepth = Math.max(0, activeRemoteMobileGoalDepth - 1);
+    }
+  });
+
+  robotConnection.onDesktopHarnessRpcReq(async (req, ctx) => {
+    if (req.method === "telemetry_sync" || req.method === "telemetry_update") {
+      get().ingestPcTelemetry(req.params ?? {});
+      if (ctx) {
+        ctx.reply({ callId: req.callId, success: true });
+      }
+      return;
+    }
+    await mobileHarnessOrchestrator.handleRobotRpcRequest(
+      req,
+      ctx ?? {
+        source: "desktop_harness",
+        reply: (res) => robotConnection.sendDesktopHarnessRpcResponse(res),
+      }
+    );
+  });
+
   let hydrationPromise: Promise<void> | null = null;
   const ensureCredentialsHydrated = async (): Promise<void> => {
     if (!hydrationPromise) {
@@ -614,6 +819,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
           }
           if (Object.keys(patch).length > 0) {
             set(patch);
+            void syncAiKeysToDesktop(false);
           }
         })
         .catch(() => {
@@ -1125,7 +1331,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
           const hermesRes = await robotConnection.sendDesktopHarnessRpcAndWait(
             "partner_agent_execute",
             { command: hermesCmd },
-            90000
+            DESKTOP_AGENT_RPC_TIMEOUT_MS
           );
           const hermesObj = (hermesRes.result || {}) as Record<string, unknown>;
           const ok = Boolean(hermesRes.success && hermesObj["ok"] !== false && hermesObj["success"] !== false);
@@ -1339,7 +1545,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
           void mobilePartnerBridge.stopContinuousPhoneWake();
           set({
             lastVoiceStatus:
-              'Hands-Free idle — link PC on Wi-Fi or add NVIDIA/Gemini key to wake on "Hey Lobo".',
+              'Hands-Free idle — link PC on Wi-Fi or add NVIDIA/Gemini key to wake on "Hey Max".',
           });
           return;
         }
@@ -1435,11 +1641,11 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
             executedActions: outcome.logTag ? [outcome.logTag] : [],
           };
         }
-        if (robotConnection.isDesktopHarnessConnected()) {
+        if (activeRemoteMobileGoalDepth === 0 && robotConnection.isDesktopHarnessConnected()) {
           const pcRes = await robotConnection.sendDesktopHarnessRpcAndWait(
             "partner_agent_execute",
             { command: originalGoal },
-            90000
+            DESKTOP_AGENT_RPC_TIMEOUT_MS
           );
           const pcObj = (pcRes.result || {}) as Record<string, unknown>;
           const pcReply = String(pcObj["spokenConfirmation"] || pcRes.error || "").trim();
@@ -1488,12 +1694,12 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
             const outcome = await dispatchGeminiAction(sub);
             if (outcome.logTag) combinedActions.push(outcome.logTag);
             if (outcome.detail) replies.push(outcome.detail);
-          } else if (robotConnection.isDesktopHarnessConnected()) {
+          } else if (activeRemoteMobileGoalDepth === 0 && robotConnection.isDesktopHarnessConnected()) {
             const subCmd = String(sub.params?.command || originalGoal);
             const pcRes = await robotConnection.sendDesktopHarnessRpcAndWait(
               "partner_agent_execute",
               { command: subCmd },
-              90000
+              DESKTOP_AGENT_RPC_TIMEOUT_MS
             );
             const pcObj = (pcRes.result || {}) as Record<string, unknown>;
             const pcReply = String(pcObj["spokenConfirmation"] || pcRes.error || "").trim();
@@ -1969,10 +2175,10 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
           if (replyPcm.byteLength > 0) {
             await robotConnection.streamAudioResponsePcm(replyPcm, finalEmotion);
           } else {
-            await mobilePartnerBridge.speakOutLoud(finalReply);
+            await mobilePartnerBridge.speakOutLoud(finalReply, getLocaleForLanguage(readStoredLanguage()));
           }
         } else {
-          await mobilePartnerBridge.speakOutLoud(finalReply);
+          await mobilePartnerBridge.speakOutLoud(finalReply, getLocaleForLanguage(readStoredLanguage()));
         }
       }
       return { finalReply, finalEmotion, executedActions };
@@ -2016,7 +2222,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
       }
     }
     void mobilePartnerBridge.pausePhoneMicWake(pauseMs);
-    await mobilePartnerBridge.speakOutLoud(cleanReply);
+    await mobilePartnerBridge.speakOutLoud(cleanReply, getLocaleForLanguage(readStoredLanguage()));
   };
 
   const uint8ToBase64Local = (bytes: Uint8Array): string => {
@@ -2312,7 +2518,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
       mobileConvUntilMs = 0;
       const curStatus = get().lastVoiceStatus || "";
       if (curStatus.includes("listening") || curStatus.includes("Listening")) {
-        set({ lastVoiceStatus: 'Listening timed out — say "Hey Lobo" anytime.' });
+        set({ lastVoiceStatus: 'Listening timed out — say "Hey Max" anytime.' });
       }
       if (robotConnection.isConnected()) {
         void robotConnection.sendHarnessRpcRequest({
@@ -2674,7 +2880,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
             const pcRes = await robotConnection.sendDesktopHarnessRpcAndWait(
               "partner_agent_execute",
               { command: commandText },
-              90000
+              DESKTOP_AGENT_RPC_TIMEOUT_MS
             );
             const pcObj = (pcRes.result || {}) as Record<string, any>;
             const pcReply = String(pcObj["spokenConfirmation"] || pcRes.error || "").trim();
@@ -2794,7 +3000,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
     vadSensitivity: 650,
     silenceReturnSec: 15,
     wakeWordEnabled: true,
-    wakeWordPhrase: "Hey Lobo",
+    wakeWordPhrase: "Hey Max",
     phoneMicWakeEnabled: true,
     micSource: "HOST",
     sideDoubleTapAction: "AI_BRIEFING",
@@ -2807,7 +3013,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
   const persistedHardware: HardwareSettings = {
     ...persistedHardwareRaw,
     wakeWordEnabled: persistedWakeMode === "VOICE_ACTIVITY",
-    wakeWordPhrase: "Hey Lobo",
+    wakeWordPhrase: "Hey Max",
     phoneMicWakeEnabled: persistedHardwareRaw.phoneMicWakeEnabled ?? true,
     micSource: persistedHardwareRaw.micSource === "ROBOT" ? "ROBOT" : "HOST",
   };
@@ -2836,6 +3042,170 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
   const initialSeededPlaceholder = true;
   void initialSeededPlaceholder;
 
+  const todayDateKey = (): string => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  };
+
+  const DEFAULT_QUOTES_SEED: QuoteEntry[] = [
+    { id: "q1", text: "Quiet minds hear the signals others miss.", author: "Aether Companion", tag: "MIND * CALM" },
+    { id: "q2", text: "Build slowly, think clearly, stay curious.", author: "Workshop Note", tag: "FOCUS * FLOW" },
+    { id: "q3", text: "Small sparks illuminate the darkest circuits.", author: "Unit 01", tag: "SPARK * AWAKE" },
+    { id: "q4", text: "Stillness is where the next breakthrough begins.", author: "Studio Log", tag: "ZEN * IDLE" },
+  ];
+
+  const defaultWidgetPrefs: WidgetStudioPrefs = {
+    clockStyle: "phosphor",
+    clock24H: true,
+    digitalTimerMode: false,
+    analogPhysics: "silk",
+    focusStyle: "chrono",
+    focusTheme: "stealth",
+    focusMotion: "smooth",
+    focusMinutes: 25,
+    focusRunning: false,
+    focusIsBreak: false,
+    focusRemainingSec: 25 * 60,
+    focusTotalSec: 25 * 60,
+    focusCycleIndex: 0,
+    focusUpdatedAtMs: Date.now(),
+    quoteAnim: "aether",
+    quotePalette: "amber",
+    quoteFont: "editorial",
+    quoteCycleSec: 10,
+    quoteIndex: 0,
+    quotes: DEFAULT_QUOTES_SEED,
+    quoteSwitchedAtMs: Date.now(),
+    hydrationTargetMl: 3000,
+    hydrationCupMl: 250,
+    hydrationReminderMin: 45,
+    hydrationDateKey: todayDateKey(),
+    hydrationEntries: [
+      { id: "h-init-1", ml: 250, timestamp: Date.now() - 10800000 },
+      { id: "h-init-2", ml: 250, timestamp: Date.now() - 7200000 },
+      { id: "h-init-3", ml: 250, timestamp: Date.now() - 3600000 },
+      { id: "h-init-4", ml: 250, timestamp: Date.now() - 1800000 },
+    ],
+    hydrationLastDrinkMs: Date.now() - 1800000,
+    hydrationReminderActive: false,
+    telemetryStyle: "m_apex",
+    aetherTheme: "cryo",
+    mApexPalette: "m_carbon",
+  };
+  const persistedStudioRaw = loadStoredJson<Partial<WidgetStudioPrefs>>(
+    "lobo_widget_studio_prefs_v1",
+    defaultWidgetPrefs
+  );
+  const currentDay = todayDateKey();
+  const hydrationRolledOver =
+    persistedStudioRaw.hydrationDateKey && persistedStudioRaw.hydrationDateKey !== currentDay;
+  const persistedWidgetPrefs: WidgetStudioPrefs = {
+    ...defaultWidgetPrefs,
+    ...persistedStudioRaw,
+    quotes:
+      Array.isArray(persistedStudioRaw.quotes) && persistedStudioRaw.quotes.length > 0
+        ? persistedStudioRaw.quotes
+        : DEFAULT_QUOTES_SEED,
+    hydrationDateKey: currentDay,
+    hydrationEntries: hydrationRolledOver
+      ? []
+      : Array.isArray(persistedStudioRaw.hydrationEntries)
+        ? persistedStudioRaw.hydrationEntries
+        : defaultWidgetPrefs.hydrationEntries,
+    focusUpdatedAtMs: Date.now(),
+    quoteSwitchedAtMs: Date.now(),
+  };
+
+  if (typeof window !== "undefined") {
+    const winAny = window as unknown as Record<string, unknown>;
+    if (!winAny["__loboStudioTickerStarted"]) {
+      winAny["__loboStudioTickerStarted"] = true;
+      let tickCounter = 0;
+      setInterval(() => {
+        tickCounter += 1;
+        const st = get();
+        const wp = st.widgetPrefs;
+        const now = Date.now();
+        let nextPrefs: WidgetStudioPrefs | null = null;
+
+        if (wp.focusRunning) {
+          if (wp.focusRemainingSec > 1) {
+            nextPrefs = { ...(nextPrefs ?? wp), focusRemainingSec: wp.focusRemainingSec - 1, focusUpdatedAtMs: now };
+          } else {
+            const nextIsBreak = !wp.focusIsBreak;
+            const nextDur = nextIsBreak ? 5 * 60 : wp.focusMinutes * 60;
+            nextPrefs = {
+              ...(nextPrefs ?? wp),
+              focusIsBreak: nextIsBreak,
+              focusRunning: false,
+              focusTotalSec: nextDur,
+              focusRemainingSec: nextDur,
+              focusCycleIndex: wp.focusIsBreak ? wp.focusCycleIndex : (wp.focusCycleIndex + 1) % 4,
+              focusUpdatedAtMs: now,
+            };
+          }
+        }
+
+        if (wp.quoteCycleSec > 0 && wp.quotes.length > 1) {
+          if (now - wp.quoteSwitchedAtMs >= wp.quoteCycleSec * 1000) {
+            const base = nextPrefs ?? wp;
+            nextPrefs = {
+              ...base,
+              quoteIndex: (base.quoteIndex + 1) % base.quotes.length,
+              quoteSwitchedAtMs: now,
+            };
+          }
+        }
+
+        const dayNow = todayDateKey();
+        if (wp.hydrationDateKey !== dayNow) {
+          const base = nextPrefs ?? wp;
+          nextPrefs = { ...base, hydrationDateKey: dayNow, hydrationEntries: [], hydrationReminderActive: false };
+        } else if (wp.hydrationReminderMin > 0 && !wp.hydrationReminderActive) {
+          const elapsedMin = (now - wp.hydrationLastDrinkMs) / 60000;
+          if (elapsedMin >= wp.hydrationReminderMin) {
+            const base = nextPrefs ?? wp;
+            nextPrefs = { ...base, hydrationReminderActive: true };
+          }
+        }
+
+        if (nextPrefs) {
+          set({ widgetPrefs: nextPrefs });
+        }
+
+        if (tickCounter % 2 === 1 && !mobilePartnerBridge.isNative()) {
+          const baseUrl = getDesktopLoopbackApiBase();
+          fetch(`${baseUrl}/api/telemetry`, { signal: AbortSignal.timeout(1200) })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: any) => {
+              if (data?.ok && data.telemetry) {
+                get().ingestPcTelemetry(data.telemetry);
+              }
+            })
+            .catch(() => {});
+        }
+        if ((tickCounter === 1 || tickCounter % 60 === 0) && !mobilePartnerBridge.isNative()) {
+          const baseUrl = getDesktopLoopbackApiBase();
+          fetch(`${baseUrl}/api/weather`, { signal: AbortSignal.timeout(2500) })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: any) => {
+              if (data?.ok && data.weather) {
+                set((s) => ({
+                  pcTelemetry: {
+                    ...s.pcTelemetry,
+                    weatherTempC: data.weather.temperatureC,
+                    weatherCondition: data.weather.condition,
+                    weatherCity: data.weather.city,
+                  },
+                }));
+              }
+            })
+            .catch(() => {});
+        }
+      }, 1000);
+    }
+  }
+
   return {
     activeTab: "HUB",
     setActiveTab: (tab) => set({ activeTab: tab }),
@@ -2847,6 +3217,19 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
     desktopHarnessConnected: robotConnection.isDesktopHarnessConnected(),
     desktopHarnessHost: robotConnection.getDesktopHarnessEndpoint().host,
     desktopHarnessPort: robotConnection.getDesktopHarnessEndpoint().port,
+    bridgeEsp32WifiConnected: false,
+    bridgeEsp32Ip: null,
+    setBridgeEsp32Status: (connected, ip) =>
+      set((state) => {
+        const cleanIp = ip === undefined ? state.bridgeEsp32Ip : ip || null;
+        if (state.bridgeEsp32WifiConnected === connected && state.bridgeEsp32Ip === cleanIp) {
+          return state;
+        }
+        return {
+          bridgeEsp32WifiConnected: connected,
+          bridgeEsp32Ip: cleanIp,
+        };
+      }),
     isAutoDiscoveringMesh: false,
     telemetry: robotConnection.getTelemetry(),
 
@@ -2859,9 +3242,167 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
     connect: async (preferSimulator = false) => {
       await ensureCredentialsHydrated();
       const { harnessHost, harnessPort } = get().wifiProvisionConfig;
-      await robotConnection.connect(preferSimulator, harnessHost, harnessPort);
-      if (!preferSimulator) {
+      if (preferSimulator) {
+        await robotConnection.connect(true, harnessHost, harnessPort);
+        return;
+      }
+      if (!mobilePartnerBridge.isNative()) {
         await get().autoDiscoverMesh();
+        if (!robotConnection.isConnected()) {
+          await robotConnection.connect(false, harnessHost, harnessPort);
+        }
+        return;
+      }
+      await robotConnection.connect(false, harnessHost, harnessPort);
+      await get().autoDiscoverMesh();
+    },
+
+    hermesStatus: {
+      bridgeOnline: false,
+      active: false,
+      runId: null,
+      prompt: null,
+      currentTool: null,
+      recentSteps: [],
+      lastResult: null,
+      updatedAt: 0,
+    },
+    isHermesCancelling: false,
+
+    fetchHermesHealth: async () => {
+      const loopbackBase = getDesktopLoopbackApiBase();
+      if (loopbackBase !== null) {
+        try {
+          const resp = await fetch(`${loopbackBase}/api/hermes/health`, {
+            signal: AbortSignal.timeout(2500),
+          });
+          if (resp.ok) {
+            const data = (await resp.json()) as Record<string, unknown>;
+            const bridgeOnline =
+              data["bridgeOnline"] !== undefined
+                ? Boolean(data["bridgeOnline"])
+                : Boolean(data["ok"]);
+            set((state) => ({
+              hermesStatus: {
+                ...state.hermesStatus,
+                bridgeOnline,
+                updatedAt: Date.now(),
+              },
+            }));
+            return bridgeOnline;
+          }
+        } catch {
+          // Fall through to WS check or offline state
+        }
+      }
+      if (robotConnection.isDesktopHarnessConnected()) {
+        try {
+          const res = await robotConnection.sendDesktopHarnessRpcAndWait("hermes_status", {}, 5000);
+          if (res.success) {
+            const normalized = normalizeHermesStatusPayload(res.result || {}, true);
+            set({ hermesStatus: normalized });
+            return normalized.bridgeOnline;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      set((state) => ({
+        hermesStatus: {
+          ...state.hermesStatus,
+          bridgeOnline: false,
+          updatedAt: Date.now(),
+        },
+      }));
+      return false;
+    },
+
+    fetchHermesStatus: async () => {
+      const loopbackBase = getDesktopLoopbackApiBase();
+      if (loopbackBase !== null) {
+        try {
+          const resp = await fetch(`${loopbackBase}/api/hermes/status`, {
+            signal: AbortSignal.timeout(2500),
+          });
+          if (resp.ok) {
+            const data = (await resp.json()) as Record<string, unknown>;
+            const normalized = normalizeHermesStatusPayload(data, true);
+            set({ hermesStatus: normalized });
+            return normalized;
+          }
+        } catch {
+          // Fall through to WS RPC if connected
+        }
+      }
+      if (robotConnection.isDesktopHarnessConnected()) {
+        try {
+          const res = await robotConnection.sendDesktopHarnessRpcAndWait("hermes_status", {}, 5000);
+          if (res.success) {
+            const normalized = normalizeHermesStatusPayload(res.result || {}, true);
+            set({ hermesStatus: normalized });
+            return normalized;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const prev = get().hermesStatus;
+      const fallback: HermesLiveStatus = {
+        ...prev,
+        active: false,
+        updatedAt: Date.now(),
+      };
+      set({ hermesStatus: fallback });
+      return fallback;
+    },
+
+    cancelHermesTask: async () => {
+      set({ isHermesCancelling: true });
+      try {
+        const loopbackBase = getDesktopLoopbackApiBase();
+        if (loopbackBase !== null) {
+          try {
+            const resp = await fetch(`${loopbackBase}/api/hermes/cancel`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({}),
+              signal: AbortSignal.timeout(5000),
+            });
+            if (resp.ok) {
+              const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+              if (data["ok"] !== false) {
+                set((state) => ({
+                  hermesStatus: {
+                    ...state.hermesStatus,
+                    active: false,
+                    currentTool: null,
+                    updatedAt: Date.now(),
+                  },
+                }));
+                return true;
+              }
+            }
+          } catch {
+            // Fall through to WS cancel RPC
+          }
+        }
+        if (robotConnection.isDesktopHarnessConnected()) {
+          const res = await robotConnection.sendDesktopHarnessRpcAndWait("hermes_cancel", {}, 8000);
+          if (res.success) {
+            set((state) => ({
+              hermesStatus: {
+                ...state.hermesStatus,
+                active: false,
+                currentTool: null,
+                updatedAt: Date.now(),
+              },
+            }));
+            return true;
+          }
+        }
+        return false;
+      } finally {
+        set({ isHermesCancelling: false });
       }
     },
 
@@ -3028,10 +3569,522 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
 
     setActiveWidget: async (widgetId: string) => {
       const target = get().installedWidgets.find((w) => w.manifest.id === widgetId);
-      if (target) {
-        set({ activeWidgetId: widgetId });
-        await robotConnection.deployWidget(target);
+      if (!target) return;
+      set({ activeWidgetId: widgetId });
+
+      const nativePageId = STUDIO_WIDGET_PAGE_MAP[widgetId];
+      if (nativePageId) {
+        const wp = get().widgetPrefs;
+        const extra: Record<string, unknown> = {};
+        if (widgetId === "widget-analog-clock-01") {
+          const isAlreadyAnalog = ["orbita", "kinetic_drum", "horizon", "chromatic", "squircle"].includes(wp.clockStyle);
+          const nextClockStyle: ClockStyleId = isAlreadyAnalog ? wp.clockStyle : "orbita";
+          if (nextClockStyle !== wp.clockStyle) {
+            const nextPrefs = { ...wp, clockStyle: nextClockStyle, digitalTimerMode: false };
+            saveStoredJson("lobo_widget_studio_prefs_v1", nextPrefs);
+            set({ widgetPrefs: nextPrefs });
+          }
+          extra["clockMode"] = "analog";
+          extra["clockStyle"] = nextClockStyle;
+        } else if (widgetId === "widget-clock-01") {
+          const isAlreadyDigital = !["orbita", "kinetic_drum", "horizon", "chromatic", "squircle"].includes(wp.clockStyle);
+          const nextClockStyle: ClockStyleId = isAlreadyDigital ? wp.clockStyle : "phosphor";
+          if (nextClockStyle !== wp.clockStyle) {
+            const nextPrefs = { ...wp, clockStyle: nextClockStyle };
+            saveStoredJson("lobo_widget_studio_prefs_v1", nextPrefs);
+            set({ widgetPrefs: nextPrefs });
+          }
+          extra["clockMode"] = "digital";
+          extra["clockStyle"] = nextClockStyle;
+        } else if (widgetId === "widget-aether-ferro-06") {
+          const nextPrefs: WidgetStudioPrefs = { ...wp, telemetryStyle: "aether_ferro" };
+          saveStoredJson("lobo_widget_studio_prefs_v1", nextPrefs);
+          set({ widgetPrefs: nextPrefs });
+          extra["telemetryStyle"] = "aether_ferro";
+        } else if (widgetId === "widget-m-apex-07") {
+          const nextPrefs: WidgetStudioPrefs = { ...wp, telemetryStyle: "m_apex" };
+          saveStoredJson("lobo_widget_studio_prefs_v1", nextPrefs);
+          set({ widgetPrefs: nextPrefs });
+          extra["telemetryStyle"] = "m_apex";
+        }
+        await robotConnection.syncNativeWidgetSelection(widgetId, nativePageId, extra);
+        return;
       }
+
+      await robotConnection.deployWidget(target);
+    },
+
+    widgetPrefs: persistedWidgetPrefs,
+    pcTelemetry: {
+      cpuPercent: 18,
+      ramPercent: 46,
+      gpuPercent: 22,
+      cpuTempC: 48,
+      gpuTempC: 44,
+      cpuGhz: 3.4,
+      ramUsedGb: 7.4,
+      ramTotalGb: 16.0,
+      vramUsedGb: 2.2,
+      vramTotalGb: 12.0,
+      gpuClockMhz: 1350,
+      gpuPowerW: 42,
+      fanRpm: 1250,
+      batteryPct: 100,
+      activeApp: "Desktop",
+      mediaTrack: "",
+      mediaPlaying: false,
+      history: {
+        cpu: [16, 18, 22, 19, 17, 20, 18, 19],
+        ram: [44, 45, 45, 46, 46, 46, 46, 46],
+        gpu: [14, 18, 26, 20, 19, 22, 21, 22],
+        temp: [44, 45, 46, 45, 45, 46, 46, 46],
+      },
+    },
+
+    updateWidgetPrefs: async (patch, opts) => {
+      const merged: WidgetStudioPrefs = {
+        ...get().widgetPrefs,
+        ...patch,
+      };
+      saveStoredJson("lobo_widget_studio_prefs_v1", merged);
+      set({ widgetPrefs: merged });
+
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        await robotConnection.sendHarnessRpcRequest({
+          callId: `wcfg_${Date.now()}`,
+          method: "widget_config",
+          params: {
+            clockStyle: merged.clockStyle,
+            clock24H: merged.clock24H,
+            digitalTimerMode: merged.digitalTimerMode,
+            analogPhysics: merged.analogPhysics,
+            focusStyle: merged.focusStyle,
+            focusTheme: merged.focusTheme,
+            focusMotion: merged.focusMotion,
+            quoteAnim: merged.quoteAnim,
+            quotePalette: merged.quotePalette,
+            quoteCycleSec: merged.quoteCycleSec,
+            telemetryStyle: merged.telemetryStyle,
+            telemetryPalette:
+              merged.telemetryStyle === "aether_ferro" ? merged.aetherTheme : merged.mApexPalette,
+            ...(opts?.navigatePage ? { navigatePage: opts.navigatePage } : {}),
+          },
+        });
+      }
+    },
+
+    setClockStyle: async (style, navigate = true) => {
+      const isAnalog = ["orbita", "kinetic_drum", "horizon", "chromatic", "squircle"].includes(style);
+      const targetWidgetId = isAnalog ? "widget-analog-clock-01" : "widget-clock-01";
+      const next: WidgetStudioPrefs = {
+        ...get().widgetPrefs,
+        clockStyle: style,
+        digitalTimerMode: false,
+      };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next, activeWidgetId: targetWidgetId });
+
+      if (robotConnection.isSimulatorActive()) {
+        await robotConnection.syncNativeWidgetSelection(targetWidgetId, "clock", {
+          clockMode: isAnalog ? "analog" : "digital",
+          clockStyle: style,
+        });
+      }
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        await robotConnection.sendHarnessRpcRequest({
+          callId: `clk_${Date.now()}`,
+          method: "clock_sync",
+          params: {
+            unixSec: Math.floor(Date.now() / 1000),
+            tzOffsetSec: -new Date().getTimezoneOffset() * 60,
+            dateLabel: new Date().toLocaleDateString("en-US", { weekday: "short", day: "2-digit", month: "short" }).toUpperCase(),
+            clockMode: isAnalog ? "analog" : "digital",
+            clockStyle: style,
+            clock24H: next.clock24H,
+            digitalTimerMode: next.digitalTimerMode,
+            analogPhysics: next.analogPhysics,
+            ...(get().pcTelemetry.weatherTempC !== undefined ? { temperatureC: get().pcTelemetry.weatherTempC } : {}),
+            ...(get().pcTelemetry.weatherCondition ? { weatherCondition: get().pcTelemetry.weatherCondition } : {}),
+            ...(get().pcTelemetry.weatherCity ? { city: get().pcTelemetry.weatherCity } : {}),
+          },
+        });
+        if (navigate) {
+          await robotConnection.syncNativeWidgetSelection(targetWidgetId, "clock", {
+            clockMode: isAnalog ? "analog" : "digital",
+            clockStyle: style,
+          });
+        }
+      }
+    },
+
+    cycleClockFace: (category) => {
+      const pool = category
+        ? CLOCK_FACE_PRESETS.filter((p) => p.category === category)
+        : CLOCK_FACE_PRESETS;
+      const curIdx = pool.findIndex((p) => p.id === get().widgetPrefs.clockStyle);
+      const next = pool[(curIdx + 1) % pool.length]!;
+      void get().setClockStyle(next.id, true);
+    },
+
+    controlFocusTimer: async (action, customMinutes) => {
+      const wp = get().widgetPrefs;
+      const mins = customMinutes ?? wp.focusMinutes;
+      let next: WidgetStudioPrefs = { ...wp, focusMinutes: mins, focusUpdatedAtMs: Date.now() };
+      if (action === "start") {
+        next = { ...next, focusIsBreak: false, focusRunning: true, focusTotalSec: mins * 60, focusRemainingSec: mins * 60 };
+      } else if (action === "pause") {
+        next = { ...next, focusRunning: false };
+      } else if (action === "resume") {
+        next = { ...next, focusRunning: true };
+      } else if (action === "reset") {
+        const dur = wp.focusIsBreak ? 5 * 60 : mins * 60;
+        next = { ...next, focusRunning: false, focusTotalSec: dur, focusRemainingSec: dur };
+      } else if (action === "break" || action === "long_break") {
+        const bMins = action === "long_break" ? 15 : 5;
+        next = { ...next, focusIsBreak: true, focusRunning: true, focusTotalSec: bMins * 60, focusRemainingSec: bMins * 60 };
+      } else if (action === "skip") {
+        const toBreak = !wp.focusIsBreak;
+        const dur = toBreak ? 5 * 60 : mins * 60;
+        next = {
+          ...next,
+          focusIsBreak: toBreak,
+          focusRunning: false,
+          focusTotalSec: dur,
+          focusRemainingSec: dur,
+          focusCycleIndex: wp.focusIsBreak ? wp.focusCycleIndex : (wp.focusCycleIndex + 1) % 4,
+        };
+      }
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        await robotConnection.sendHarnessRpcRequest({
+          callId: `fcs_${Date.now()}`,
+          method: "pomodoro_control",
+          params: { action, minutes: mins, navigate: true },
+        });
+      }
+    },
+
+    logHydrationCup: (ml) => {
+      const wp = get().widgetPrefs;
+      const addMl = ml ?? wp.hydrationCupMl;
+      const nextEntries = [...wp.hydrationEntries, { id: `h-${Date.now()}`, ml: addMl, timestamp: Date.now() }];
+      const next: WidgetStudioPrefs = {
+        ...wp,
+        hydrationEntries: nextEntries,
+        hydrationLastDrinkMs: Date.now(),
+        hydrationReminderActive: false,
+      };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `hyd_${Date.now()}`,
+          method: "hydration_manage",
+          params: { action: "add", ml: addMl, targetMl: next.hydrationTargetMl, cupMl: next.hydrationCupMl },
+        });
+      }
+    },
+
+    undoHydration: () => {
+      const wp = get().widgetPrefs;
+      if (wp.hydrationEntries.length === 0) return;
+      const next: WidgetStudioPrefs = {
+        ...wp,
+        hydrationEntries: wp.hydrationEntries.slice(0, -1),
+      };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      const totalMl = next.hydrationEntries.reduce((s, e) => s + e.ml, 0);
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `hydu_${Date.now()}`,
+          method: "hydration_manage",
+          params: { action: "sync", totalMl, targetMl: next.hydrationTargetMl, cupMl: next.hydrationCupMl, reminderMin: next.hydrationReminderMin },
+        });
+      }
+    },
+
+    deleteHydrationEntry: (entryId) => {
+      const wp = get().widgetPrefs;
+      const next: WidgetStudioPrefs = {
+        ...wp,
+        hydrationEntries: wp.hydrationEntries.filter((e) => e.id !== entryId),
+      };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      const totalMl = next.hydrationEntries.reduce((s, e) => s + e.ml, 0);
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `hydd_${Date.now()}`,
+          method: "hydration_manage",
+          params: { action: "sync", totalMl, targetMl: next.hydrationTargetMl, cupMl: next.hydrationCupMl, reminderMin: next.hydrationReminderMin },
+        });
+      }
+    },
+
+    resetHydration: () => {
+      const wp = get().widgetPrefs;
+      const next: WidgetStudioPrefs = { ...wp, hydrationEntries: [], hydrationReminderActive: false };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `hydr_${Date.now()}`,
+          method: "hydration_manage",
+          params: { action: "reset" },
+        });
+      }
+    },
+
+    triggerHydrationReminder: () => {
+      const wp = get().widgetPrefs;
+      const next: WidgetStudioPrefs = { ...wp, hydrationReminderActive: !wp.hydrationReminderActive };
+      set({ widgetPrefs: next });
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `hydrem_${Date.now()}`,
+          method: "hydration_manage",
+          params: { action: "sync", reminderActive: next.hydrationReminderActive },
+        });
+      }
+    },
+
+    setHydrationConfig: (patch) => {
+      const wp = get().widgetPrefs;
+      const next: WidgetStudioPrefs = {
+        ...wp,
+        hydrationTargetMl: patch.targetMl ?? wp.hydrationTargetMl,
+        hydrationCupMl: patch.cupMl ?? wp.hydrationCupMl,
+        hydrationReminderMin: patch.reminderMin ?? wp.hydrationReminderMin,
+      };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      const totalMl = next.hydrationEntries.reduce((s, e) => s + e.ml, 0);
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `hydc_${Date.now()}`,
+          method: "hydration_manage",
+          params: {
+            action: "sync",
+            totalMl,
+            targetMl: next.hydrationTargetMl,
+            cupMl: next.hydrationCupMl,
+            reminderMin: next.hydrationReminderMin,
+          },
+        });
+      }
+    },
+
+    nextQuote: () => {
+      const wp = get().widgetPrefs;
+      if (wp.quotes.length === 0) return;
+      const nextIdx = (wp.quoteIndex + 1) % wp.quotes.length;
+      const next: WidgetStudioPrefs = { ...wp, quoteIndex: nextIdx, quoteSwitchedAtMs: Date.now() };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `qn_${Date.now()}`,
+          method: "quote_manage",
+          params: { action: "set", index: nextIdx },
+        });
+      }
+    },
+
+    prevQuote: () => {
+      const wp = get().widgetPrefs;
+      if (wp.quotes.length === 0) return;
+      const nextIdx = (wp.quoteIndex - 1 + wp.quotes.length) % wp.quotes.length;
+      const next: WidgetStudioPrefs = { ...wp, quoteIndex: nextIdx, quoteSwitchedAtMs: Date.now() };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `qp_${Date.now()}`,
+          method: "quote_manage",
+          params: { action: "set", index: nextIdx },
+        });
+      }
+    },
+
+    selectQuote: (index) => {
+      const wp = get().widgetPrefs;
+      if (wp.quotes.length === 0) return;
+      const safeIdx = ((index % wp.quotes.length) + wp.quotes.length) % wp.quotes.length;
+      const next: WidgetStudioPrefs = { ...wp, quoteIndex: safeIdx, quoteSwitchedAtMs: Date.now() };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `qs_${Date.now()}`,
+          method: "quote_manage",
+          params: { action: "set", index: safeIdx },
+        });
+      }
+    },
+
+    addQuote: (q) => {
+      const wp = get().widgetPrefs;
+      const item: QuoteEntry = {
+        id: `q-${Date.now()}`,
+        text: q.text.trim(),
+        author: q.author.trim() || "Aether Companion",
+        tag: (q.tag.trim() || "CUSTOM").toUpperCase(),
+      };
+      if (!item.text) return;
+      const quotes = [...wp.quotes, item].slice(-8);
+      const next: WidgetStudioPrefs = {
+        ...wp,
+        quotes,
+        quoteIndex: quotes.length - 1,
+        quoteSwitchedAtMs: Date.now(),
+      };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `qsync_${Date.now()}`,
+          method: "quotes.sync",
+          params: { quotes, currentIndex: next.quoteIndex },
+        });
+      }
+    },
+
+    updateQuote: (q) => {
+      const wp = get().widgetPrefs;
+      const quotes = wp.quotes.map((old) => (old.id === q.id ? q : old));
+      const next: WidgetStudioPrefs = { ...wp, quotes };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `qupd_${Date.now()}`,
+          method: "quotes.sync",
+          params: { quotes, currentIndex: next.quoteIndex },
+        });
+      }
+    },
+
+    deleteQuote: (id) => {
+      const wp = get().widgetPrefs;
+      if (wp.quotes.length <= 1) return;
+      const quotes = wp.quotes.filter((q) => q.id !== id);
+      const next: WidgetStudioPrefs = {
+        ...wp,
+        quotes,
+        quoteIndex: Math.min(wp.quoteIndex, quotes.length - 1),
+      };
+      saveStoredJson("lobo_widget_studio_prefs_v1", next);
+      set({ widgetPrefs: next });
+      if (robotConnection.isConnected() && !robotConnection.isSimulatorActive()) {
+        void robotConnection.sendHarnessRpcRequest({
+          callId: `qdel_${Date.now()}`,
+          method: "quotes.sync",
+          params: { quotes, currentIndex: next.quoteIndex },
+        });
+      }
+    },
+
+    ingestPcTelemetry: (raw) => {
+      const cur = get().pcTelemetry;
+      const num = (k: string, fb: number) =>
+        typeof raw[k] === "number" && Number.isFinite(raw[k] as number) ? (raw[k] as number) : fb;
+      const cpu = Math.min(100, Math.max(0, Math.round(num("cpuPercent", num("cpuLoadPct", cur.cpuPercent)))));
+      const ram = Math.min(100, Math.max(0, Math.round(num("ramPercent", num("ramUsedPct", cur.ramPercent)))));
+      const gpu = Math.min(100, Math.max(0, Math.round(num("gpuPercent", num("gpuLoadPct", cur.gpuPercent)))));
+      const cpuTempC = Math.round(num("cpuTempC", cur.cpuTempC));
+      const gpuTempC = Math.round(num("gpuTempC", cur.gpuTempC));
+      const peakT = Math.max(cpuTempC, gpuTempC);
+      const pushHist = (arr: number[], v: number) => [...arr.slice(-47), v];
+      set({
+        pcTelemetry: {
+          ...cur,
+          cpuPercent: cpu,
+          ramPercent: ram,
+          gpuPercent: gpu,
+          cpuTempC,
+          gpuTempC,
+          cpuGhz: Number(num("cpuGhz", cur.cpuGhz).toFixed(2)),
+          ramUsedGb: Number(num("ramUsedGb", cur.ramUsedGb).toFixed(1)),
+          ramTotalGb: Number(num("ramTotalGb", cur.ramTotalGb).toFixed(1)),
+          vramUsedGb: Number(num("vramUsedGb", cur.vramUsedGb).toFixed(1)),
+          vramTotalGb: Number(num("vramTotalGb", cur.vramTotalGb).toFixed(1)),
+          gpuClockMhz: Math.round(num("gpuClockMhz", cur.gpuClockMhz)),
+          gpuPowerW: Math.round(num("gpuPowerW", cur.gpuPowerW)),
+          fanRpm: Math.round(num("fanRpm", cur.fanRpm)),
+          batteryPct: Math.round(num("batteryPct", cur.batteryPct)),
+          activeApp: String(raw["activeApp"] ?? raw["activeWindow"] ?? cur.activeApp),
+          mediaTrack: String(raw["mediaTrack"] ?? raw["mediaState"] ?? cur.mediaTrack),
+          mediaPlaying: typeof raw["mediaPlaying"] === "boolean" ? (raw["mediaPlaying"] as boolean) : cur.mediaPlaying,
+          history: {
+            cpu: pushHist(cur.history.cpu, cpu),
+            ram: pushHist(cur.history.ram, ram),
+            gpu: pushHist(cur.history.gpu, gpu),
+            temp: pushHist(cur.history.temp, peakT),
+          },
+        },
+      });
+    },
+
+    pushStudioStateToRobot: async () => {
+      if (!robotConnection.isConnected() || robotConnection.isSimulatorActive()) return;
+      const wp = get().widgetPrefs;
+      const telem = get().pcTelemetry;
+      await robotConnection.sendHarnessRpcRequest({
+        callId: `init_clk_${Date.now()}`,
+        method: "clock_sync",
+        params: {
+          unixSec: Math.floor(Date.now() / 1000),
+          tzOffsetSec: -new Date().getTimezoneOffset() * 60,
+          dateLabel: new Date().toLocaleDateString("en-US", { weekday: "short", day: "2-digit", month: "short" }).toUpperCase(),
+          clockStyle: wp.clockStyle,
+          clock24H: wp.clock24H,
+          digitalTimerMode: wp.digitalTimerMode,
+          analogPhysics: wp.analogPhysics,
+          ...(telem.weatherTempC !== undefined ? { temperatureC: telem.weatherTempC } : {}),
+          ...(telem.weatherCondition ? { weatherCondition: telem.weatherCondition } : {}),
+          ...(telem.weatherCity ? { city: telem.weatherCity } : {}),
+        },
+      });
+      await robotConnection.sendHarnessRpcRequest({
+        callId: `init_cfg_${Date.now()}`,
+        method: "widget_config",
+        params: {
+          clockStyle: wp.clockStyle,
+          clock24H: wp.clock24H,
+          digitalTimerMode: wp.digitalTimerMode,
+          analogPhysics: wp.analogPhysics,
+          focusStyle: wp.focusStyle,
+          focusTheme: wp.focusTheme,
+          focusMotion: wp.focusMotion,
+          quoteAnim: wp.quoteAnim,
+          quotePalette: wp.quotePalette,
+          quoteCycleSec: wp.quoteCycleSec,
+          telemetryStyle: wp.telemetryStyle,
+          telemetryPalette: wp.telemetryStyle === "aether_ferro" ? wp.aetherTheme : wp.mApexPalette,
+        },
+      });
+      const totalMl = wp.hydrationEntries.reduce((s, e) => s + e.ml, 0);
+      await robotConnection.sendHarnessRpcRequest({
+        callId: `init_hyd_${Date.now()}`,
+        method: "hydration.sync",
+        params: {
+          totalMl,
+          targetMl: wp.hydrationTargetMl,
+          cupMl: wp.hydrationCupMl,
+          reminderMin: wp.hydrationReminderMin,
+        },
+      });
+      await robotConnection.sendHarnessRpcRequest({
+        callId: `init_quo_${Date.now()}`,
+        method: "quotes.sync",
+        params: {
+          quotes: wp.quotes,
+          currentIndex: wp.quoteIndex,
+        },
+      });
     },
 
     deployWidget: async (widget: WidgetPackage) => {
@@ -3647,7 +4700,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
         ...prev,
         ...patch,
         wakeWordEnabled: nextMode === "VOICE_ACTIVITY",
-        wakeWordPhrase: "Hey Lobo",
+        wakeWordPhrase: "Hey Max",
         micSource: (patch.micSource ?? prev.micSource ?? "HOST") === "ROBOT" ? "ROBOT" : "HOST",
       };
       saveStoredJson("lobo_hw_settings_v1", next);
@@ -3736,17 +4789,20 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
       saveNvidiaApiKey(key);
       set({ nvidiaApiKey: key.trim() });
       syncPhoneWakeListenerState();
+      void syncAiKeysToDesktop(false);
     },
     resetNvidiaApiKey: () => {
       const def = resetNvidiaApiKey();
       set({ nvidiaApiKey: def });
       syncPhoneWakeListenerState();
+      void syncAiKeysToDesktop(false);
     },
     geminiApiKey: getSavedGeminiApiKey(),
     setGeminiApiKey: (key: string) => {
       saveGeminiApiKey(key);
       set({ geminiApiKey: key.trim() });
       syncPhoneWakeListenerState();
+      void syncAiKeysToDesktop(false);
     },
     lastVoiceStatus: null,
     lastVoiceTranscript: null,
@@ -3964,10 +5020,22 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
             if ((phrase === "habits" || phrase === "habit tracker" || phrase === "habits tracker") && wName.includes("habit")) {
               return true;
             }
-            if ((phrase === "clock" || phrase === "weather" || phrase === "clock weather") && wName.includes("clock")) {
+            if ((phrase === "clock" || phrase === "weather" || phrase === "clock weather" || phrase === "digital clock") && w.manifest.id === "widget-clock-01") {
+              return true;
+            }
+            if ((phrase === "analog clock" || phrase === "analog watch" || phrase === "analog") && w.manifest.id === "widget-analog-clock-01") {
               return true;
             }
             if ((phrase === "water" || phrase === "hydration" || phrase === "water tracker") && wName.includes("hydrat")) {
+              return true;
+            }
+            if ((phrase === "quote" || phrase === "quotes" || phrase === "aether quotes") && w.manifest.id === "widget-quote-05") {
+              return true;
+            }
+            if ((phrase.includes("ferro") || phrase === "gpu telemetry") && w.manifest.id === "widget-aether-ferro-06") {
+              return true;
+            }
+            if ((phrase.includes("bmw") || phrase.includes("m apex") || phrase.includes("m-apex") || phrase === "telemetry" || phrase === "monitor" || phrase === "pc monitor") && w.manifest.id === "widget-m-apex-07") {
               return true;
             }
             if ((phrase === "pomodoro" || phrase === "focus timer" || phrase === "focus") && wName.includes("focus")) {
@@ -3983,17 +5051,47 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
           });
           if (target) {
             await get().setActiveWidget(target.manifest.id);
-            await robotConnection.sendHarnessRpcRequest({
-              callId: `vnav_${Date.now()}`,
-              method: "navigate_widget",
-              params: { pageId: target.manifest.id },
-            });
             executedActions.push(`navigate_robot_widget: ${target.manifest.name}`);
             return {
               spokenText: `Switched display to ${target.manifest.name}.`,
               actions: executedActions,
             };
           }
+        }
+
+        // Explicit clock style voice selector ("set orbita clock", "switch clock to mercury", etc.)
+        const matchedClockStyle = CLOCK_FACE_PRESETS.find((c) =>
+          lower.includes(c.name.toLowerCase()) || lower.includes(c.id.replace("_", " "))
+        );
+        if (matchedClockStyle && /\b(?:clock|watch|face|style|set|switch|show|open|use)\b/i.test(lower)) {
+          await get().setClockStyle(matchedClockStyle.id, true);
+          executedActions.push(`set_clock_style: ${matchedClockStyle.name}`);
+          return {
+            spokenText: `Switched Max to ${matchedClockStyle.name} clock face.`,
+            actions: executedActions,
+          };
+        }
+
+        // Quick Hydration & Quote voice intents
+        if (/^(?:please\s+)?(?:log\s+(?:a\s+)?(?:cup\s+of\s+)?water|drink\s+water|i\s+drank\s+water|add\s+(?:a\s+)?cup(?:\s+of\s+water)?)$/i.test(clean)) {
+          get().logHydrationCup();
+          await get().setActiveWidget("widget-hydration-02");
+          const totalMl = get().widgetPrefs.hydrationEntries.reduce((s, e) => s + e.ml, 0);
+          executedActions.push(`hydration_log: +${get().widgetPrefs.hydrationCupMl}ml`);
+          return {
+            spokenText: `Logged a cup of water. Today is ${totalMl} milliliters.`,
+            actions: executedActions,
+          };
+        }
+        if (/^(?:please\s+)?(?:next\s+quote|change\s+quote|show\s+(?:a\s+)?new\s+quote)$/i.test(clean)) {
+          get().nextQuote();
+          await get().setActiveWidget("widget-quote-05");
+          const q = get().widgetPrefs.quotes[get().widgetPrefs.quoteIndex];
+          executedActions.push(`quote_next`);
+          return {
+            spokenText: q ? q.text : "Advanced to the next quote.",
+            actions: executedActions,
+          };
         }
 
         // 2b. Add habit (anchored command + explicit habit/routine/to-do keyword)
@@ -4050,11 +5148,18 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
           /^(?:please\s+)?(?:flashlight|torch)\s+(?:on|off)\b/i.test(clean)
         ) {
           const enabled = !/\b(?:off|disable)\b/i.test(clean);
-          await mobileHarnessOrchestrator.handleRobotRpcRequest({
+          const flRes = await mobileHarnessOrchestrator.handleRobotRpcRequest({
             callId: `mob_fl_${Date.now()}`,
             method: "mobile_toggle_flashlight",
             params: { enabled },
           });
+          if (!flRes.success) {
+            executedActions.push("mobile_torch_failed");
+            return {
+              spokenText: flRes.error || `Could not turn phone flashlight ${enabled ? "on" : "off"}.`,
+              actions: executedActions,
+            };
+          }
           executedActions.push(`mobile_toggle_flashlight: ${enabled ? "ON" : "OFF"}`);
           return {
             spokenText: `Turned phone flashlight ${enabled ? "on" : "off"}.`,
@@ -4072,11 +5177,18 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
           const minutes = tm && tm[2] ? parseInt(tm[2]!, 10) : 0;
           if (tm?.[3] === "pm" && hour < 12) hour += 12;
           if (tm?.[3] === "am" && hour === 12) hour = 0;
-          await mobileHarnessOrchestrator.handleRobotRpcRequest({
+          const almRes = await mobileHarnessOrchestrator.handleRobotRpcRequest({
             callId: `mob_alm_${Date.now()}`,
             method: "mobile_set_alarm",
             params: { hour, minutes, message: "Lobo Alarm" },
           });
+          if (!almRes.success) {
+            executedActions.push("mobile_set_alarm_failed");
+            return {
+              spokenText: almRes.error || "Could not set the phone alarm.",
+              actions: executedActions,
+            };
+          }
           executedActions.push(`mobile_set_alarm: ${hour}:${String(minutes).padStart(2, "0")}`);
           return {
             spokenText: `Opening clock to set alarm for ${hour}:${String(minutes).padStart(2, "0")}.`,
@@ -4097,11 +5209,18 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
               : /\bvibrate\b/i.test(clean)
               ? "VIBRATE"
               : "NORMAL";
-          await mobileHarnessOrchestrator.handleRobotRpcRequest({
+          const ringRes = await mobileHarnessOrchestrator.handleRobotRpcRequest({
             callId: `mob_ring_${Date.now()}`,
             method: "mobile_set_ringer",
             params: { mode },
           });
+          if (!ringRes.success) {
+            executedActions.push("mobile_ringer_denied");
+            return {
+              spokenText: ringRes.error || `Could not change phone ringer mode to ${mode.toLowerCase()}.`,
+              actions: executedActions,
+            };
+          }
           executedActions.push(`mobile_set_ringer: ${mode}`);
           return {
             spokenText: `Updated phone ringer mode to ${mode.toLowerCase()}.`,
@@ -4115,11 +5234,18 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
             .replace(/^(?:please\s+)?(?:navigate|directions|drive|route)\s+to\s+/i, "")
             .trim();
           if (destination) {
-            await mobileHarnessOrchestrator.handleRobotRpcRequest({
+            const navRes = await mobileHarnessOrchestrator.handleRobotRpcRequest({
               callId: `mob_nav_${Date.now()}`,
               method: "mobile_start_nav",
               params: { destination, mode: "driving" },
             });
+            if (!navRes.success) {
+              executedActions.push("mobile_start_nav_failed");
+              return {
+                spokenText: navRes.error || `Could not start navigation to ${destination}.`,
+                actions: executedActions,
+              };
+            }
             executedActions.push(`mobile_start_nav: ${destination}`);
             return {
               spokenText: `Opening navigation to ${destination}.`,
@@ -4136,19 +5262,53 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
           /^(?:please\s+)?pomodoro\b/i.test(clean) ||
           /^\d+\s*(?:m|min|minute|minutes)\s+(?:focus|timer|pomodoro)\b/i.test(clean)
         ) {
-          const m = lower.match(/\b(\d+)\s*(?:m|minute|minutes|min)\b/);
-          const minutes = m ? parseInt(m[1]!, 10) : 25;
+          const mSec = lower.match(/\b(\d+)\s*(?:s|sec|secs|second|seconds)\b/);
+          const mHr = lower.match(/\b(\d+)\s*(?:h|hr|hrs|hour|hours)\b/);
+          const mMin = lower.match(/\b(\d+)\s*(?:m|minute|minutes|min)\b/);
+          const totalSec = mSec
+            ? parseInt(mSec[1]!, 10)
+            : mHr
+            ? parseInt(mHr[1]!, 10) * 3600
+            : 0;
+          if (totalSec > 0 && !/\b(?:pomodoro|focus)\b/i.test(clean)) {
+            const tRes = await mobileHarnessOrchestrator.handleRobotRpcRequest({
+              callId: `mob_tmr_${Date.now()}`,
+              method: "mobile_set_timer",
+              params: { seconds: totalSec, message: "Lobo Timer" },
+            });
+            if (!tRes.success) {
+              executedActions.push("mobile_set_timer_failed");
+              return {
+                spokenText: tRes.error || `Could not start a ${totalSec}-second timer.`,
+                actions: executedActions,
+              };
+            }
+            const label = mHr ? `${mHr[1]}-hour` : `${totalSec}-second`;
+            executedActions.push(`mobile_set_timer: ${label}`);
+            return {
+              spokenText: `Started a ${label} timer on your phone.`,
+              actions: executedActions,
+            };
+          }
+          const minutes = mMin ? parseInt(mMin[1]!, 10) : 25;
           const focusWidget = get().installedWidgets.find((w) =>
             w.manifest.name.toLowerCase().includes("focus")
           );
           if (focusWidget) {
             await get().setActiveWidget(focusWidget.manifest.id);
           }
-          await robotConnection.sendHarnessRpcRequest({
+          const pomoOk = await robotConnection.sendHarnessRpcRequest({
             callId: `vpomo_${Date.now()}`,
             method: "pomodoro_control",
             params: { action: "start", minutes, navigate: true },
           });
+          if (!pomoOk) {
+            executedActions.push("control_robot_pomodoro_failed");
+            return {
+              spokenText: "Lobo is not connected, so I could not start the focus timer.",
+              actions: executedActions,
+            };
+          }
           executedActions.push(`control_robot_pomodoro: Started ${minutes}m focus`);
           return {
             spokenText: `Started a ${minutes}-minute focus timer on Lobo.`,
@@ -4190,23 +5350,10 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
           executedActions.push(
             autoRes.success ? `run_automation: ${autoRes.automationName || scriptName}` : `run_automation_failed: ${scriptName}`
           );
-          if (!autoRes.success && robotConnection.isConnected()) {
-            const rpcSent = await robotConnection.sendHarnessRpcRequest({
-              callId: `vauto_${Date.now()}`,
-              method: "run_automation",
-              params: { scriptName },
-            });
-            if (rpcSent) {
-              return {
-                spokenText: `Triggered automation "${scriptName}" on Lobo.`,
-                actions: [`robot_automation: ${scriptName}`],
-              };
-            }
-          }
           return {
             spokenText: autoRes.success
               ? `Completed automation "${autoRes.automationName || scriptName}" (${autoRes.stepsExecuted}/${autoRes.totalSteps} steps verified).`
-              : autoRes.error || `Could not run automation "${scriptName}".`,
+              : autoRes.error || `Could not find or run saved automation "${scriptName}".`,
             actions: executedActions,
           };
         }
@@ -4300,7 +5447,7 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
           ...(plan ? { plan } : {}),
           ...(coref.hintedTarget ? { targetDevice: coref.hintedTarget.toUpperCase() } : {}),
         });
-        if (robotConnection.isConnected()) {
+        if (activeRemoteMobileGoalDepth === 0 && robotConnection.isConnected()) {
           await speakReplyAcrossOutputs(spokenText, emotion);
         }
         return { spokenText, actions };
@@ -4329,21 +5476,31 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
 
       const nvidiaKey = get().nvidiaApiKey.trim();
       const geminiKey = get().geminiApiKey.trim();
+      const isDesktopWebAgentGoal =
+        !mobilePartnerBridge.isNative() &&
+        preClass.plan.kind !== "DIRECT_INTENT" &&
+        preClass.plan.kind !== "FAST_PATH" &&
+        preClass.plan.kind !== "CHAT_REPLY" &&
+        preClass.plan.targetDevice !== "ROBOT";
       const prefersDesktopTask =
+        activeRemoteMobileGoalDepth === 0 &&
         robotConnection.isDesktopHarnessConnected() &&
-        preClass.tier === "T3" &&
-        preClass.plan.kind === "DESKTOP_DELEGATE";
+        ((preClass.tier === "T3" && preClass.plan.kind === "DESKTOP_DELEGATE") ||
+          isDesktopWebAgentGoal);
       if (prefersDesktopTask) {
         const pcRes = await robotConnection.sendDesktopHarnessRpcAndWait(
           "partner_agent_execute",
           { command: clean },
-          90000
+          DESKTOP_AGENT_RPC_TIMEOUT_MS
         );
         const pcObj = (pcRes.result || {}) as Record<string, any>;
         const pcReply = String(pcObj["spokenConfirmation"] || pcRes.error || "").trim();
         if (pcRes.success && pcReply) {
           executedActions.push(`desktop_partner: ${clean}`);
           return await finishCommand(pcReply, executedActions, EmotionId.HAPPY, "done", preClass.plan);
+        }
+        if (/cancel|interrupt|stopped/i.test(pcReply)) {
+          return await finishCommand("Desktop task stopped.", [...executedActions, "desktop_partner_cancelled"], EmotionId.CURIOUS, "failed", preClass.plan);
         }
       }
 
@@ -4410,11 +5567,11 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
               );
             }
           }
-          if (robotConnection.isDesktopHarnessConnected()) {
+          if (activeRemoteMobileGoalDepth === 0 && robotConnection.isDesktopHarnessConnected()) {
             const pcRes = await robotConnection.sendDesktopHarnessRpcAndWait(
               "voice_text_turn",
               { command: clean },
-              90000
+              DESKTOP_AGENT_RPC_TIMEOUT_MS
             );
             const pcObj = (pcRes.result || {}) as Record<string, any>;
             const pcReply = String(pcObj["spokenReply"] || pcObj["spokenConfirmation"] || "").trim();
@@ -4509,11 +5666,11 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
       }
 
       // 4. Desktop Harness (:8788) Relay when PC is paired on the same Wi-Fi
-      if (robotConnection.isDesktopHarnessConnected()) {
+      if (activeRemoteMobileGoalDepth === 0 && robotConnection.isDesktopHarnessConnected()) {
         const pcRes = await robotConnection.sendDesktopHarnessRpcAndWait(
           "voice_text_turn",
           { command: clean },
-          90000
+          DESKTOP_AGENT_RPC_TIMEOUT_MS
         );
         const pcObj = (pcRes.result || {}) as Record<string, any>;
         const pcReply = String(pcObj["spokenReply"] || pcObj["spokenConfirmation"] || "").trim();
@@ -4543,3 +5700,14 @@ export const usePetBotStore = create<PetBotStore>((set, get) => {
     },
   };
 });
+
+if (
+  typeof window !== "undefined" &&
+  typeof document !== "undefined" &&
+  typeof WebSocket !== "undefined" &&
+  !mobilePartnerBridge.isNative()
+) {
+  queueMicrotask(() => {
+    void usePetBotStore.getState().autoDiscoverMesh();
+  });
+}

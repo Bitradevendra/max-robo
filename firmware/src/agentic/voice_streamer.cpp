@@ -273,7 +273,7 @@ void VoiceStreamer::toggleVoiceStream() {
 
 void VoiceStreamer::setWakeWordPhrase(const char* phrase) noexcept {
     (void)phrase;
-    strncpy(m_wakeWordPhrase, "Hey Lobo", sizeof(m_wakeWordPhrase) - 1);
+    strncpy(m_wakeWordPhrase, "Hey Max", sizeof(m_wakeWordPhrase) - 1);
     m_wakeWordPhrase[sizeof(m_wakeWordPhrase) - 1] = '\0';
     Serial.printf("[VoiceStreamer] Wake-word strictly locked to: '%s'\n", m_wakeWordPhrase);
 }
@@ -448,6 +448,38 @@ void VoiceStreamer::handleSubscriptionSync(const uint8_t* payload, size_t len) {
 #endif
 }
 
+namespace {
+constexpr int16_t kImaIndexTable[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+constexpr int16_t kImaStepTable[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544,
+    598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
+    2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
+    6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+    18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+inline int16_t decodeImaNibble(uint8_t nibble, int32_t& predictor, int32_t& stepIdx) {
+    const int32_t step = kImaStepTable[stepIdx];
+    int32_t diff = step >> 3;
+    if (nibble & 1) diff += step >> 2;
+    if (nibble & 2) diff += step >> 1;
+    if (nibble & 4) diff += step;
+    if (nibble & 8) predictor -= diff;
+    else predictor += diff;
+    if (predictor > 32767) predictor = 32767;
+    if (predictor < -32768) predictor = -32768;
+    stepIdx += kImaIndexTable[nibble & 0x0F];
+    if (stepIdx < 0) stepIdx = 0;
+    if (stepIdx > 88) stepIdx = 88;
+    return static_cast<int16_t>(predictor);
+}
+} // namespace
+
 void VoiceStreamer::handleAudioDownlink(const PetBotFrameHeader& header, const uint8_t* payload, size_t len) {
     (void)header;
     if (payload == nullptr || len < sizeof(AudioDownlinkHeader)) return;
@@ -462,6 +494,36 @@ void VoiceStreamer::handleAudioDownlink(const PetBotFrameHeader& header, const u
         hdr->visemeMouthOpen, hdr->eyeGazeX, hdr->eyeGazeY
     );
 #endif
+
+    // Codec 0x02: 8 kHz 4-bit IMA ADPCM (4-byte predictor state + low-nibble-first bytes)
+    // Upsampled 2x linearly to 16 kHz for smooth, low-bandwidth BLE voice playback (~4.8 KB/s).
+    if (hdr->audioCodec == 0x02) {
+        if (audioLen >= 4) {
+            int32_t predictor = static_cast<int16_t>(
+                static_cast<uint16_t>(audioBytes[0]) | (static_cast<uint16_t>(audioBytes[1]) << 8)
+            );
+            int32_t stepIdx = std::min<int32_t>(88, static_cast<int32_t>(audioBytes[2]));
+            const size_t dataBytes = std::min<size_t>(audioLen - 4, 256u);
+            int16_t decoded16k[1024];
+            size_t outIdx = 0;
+            int16_t prev8k = static_cast<int16_t>(predictor);
+            for (size_t i = 0; i < dataBytes && outIdx + 3 < 1024; ++i) {
+                const uint8_t packed = audioBytes[4 + i];
+                const int16_t s0 = decodeImaNibble(packed & 0x0F, predictor, stepIdx);
+                decoded16k[outIdx++] = static_cast<int16_t>((static_cast<int32_t>(prev8k) + s0) >> 1);
+                decoded16k[outIdx++] = s0;
+                prev8k = s0;
+                const int16_t s1 = decodeImaNibble((packed >> 4) & 0x0F, predictor, stepIdx);
+                decoded16k[outIdx++] = static_cast<int16_t>((static_cast<int32_t>(prev8k) + s1) >> 1);
+                decoded16k[outIdx++] = s1;
+                prev8k = s1;
+            }
+            applyDownlinkSamples(decoded16k, outIdx, hdr->visemeMouthOpen, hdr->emotionId, millis());
+        } else {
+            applyDownlinkSamples(nullptr, 0, hdr->visemeMouthOpen, hdr->emotionId, millis());
+        }
+        return;
+    }
 
     const size_t sampleCount = audioLen / sizeof(int16_t);
     const auto* samples = (sampleCount > 0) ? reinterpret_cast<const int16_t*>(audioBytes) : nullptr;
@@ -525,11 +587,16 @@ void VoiceStreamer::applyDownlinkSamples(
     }
 
 #ifdef ESP32
-    // Switch emotion preset FIRST so setEmotion() does not clobber the live viseme mouth position
+    // Switch emotion preset ONLY on transition so setEmotion() does not reset live eye gaze/spring state every 20ms
     if (emotionId != 0) {
-        petbot::firmware::ui::ExpressionEngine::instance().setEmotion(
-            static_cast<petbot::protocol::EmotionId>(emotionId)
-        );
+        const auto targetEmo = static_cast<petbot::protocol::EmotionId>(emotionId);
+        if (petbot::firmware::ui::ExpressionEngine::instance().getEmotion() != targetEmo) {
+            petbot::firmware::ui::ExpressionEngine::instance().setEmotion(targetEmo);
+        }
+    }
+    if (!m_isReceivingDownlink) {
+        petbot::firmware::ui::UIManager::instance().setListeningHud(false, 0, "");
+        petbot::firmware::ui::UIManager::instance().setTaskProgressHud(false, 0, 0, 24, "", 0);
     }
     petbot::firmware::ui::ExpressionEngine::instance().updateVisemeMouth(visemeMouthOpen);
 #else
@@ -569,7 +636,9 @@ void VoiceStreamer::interruptPlayback(bool enterListening) {
     expr.setEmotion(enterListening ? petbot::protocol::EmotionId::Listening
                                    : petbot::protocol::EmotionId::Idle);
     if (enterListening) {
-        petbot::firmware::ui::UIManager::instance().showToast("Listening...", 1200);
+        petbot::firmware::ui::UIManager::instance().setListeningHud(true, 6000, "LISTENING...");
+    } else {
+        petbot::firmware::ui::UIManager::instance().setListeningHud(false, 0, "");
     }
 #else
     (void)enterListening;
@@ -660,7 +729,8 @@ void VoiceStreamer::startCommandListening(uint16_t silenceGapMs, bool navigate, 
 #ifdef ESP32
     petbot::firmware::ui::ExpressionEngine::instance().setVisemeOpenness(0);
     petbot::firmware::ui::ExpressionEngine::instance().setEmotion(petbot::protocol::EmotionId::Listening);
-    petbot::firmware::ui::UIManager::instance().showToast("Listening (6s)...", clampedGap);
+    petbot::firmware::ui::UIManager::instance().setListeningHud(true, clampedGap, "LISTENING...");
+    petbot::firmware::ui::UIManager::instance().showToast("Hey Max!", 1100);
 
     const bool wifiUp = AgenticTransport::instance().isWifiConnected();
     const bool hasUdpPingPeer = (m_udpTargetIpRaw != 0 && (nowMs - m_udpTargetLastSeenMs) < 30000);
@@ -697,32 +767,45 @@ void VoiceStreamer::setRemoteVoiceState(const char* state, const char* detail) {
     if (strcasecmp(state, "LISTENING") == 0) {
         emo = Emo::Listening;
         m_isThinking = false;
+        petbot::firmware::ui::UIManager::instance().setListeningHud(true, 6000, "LISTENING...");
     } else if (strcasecmp(state, "THINKING") == 0 || strcasecmp(state, "TOOL_CALL") == 0) {
         emo = Emo::Focused;
         m_isThinking = true;
         m_commandListeningMode = false;
         m_thinkingStartMs = millis();
+        petbot::firmware::ui::UIManager::instance().setListeningHud(false, 0, "");
     } else if (strcasecmp(state, "SPEAKING") == 0) {
         emo = Emo::Speaking;
         m_isThinking = false;
         m_commandListeningMode = false;
+        petbot::firmware::ui::UIManager::instance().setListeningHud(false, 0, "");
+        petbot::firmware::ui::UIManager::instance().setTaskProgressHud(false, 0, 0, 24, "", 0);
     } else if (strcasecmp(state, "HAPPY") == 0) {
         emo = Emo::Happy;
         m_isThinking = false;
         m_commandListeningMode = false;
+        petbot::firmware::ui::UIManager::instance().setListeningHud(false, 0, "");
     } else if (strcasecmp(state, "WAITING_2FA") == 0 || strcasecmp(state, "ALERT") == 0) {
         emo = Emo::Alert;
         m_commandListeningMode = false;
+        petbot::firmware::ui::UIManager::instance().setListeningHud(false, 0, "");
     } else {
         m_isThinking = false;
         m_commandListeningMode = false;
+        petbot::firmware::ui::UIManager::instance().setListeningHud(false, 0, "");
+        // Do not snap mouth shut while buffered TTS audio is still draining on speaker
+        if (m_isReceivingDownlink || petbot::hal::AudioHal::instance().isPlaying()) {
+            return;
+        }
         petbot::firmware::ui::ExpressionEngine::instance().setVisemeOpenness(0);
     }
 
     m_lastVoiceActivityMs = millis();
     m_hasEnteredSleepState = false;
-    petbot::firmware::ui::ExpressionEngine::instance().setEmotion(emo);
-    if (detail != nullptr && detail[0] != '\0') {
+    if (petbot::firmware::ui::ExpressionEngine::instance().getEmotion() != emo) {
+        petbot::firmware::ui::ExpressionEngine::instance().setEmotion(emo);
+    }
+    if (detail != nullptr && detail[0] != '\0' && strcasecmp(state, "SPEAKING") != 0 && strcasecmp(state, "LISTENING") != 0) {
         petbot::firmware::ui::UIManager::instance().showToast(detail, 1800);
     }
 #else
@@ -1027,9 +1110,9 @@ void VoiceStreamer::update(uint32_t nowMs) {
         }
     }
 
-    // 2. Handle Downlink Speech Audio End (revert viseme mouth to closed once buffer drains)
+    // 2. Handle Downlink Speech Audio End (revert viseme mouth to closed smoothly once buffer drains)
     if (m_isReceivingDownlink) {
-        if ((nowMs - m_lastDownlinkPacketMs >= 650) && !petbot::hal::AudioHal::instance().isPlaying()) {
+        if ((nowMs - m_lastDownlinkPacketMs >= 260) && !petbot::hal::AudioHal::instance().isPlaying()) {
             m_isReceivingDownlink = false;
             m_lastWakeTriggerMs = nowMs;
             m_echoBlankUntilMs = nowMs + 800;
@@ -1170,6 +1253,7 @@ void VoiceStreamer::update(uint32_t nowMs) {
         m_commandListeningMode = false;
         m_commandUseHostMic = false;
 #ifdef ESP32
+        petbot::firmware::ui::UIManager::instance().setListeningHud(false, 0, "");
         petbot::firmware::ui::ExpressionEngine::instance().setLiveMicEnergy(0);
         petbot::firmware::ui::ExpressionEngine::instance().setEmotion(petbot::protocol::EmotionId::Idle);
 #endif

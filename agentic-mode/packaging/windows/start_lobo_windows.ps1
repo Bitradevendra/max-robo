@@ -18,6 +18,16 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$WsPort = 8765
+if (-not [string]::IsNullOrWhiteSpace($env:LOBO_WS_PORT)) {
+    $WsPort = [int]$env:LOBO_WS_PORT
+} elseif (-not [string]::IsNullOrWhiteSpace($env:WS_UI_PORT)) {
+    $WsPort = [int]$env:WS_UI_PORT
+}
+$SimPort = 8080
+if (-not [string]::IsNullOrWhiteSpace($env:HTTP_SIM_PORT)) {
+    $SimPort = [int]$env:HTTP_SIM_PORT
+}
 $ScriptDir   = $PSScriptRoot
 $AgenticRoot = (Resolve-Path (Join-Path $ScriptDir "..\..")).Path
 $IslandDir   = Join-Path $AgenticRoot "dynamic-island"
@@ -89,11 +99,18 @@ function Ensure-EnvFile {
     if ($provider -ne "ollama" -and -not $hasApiKey) {
         Write-Host ""
         Write-Host "[LOBO] No API key found in .env for provider '$provider'." -ForegroundColor Yellow
-        $enteredKey = Read-Host "Enter OPENROUTER_API_KEY (or press Enter to edit .env manually)"
+        $secureKey = Read-Host "Enter OPENROUTER_API_KEY (or press Enter to edit .env manually)" -AsSecureString
+        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureKey)
+        try {
+            $enteredKey = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+        } finally {
+            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
         if ([string]::IsNullOrWhiteSpace($enteredKey)) {
             throw "API key required in $envPath before starting the AI Brain."
         }
         $cleanKey = $enteredKey.Trim()
+        Remove-Variable enteredKey -ErrorAction SilentlyContinue
         $updated = $false
         $newLines = @(foreach ($line in $lines) {
             if ($line -match '^\s*LLM_API_KEY\s*=') {
@@ -153,7 +170,7 @@ try {
             -WindowStyle Minimized `
             -PassThru
 
-        # Wait briefly for BrainBus WS port 8765 to bind
+        # Wait briefly for BrainBus WS port to bind
         $ready = $false
         for ($i = 0; $i -lt 45; $i++) {
             if ($brainProc.HasExited) {
@@ -161,7 +178,7 @@ try {
             }
             try {
                 $tcp = New-Object System.Net.Sockets.TcpClient
-                $iar = $tcp.BeginConnect("127.0.0.1", 8765, $null, $null)
+                $iar = $tcp.BeginConnect("127.0.0.1", $WsPort, $null, $null)
                 if ($iar.AsyncWaitHandle.WaitOne(250, $false) -and $tcp.Connected) {
                     $tcp.Close()
                     $ready = $true
@@ -172,13 +189,13 @@ try {
             Start-Sleep -Milliseconds 400
         }
         if ($ready) {
-            Write-Host "[LOBO] BrainBus online on ws://127.0.0.1:8765 (PID $($brainProc.Id))." -ForegroundColor Green
+            Write-Host "[LOBO] BrainBus online on ws://127.0.0.1:$WsPort (PID $($brainProc.Id))." -ForegroundColor Green
         } else {
             Write-Host "[LOBO] Brain still initializing models; Dynamic Island will auto-connect once ready." -ForegroundColor Yellow
         }
 
-        $env:BRAIN_WS_URL = "ws://127.0.0.1:8765"
-        $simUrl = "http://127.0.0.1:8080"
+        $env:BRAIN_WS_URL = "ws://127.0.0.1:$WsPort"
+        $simUrl = "http://127.0.0.1:$SimPort"
     } else {
         $env:BRAIN_WS_URL = $RemoteBrainUrl.Trim()
         $uri = [uri]$env:BRAIN_WS_URL

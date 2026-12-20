@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import struct
 import zlib
 from dataclasses import dataclass
@@ -126,6 +127,7 @@ class EmotionId(IntEnum):
 class AudioCodec(IntEnum):
     PCM16 = 0x00
     OPUS = 0x01
+    ADPCM_IMA_8K = 0x02
 
 
 class ProtocolError(ValueError):
@@ -340,6 +342,113 @@ def encode_audio_downlink_payload(
     return hdr + audio_data
 
 
+_IMA_INDEX_TABLE = (
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+)
+_IMA_STEP_TABLE = (
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544,
+    598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
+    2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
+    6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+    18500, 20350, 22385, 24623, 27086, 29794, 32767,
+)
+
+
+def encode_ima_adpcm_8k_chunk(samples_8k: list[int] | tuple[int, ...], predictor: int = 0, step_idx: int = 0) -> tuple[bytes, int, int]:
+    """Encode 8 kHz signed 16-bit samples into 4-byte state + low-nibble-first 4-bit IMA ADPCM bytes."""
+    import math as _math
+    _ = _math
+    pred = max(-32768, min(32767, int(predictor)))
+    idx = max(0, min(88, int(step_idx)))
+    state_hdr = struct.pack("<hBB", pred, idx, 0)
+    out = bytearray()
+    n = len(samples_8k)
+    i = 0
+    while i < n:
+        nibbles = [0, 0]
+        for k in range(2):
+            if i >= n:
+                break
+            sample = max(-32768, min(32767, int(samples_8k[i])))
+            i += 1
+            step = _IMA_STEP_TABLE[idx]
+            diff = sample - pred
+            nibble = 0
+            if diff < 0:
+                nibble = 8
+                diff = -diff
+            vpdiff = step >> 3
+            if diff >= step:
+                nibble |= 4
+                diff -= step
+                vpdiff += step
+            half = step >> 1
+            if diff >= half:
+                nibble |= 2
+                diff -= half
+                vpdiff += half
+            quarter = step >> 2
+            if diff >= quarter:
+                nibble |= 1
+                vpdiff += quarter
+            if nibble & 8:
+                pred -= vpdiff
+            else:
+                pred += vpdiff
+            if pred > 32767:
+                pred = 32767
+            elif pred < -32768:
+                pred = -32768
+            idx += _IMA_INDEX_TABLE[nibble & 0x0F]
+            if idx < 0:
+                idx = 0
+            elif idx > 88:
+                idx = 88
+            nibbles[k] = nibble
+        out.append((nibbles[0] & 0x0F) | ((nibbles[1] & 0x0F) << 4))
+    return state_hdr + bytes(out), pred, idx
+
+
+def iter_ima_adpcm_8k_downlink_payloads(
+    pcm16_16khz: bytes,
+    *,
+    emotion_id: int = EmotionId.SPEAKING,
+    samples_per_packet_8k: int = 256,
+) -> list[bytes]:
+    """Convert 16 kHz mono PCM16 into 32ms single-BLE-packet (156B framed) IMA ADPCM 8 kHz payloads."""
+    usable = (len(pcm16_16khz) // 4) * 4
+    if usable <= 0:
+        return []
+    n_pairs = usable // 4
+    s16 = struct.unpack(f"<{n_pairs * 2}h", pcm16_16khz[:usable])
+    samples_8k = [(s16[j] + s16[j + 1]) >> 1 for j in range(0, len(s16), 2)]
+    payloads: list[bytes] = []
+    pred = 0
+    idx = 0
+    for start in range(0, len(samples_8k), samples_per_packet_8k):
+        chunk = samples_8k[start : start + samples_per_packet_8k]
+        if not chunk:
+            break
+        sq_sum = 0
+        for v in chunk:
+            sq_sum += v * v
+        rms = (sq_sum / len(chunk)) ** 0.5
+        mouth = max(0, min(255, int((rms / 4800.0) * 255.0)))
+        adpcm_bytes, pred, idx = encode_ima_adpcm_8k_chunk(chunk, pred, idx)
+        payloads.append(
+            encode_audio_downlink_payload(
+                adpcm_bytes,
+                emotion_id=emotion_id,
+                viseme_mouth_open=mouth,
+                audio_codec=AudioCodec.ADPCM_IMA_8K,
+            )
+        )
+    return payloads
+
+
 def decode_audio_downlink_payload(
     payload: bytes | bytearray | memoryview,
 ) -> AudioDownlinkFrame:
@@ -411,3 +520,75 @@ def verify_touch_2fa_hmac(
         if hmac.compare_digest(part1 + part1, incoming):
             return True
     return False
+
+
+def compute_hello_hmac(
+    shared_secret: bytes,
+    device_id: str,
+    nonce: str,
+    timestamp_ms: int = 0,
+) -> str:
+    """Compute 64-hex HMAC-SHA256 signature authenticating a PB HELLO_HANDSHAKE."""
+    msg = f"HELLO|{device_id}|{nonce}|{int(timestamp_ms)}".encode("utf-8")
+    return hmac.new(shared_secret, msg, hashlib.sha256).hexdigest()
+
+
+def verify_hello_hmac(
+    shared_secret: bytes,
+    device_id: str,
+    nonce: str,
+    signature_hex: str,
+    timestamp_ms: int = 0,
+) -> bool:
+    """Constant-time verification of PB HELLO_HANDSHAKE HMAC-SHA256 signature."""
+    if not shared_secret or not nonce or not signature_hex:
+        return False
+    sig = signature_hex.strip().lower()
+    if len(sig) != 64:
+        return False
+    try:
+        bytes.fromhex(sig)
+    except ValueError:
+        return False
+    expected = compute_hello_hmac(shared_secret, device_id, nonce, timestamp_ms)
+    return hmac.compare_digest(expected, sig)
+
+
+def compute_command_hmac(
+    shared_secret: bytes,
+    msg_type: str,
+    payload: dict[str, Any],
+    timestamp_ms: int,
+    nonce: str,
+) -> str:
+    """Compute 64-hex HMAC-SHA256 over canonical command payload, timestamp, and nonce."""
+    filtered = {
+        k: v
+        for k, v in payload.items()
+        if k not in ("hmac", "signatureHex", "commandSig")
+    }
+    canon = json.dumps(filtered, sort_keys=True, separators=(",", ":"))
+    msg = f"{msg_type}|{int(timestamp_ms)}|{nonce}|{canon}".encode("utf-8")
+    return hmac.new(shared_secret, msg, hashlib.sha256).hexdigest()
+
+
+def verify_command_hmac(
+    shared_secret: bytes,
+    msg_type: str,
+    payload: dict[str, Any],
+    timestamp_ms: int,
+    nonce: str,
+    signature_hex: str,
+) -> bool:
+    """Constant-time verification of per-command HMAC-SHA256 envelope."""
+    if not shared_secret or not nonce or not signature_hex:
+        return False
+    sig = signature_hex.strip().lower()
+    if len(sig) != 64:
+        return False
+    try:
+        bytes.fromhex(sig)
+    except ValueError:
+        return False
+    expected = compute_command_hmac(shared_secret, msg_type, payload, timestamp_ms, nonce)
+    return hmac.compare_digest(expected, sig)

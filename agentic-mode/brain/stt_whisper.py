@@ -78,6 +78,53 @@ def _preload_venv_cuda12_libs() -> None:
                         logger.debug("Optional preload %s skipped: %s", lib_path, exc)
 
 
+_BANDPASS_SOS: Any = None
+_BANDPASS_INIT_FAILED = False
+
+
+def apply_speech_bandpass(audio_f32: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    """Apply lightweight 85Hz-7500Hz Butterworth bandpass to cut fan/desk rumble and USB hiss."""
+    global _BANDPASS_SOS, _BANDPASS_INIT_FAILED
+    arr = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
+    if _BANDPASS_INIT_FAILED or len(arr) < 256 or float(np.std(arr)) <= 1e-4:
+        return arr
+    try:
+        if _BANDPASS_SOS is None:
+            from scipy.signal import butter
+
+            nyq = 0.5 * float(sample_rate)
+            _BANDPASS_SOS = butter(4, [85.0 / nyq, min(7500.0, nyq * 0.94) / nyq], btype="bandpass", output="sos")
+        from scipy.signal import sosfiltfilt
+
+        return np.asarray(sosfiltfilt(_BANDPASS_SOS, arr), dtype=np.float32)
+    except Exception:
+        _BANDPASS_INIT_FAILED = True
+        return arr
+
+
+def prepare_speech_audio(
+    audio_f32: np.ndarray,
+    *,
+    target_peak: float = 0.50,
+    max_gain: float = 6.0,
+) -> tuple[np.ndarray, float, float]:
+    """Bandpass-filter, center DC offset, and gently amplify soft speech without blowing up room noise."""
+    arr = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
+    if len(arr) == 0:
+        return arr, 0.0, 0.0
+    ac_rms = float(np.std(arr))
+    if ac_rms > 1e-4:
+        arr = arr - float(np.mean(arr))
+        if len(arr) >= 256:
+            arr = apply_speech_bandpass(arr)
+    raw_peak = float(np.max(np.abs(arr)))
+    raw_rms = float(np.sqrt(np.mean(arr * arr)))
+    if 0.008 <= raw_peak < target_peak and raw_rms >= 0.0022:
+        gain = min(max_gain, target_peak / max(raw_peak, 1e-6))
+        arr = np.clip(arr * gain, -0.98, 0.98).astype(np.float32)
+    return arr, raw_peak, raw_rms
+
+
 def pcm16_to_float32(pcm_bytes: bytes) -> np.ndarray:
     """Convert little-endian 16-bit signed PCM bytes to normalized float32 [-1, 1]."""
     if not pcm_bytes:
@@ -116,6 +163,10 @@ class WhisperSTT:
                 "before constructing WhisperSTT."
             ) from exc
         self._vad_model = load_silero_vad(onnx=True)
+        # Keep a dedicated Silero instance for offline clip checks so HTTP/batch calls
+        # never wipe the live streaming VAD hidden state via reset_states().
+        self._clip_vad_model: Any = load_silero_vad(onnx=True)
+        self._clip_vad_lock = threading.Lock()
         self._whisper_runtime: Any = None
         self._model = self._load_whisper_model(model_size, device)
 
@@ -199,9 +250,11 @@ class WhisperSTT:
         max_prob = 0.0
         speech_frames = 0
 
-        with self._vad_lock:
-            if hasattr(self._vad_model, "reset_states"):
-                self._vad_model.reset_states()
+        clip_model = getattr(self, "_clip_vad_model", None) or self._vad_model
+        clip_lock = getattr(self, "_clip_vad_lock", self._vad_lock)
+        with clip_lock:
+            if hasattr(clip_model, "reset_states"):
+                clip_model.reset_states()
             for start in range(0, len(audio_f32), VAD_WINDOW_SAMPLES):
                 win = audio_f32[start : start + VAD_WINDOW_SAMPLES]
                 if len(win) < VAD_WINDOW_SAMPLES:
@@ -209,29 +262,96 @@ class WhisperSTT:
                     padded[: len(win)] = win
                     win = padded
                 tensor = torch.from_numpy(np.ascontiguousarray(win, dtype=np.float32))
-                prob = float(self._vad_model(tensor, SAMPLE_RATE).item())
+                prob = float(clip_model(tensor, SAMPLE_RATE).item())
                 if prob > max_prob:
                     max_prob = prob
                 if prob >= self.vad_threshold:
                     speech_frames += 1
-            if hasattr(self._vad_model, "reset_states"):
-                self._vad_model.reset_states()
+            if hasattr(clip_model, "reset_states"):
+                clip_model.reset_states()
 
         return speech_frames >= 2, max_prob
 
-    def transcribe_audio(self, audio_f32: np.ndarray) -> str:
-        """Transcribe 16kHz float32 audio ONLY if Silero VAD detects real speech."""
+    @staticmethod
+    def _trim_audio_silence(audio_f32: np.ndarray, pad_samples: int = 1920) -> np.ndarray:
+        """Trim leading/trailing near-silence while keeping a ~120ms safety pad."""
+        if len(audio_f32) <= int(SAMPLE_RATE * 0.65):
+            return audio_f32
+        frame_len = max(1, SAMPLE_RATE // 50)
+        n_frames = len(audio_f32) // frame_len
+        if n_frames <= 4:
+            return audio_f32
+        frames = audio_f32[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
+        frame_peak = np.max(np.abs(frames), axis=1)
+        noise_floor = float(np.percentile(frame_rms, 10))
+        thresh = max(noise_floor * 2.2, 0.0012)
+        active = np.flatnonzero((frame_rms >= thresh) | (frame_peak >= max(thresh * 2.5, 0.0045)))
+        if active.size == 0:
+            return audio_f32
+        start_idx = max(0, int(active[0]) * frame_len - pad_samples)
+        end_idx = min(len(audio_f32), (int(active[-1]) + 1) * frame_len + pad_samples)
+        if end_idx - start_idx < int(SAMPLE_RATE * 0.25) or (end_idx - start_idx) >= int(len(audio_f32) * 0.90):
+            return audio_f32
+        return np.ascontiguousarray(audio_f32[start_idx:end_idx], dtype=np.float32)
+
+    def transcribe_audio(self, audio_f32: np.ndarray, *, skip_vad: bool = False) -> str:
+        """Transcribe 16kHz float32 audio (Silero VAD-gated unless caller already VAD-gated)."""
         if audio_f32 is None or len(audio_f32) < SAMPLE_RATE // 10:
             return ""
 
-        audio_f32 = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
-        speech_detected, max_prob = self.has_speech(audio_f32)
-        if not speech_detected:
-            logger.debug("Silero VAD suppressed silence/noise (max_prob=%.3f)", max_prob)
+        audio_f32 = self._trim_audio_silence(audio_f32)
+        norm_audio, raw_peak, raw_rms = prepare_speech_audio(audio_f32)
+        if raw_rms < 0.0020 or (raw_peak < 0.009 and raw_rms < 0.0030):
+            logger.debug("Suppressed low-energy ambient audio (rms=%.5f, peak=%.5f)", raw_rms, raw_peak)
             return ""
+        if not skip_vad:
+            speech_detected, max_prob = self.has_speech(norm_audio)
+            if not speech_detected:
+                logger.debug("Silero VAD suppressed silence/noise (max_prob=%.3f)", max_prob)
+                return ""
+
+        audio_f32 = norm_audio
+
+        def _collect_clean_text(segments: Any) -> str:
+            parts: list[str] = []
+            for seg in segments:
+                seg_text = str(getattr(seg, "text", "") or "").strip()
+                if not seg_text:
+                    continue
+                no_speech_prob = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+                avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+                comp_ratio = float(getattr(seg, "compression_ratio", 0.0) or 0.0)
+                if no_speech_prob > 0.60:
+                    continue
+                if avg_logprob < -0.95 and no_speech_prob > 0.28:
+                    continue
+                if comp_ratio > 2.4:
+                    continue
+                parts.append(seg_text)
+            return " ".join(parts).strip()
 
         with self._stt_lock:
-            transcribe_kwargs: dict[str, object] = {"beam_size": 2, "vad_filter": False}
+            lang_code = (self.language or "").strip().lower()
+            is_indic = lang_code.startswith(("te", "hi"))
+            transcribe_kwargs: dict[str, object] = {
+                "beam_size": 1,
+                "temperature": 0.0,
+                "without_timestamps": True,
+                "max_new_tokens": 192 if is_indic else 64,
+                "repetition_penalty": 1.15,
+                "no_repeat_ngram_size": 3,
+                "vad_filter": False,
+                "condition_on_previous_text": False,
+                "no_speech_threshold": 0.6,
+                "log_prob_threshold": -1.0,
+                "compression_ratio_threshold": 2.2,
+            }
+            hotwords = os.getenv("WHISPER_HOTWORDS", "").strip()
+            # Never pass English hotwords (e.g. "Hey Max") when decoding Telugu/Hindi:
+            # they bias large-v3-turbo toward Latin/English transliteration.
+            if hotwords and (not lang_code or lang_code.startswith("en")):
+                transcribe_kwargs["hotwords"] = hotwords
             if self.language:
                 transcribe_kwargs["language"] = self.language
             try:
@@ -239,8 +359,7 @@ class WhisperSTT:
                     audio_f32,
                     **transcribe_kwargs,  # type: ignore[arg-type]
                 )
-                text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
-                return text
+                return _collect_clean_text(segments)
             except Exception as exc:
                 # If CUDA fails mid-run, transparently degrade to CPU int8 once
                 if self.active_device == "cuda":
@@ -254,8 +373,45 @@ class WhisperSTT:
                         audio_f32,
                         **transcribe_kwargs,  # type: ignore[arg-type]
                     )
-                    return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+                    return _collect_clean_text(segments)
                 raise
+
+    def transcribe_indic_cloud(self, audio_f32: np.ndarray, *, timeout_sec: float = 4.0) -> str:
+        """Transcribe VAD-gated Telugu/Hindi speech via Google Web Speech (speech_recognition).
+
+        Returns "" on unsupported language, LOBO_INDIC_CLOUD_STT=0, empty audio, or network failure
+        so callers can fall back seamlessly to local Whisper.
+        """
+        lang_code = (self.language or "").strip().lower()
+        if lang_code.startswith("te"):
+            locale = "te-IN"
+        elif lang_code.startswith("hi"):
+            locale = "hi-IN"
+        else:
+            return ""
+        if os.getenv("LOBO_INDIC_CLOUD_STT", "1").strip().lower() in ("0", "false", "no"):
+            return ""
+        arr = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
+        if len(arr) < SAMPLE_RATE // 10:
+            return ""
+        try:
+            import speech_recognition as sr  # type: ignore
+
+            arr = self._trim_audio_silence(arr)
+            norm_audio, raw_peak, raw_rms = prepare_speech_audio(arr)
+            if raw_rms < 0.0020 or (raw_peak < 0.009 and raw_rms < 0.0030):
+                return ""
+            pcm16 = np.clip(norm_audio * 32767.0, -32768.0, 32767.0).astype("<i2").tobytes()
+            rec = sr.Recognizer()
+            rec.operation_timeout = max(1.5, float(timeout_sec))
+            ad = sr.AudioData(pcm16, SAMPLE_RATE, 2)
+            out = str(rec.recognize_google(ad, language=locale) or "").strip()
+            if out:
+                logger.info("Indic cloud STT (%s) decoded %d chars", locale, len(out))
+            return out
+        except Exception as exc:
+            logger.debug("Indic cloud STT (%s) unavailable (%s); using local Whisper", locale, exc)
+            return ""
 
     def transcribe_pcm16(self, pcm_bytes: bytes) -> str:
         """Convert 16kHz mono PCM16 bytes and transcribe if Silero VAD detects speech."""

@@ -112,6 +112,7 @@ private:
 
     uint8_t clockMode_{0}; // 0 = Minimalist Digital, 1 = Swiss Analog Watch
     WeatherCache weather_{};
+    bool hasRemoteWeather_{false};
     uint32_t epochOffsetSec_{0};
     int32_t tzOffsetSec_{0};
     char dateLabel_[20]{"SUN 15 NOV 2026"};
@@ -151,6 +152,7 @@ public:
 
     [[nodiscard]] PomodoroPhase getPhase() const noexcept { return phase_; }
     [[nodiscard]] uint16_t getRemainingSeconds() const noexcept { return remainingSeconds_; }
+    [[nodiscard]] uint16_t getTotalPhaseSeconds() const noexcept { return totalPhaseSeconds_; }
     [[nodiscard]] bool isRunning() const noexcept { return isRunning_; }
     [[nodiscard]] uint32_t getTotalFocusMinutes() const noexcept { return stats_.totalFocusMinutesToday; }
 

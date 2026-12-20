@@ -106,6 +106,33 @@ DISABLED_TOOLSETS = [
     "spotify",
 ]
 
+FULL_DESKTOP_TOOLSETS: tuple[str, ...] = (
+    "terminal",
+    "file",
+    "browser",
+    "computer_use",
+    "vision",
+    "web",
+    "code_execution",
+    "skills",
+    "memory",
+    "todo",
+    "session_search",
+    "cronjob",
+    "delegation",
+    "clarify",
+    "lobo",
+)
+FULL_DESKTOP_DISABLED_TOOLSETS: tuple[str, ...] = (
+    "kanban",
+    "discord",
+    "discord_admin",
+    "video_gen",
+    "image_gen",
+    "spotify",
+    "a2a",
+)
+
 LANGUAGE_NAMES = {
     "en-us": "American English",
     "en-gb": "British English",
@@ -173,6 +200,36 @@ def classify_api_error(raw_error: str | Exception) -> Optional[tuple[str, str]]:
 
     if "no api key configured" in low:
         return raw_str, "Check API key settings."
+
+    # Only inspect plain strings for HTTP/quota signatures when they look like real API/runtime errors,
+    # never rewriting normal replies containing e.g. "401k", "$429", "5000", or "recharge your phone".
+    if not isinstance(raw_error, Exception) and status_code is None:
+        if not any(
+            m in low
+            for m in (
+                "error code:",
+                '"error":',
+                "'error':",
+                "http error",
+                "http 4",
+                "http 5",
+                "status_code",
+                "traceback",
+                "api error",
+                "rate_limit_exceeded",
+                "insufficient_quota",
+                "resource_exhausted",
+                "invalid_api_key",
+                "apiconnectionerror",
+                "apitimeouterror",
+                "service unavailable",
+                "authentication failed",
+                "missing authentication",
+                "no resource package",
+                "temporarily overloaded",
+            )
+        ):
+            return None
 
     if status_code == 429 or any(
         tok in low
@@ -270,8 +327,8 @@ def build_lightweight_system_prompt(language: str = "en-us") -> str:
     norm_lang = normalize_kokoro_language(language)
     lang_name = LANGUAGE_NAMES.get(norm_lang, "American English")
     base = (
-        "You are LOBO, a friendly desktop robot. "
-        "Reply in 1 to 2 short plain spoken sentences with no markdown, symbols, or code."
+        "You are Max, an autonomous desktop agent with OS, UI, mouse, keyboard, vision, and browser control. "
+        "Never say you are text-only. Reply in 1-2 short spoken sentences, no markdown."
     )
     if not norm_lang.startswith("en"):
         return f"{base} Respond strictly in {lang_name}."
@@ -450,7 +507,11 @@ _AGENT_ACTION_PATTERN = re.compile(
     r"whatsapp|telegram|slack|email|mail|reply|send|notify|ping|"
     r"tell\s+(?!me\b)\S+|(?:text|message)\s+\S+|"
     r"volume|brightness|mute|unmute|lock|timer|alarm|habit|note|clipboard|downloads|desktop|documents|organize|sort|clean\s*up|"
-    r"check\s+(?:(?:my|the)\s+)?(?:files?|folder|dir|directory|disk|ports?|process(?:es)?|inbox|mail|email|tabs?|screenshot|screen|notifications?|messages?|battery|cpu|ram|memory|wifi|network|downloads)|"
+    r"turn\s+(?:on|off)|switch\s+(?:on|off)|toggle|enable|disable|connect|disconnect|"
+    r"hotspot|tether(?:ing)?|wi-?fi|bluetooth|airplane|dark\s+mode|night\s+light|settings?|"
+    r"accept|reject|invitations?|invites?|requests?|linkedin|youtube|gemini|"
+    r"restart|reboot|shut\s*down|shutdown|sleep|hibernate|click|scroll|type|press|submit|fill|log\s*in|sign\s+in|"
+    r"check\s+(?:(?:my|the)\s+)?(?:files?|folder|dir|directory|disk|ports?|process(?:es)?|inbox|mail|email|tabs?|screenshot|screen|notifications?|messages?|battery|cpu|ram|memory|wifi|wi-fi|hotspot|bluetooth|network|downloads)|"
     r"open\s+(?:file|folder|terminal|app|\S+)"
     r")\b",
     re.IGNORECASE,
@@ -477,7 +538,8 @@ def classify_prompt_route(prompt: str, language: str = "en-us") -> Literal["loca
 
     if _PURE_CONCEPTUAL_QA.match(raw) and not re.search(
         r"\b(?:files?|folder|directory|terminal|command|disk|ports?|process(?:es)?|inbox|mail|email|tabs?|chrome|browser|"
-        r"screenshot|rename|close|whatsapp|reply|organize|timer|volume|brightness|script\s+for\s+me|run\s+|execute\s+|edit\s+|delete\s+)\b",
+        r"screenshot|rename|close|whatsapp|reply|organize|timer|volume|brightness|hotspot|wi-?fi|bluetooth|settings?|"
+        r"script\s+for\s+me|run\s+|execute\s+|edit\s+|delete\s+|turn\s+(?:on|off)|toggle|enable|disable|accept)\b",
         low,
     ):
         return "chat"
@@ -650,7 +712,7 @@ def _terminal_approval_callback(command: str, _description: str, **_: Any) -> st
     """Secondary terminal approval guard: never read stdin and verify ConsentGate."""
     with _HOOK_LOCK:
         for idx, approved_cmd in enumerate(_APPROVED_TERMINAL_CMDS):
-            if approved_cmd == command or approved_cmd in command:
+            if approved_cmd == command:
                 _APPROVED_TERMINAL_CMDS.pop(idx)
                 return "once"
     gate = _ACTIVE_CONSENT_GATE
@@ -750,10 +812,16 @@ class HermesBrainAgent:
         consent_gate: ConsentGate,
         *,
         on_state_change: Optional[Callable[[str, str], None]] = None,
+        full_desktop: Optional[bool] = None,
     ) -> None:
         self.config = config
         self.consent_gate = consent_gate
         self.on_state_change = on_state_change
+        if full_desktop is None:
+            self.full_desktop = os.getenv("LOBO_FULL_DESKTOP_TOOLS", "0").strip().lower() in {"1", "true", "yes"}
+        else:
+            self.full_desktop = bool(full_desktop)
+        self._desktop_harness: Any = None
         self._run_lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
         self._chat_history: list[dict[str, str]] = []
@@ -776,13 +844,78 @@ class HermesBrainAgent:
         self.last_executed_tools: list[dict[str, Any]] = []
         self.last_usage: dict[str, Any] = {}
 
-        _ensure_blank_slate_hermes_home(config.hermes_home_dir)
+        if self.full_desktop:
+            config.hermes_home_dir.mkdir(parents=True, exist_ok=True)
+            os.environ["HERMES_HOME"] = str(config.hermes_home_dir)
+            self._register_full_desktop_runtime()
+        else:
+            _ensure_blank_slate_hermes_home(config.hermes_home_dir)
         _install_consent_hook(consent_gate, on_state_change)
         self._desktop_tool_defs = register_desktop_tools()
         self.desktop_tool_names = sorted(
             t["function"]["name"] for t in self._desktop_tool_defs if "function" in t
         )
         self._init_agent()
+
+    @staticmethod
+    def _ensure_pc_voice_brain_on_path() -> None:
+        pvb_dir = Path(__file__).resolve().parents[2] / "services" / "pc-voice-brain"
+        if pvb_dir.is_dir():
+            pvb_str = str(pvb_dir)
+            if pvb_str not in sys.path:
+                sys.path.insert(0, pvb_str)
+
+    def _register_full_desktop_runtime(self) -> None:
+        self._ensure_pc_voice_brain_on_path()
+        try:
+            from hermes_desktop_harness import ensure_lobo_hermes_tools_registered
+
+            ensure_lobo_hermes_tools_registered()
+        except Exception as exc:
+            logger.debug("Could not register full Hermes desktop runtime tools: %s", exc)
+
+    def _ensure_desktop_harness(self) -> Any:
+        self._ensure_pc_voice_brain_on_path()
+        from hermes_desktop_harness import HermesDesktopHarness, HermesTurnBridgeContext
+
+        if self._desktop_harness is None:
+            self._desktop_harness = HermesDesktopHarness(
+                context=HermesTurnBridgeContext(consent_gate=self.consent_gate)
+            )
+        else:
+            self._desktop_harness.context.consent_gate = self.consent_gate
+        return self._desktop_harness
+
+    def run_desktop_task(
+        self,
+        prompt: str,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        reset_history: bool = False,
+        ai_config: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Opt-in delegation to the full HermesDesktopHarness (browser, CUA, vision, lobo tools)."""
+        harness = self._ensure_desktop_harness()
+        explicit_eps: Optional[list[dict[str, str]]] = None
+        if (self.provider == "ollama" or self.api_key) and self.base_url and self.model:
+            explicit_eps = [
+                {
+                    "provider": self.provider,
+                    "base_url": self.base_url.rstrip("/"),
+                    "api_key": self.api_key or "ollama",
+                    "model": self.model,
+                }
+            ]
+        run_res = harness.run_task(
+            prompt,
+            cancel_event=cancel_event,
+            endpoints=explicit_eps,
+            reset_history=reset_history,
+            ai_config=ai_config,
+        )
+        self.last_executed_tools = list(run_res.executed_tools)
+        self.last_tool_profile = "desktop_full"
+        return run_res.to_dict()
 
     def _build_direct_openai_client(self, effective_key: str, effective_url: str) -> Any:
         from openai import OpenAI
@@ -876,21 +1009,24 @@ class HermesBrainAgent:
         elif prov == "openrouter":
             reasoning_cfg = {"effort": "none"}
 
+        active_toolsets = list(FULL_DESKTOP_TOOLSETS) if self.full_desktop else list(ALLOWED_TOOLSETS)
+        disabled_toolsets = list(FULL_DESKTOP_DISABLED_TOOLSETS) if self.full_desktop else list(DISABLED_TOOLSETS)
+
         self._agent = AIAgent(
             provider=hermes_provider,
             model=self.model,
             api_key=effective_key,
             base_url=effective_url,
-            enabled_toolsets=list(ALLOWED_TOOLSETS),
-            disabled_toolsets=list(DISABLED_TOOLSETS),
+            enabled_toolsets=active_toolsets,
+            disabled_toolsets=disabled_toolsets,
             quiet_mode=True,
             tool_progress_mode="off",
             save_trajectories=False,
-            skip_context_files=True,
+            skip_context_files=not self.full_desktop,
             load_soul_identity=False,
-            skip_memory=True,
-            max_iterations=TIER3_MAX_ITERATIONS,
-            max_tokens=512,
+            skip_memory=not self.full_desktop,
+            max_iterations=24 if self.full_desktop else TIER3_MAX_ITERATIONS,
+            max_tokens=None if self.full_desktop else 512,
             reasoning_config=reasoning_cfg,
             ephemeral_system_prompt=system_prompt,
             request_overrides=req_overrides if req_overrides else None,
@@ -909,10 +1045,10 @@ class HermesBrainAgent:
             from tools import schemas as _hermes_schemas
 
             full_core_defs = _hermes_schemas.get_tool_definitions(
-                enabled_toolsets=list(ALLOWED_TOOLSETS),
-                disabled_toolsets=list(DISABLED_TOOLSETS),
+                enabled_toolsets=active_toolsets,
+                disabled_toolsets=disabled_toolsets,
                 quiet_mode=True,
-                skip_tool_search_assembly=True,
+                skip_tool_search_assembly=not self.full_desktop,
             ) or []
         except Exception:
             full_core_defs = list(getattr(self._agent, "tools", []) or [])
@@ -937,6 +1073,11 @@ class HermesBrainAgent:
 
     def _configure_tools_for_prompt(self, prompt: str) -> tuple[str, list[str]]:
         """Attach ONLY the minimal tool subset and lean prompt required for this Tier-3 turn."""
+        if self.full_desktop and self._agent is not None:
+            names = sorted(getattr(self._agent, "valid_tool_names", []))
+            self.last_tool_profile = "desktop_full"
+            return "desktop_full", names
+
         profile, wanted_names = select_tier3_tool_subset(prompt)
         selected_defs = [
             self._tool_defs_by_name[n] for n in wanted_names if n in self._tool_defs_by_name
@@ -1265,6 +1406,19 @@ class HermesBrainAgent:
 
             if route == "chat":
                 return self._run_lightweight_chat(effective_prompt)
+
+            if self.full_desktop and (
+                self._agent is None or "run_conversation" not in getattr(self._agent, "__dict__", {})
+            ):
+                desk_res = self.run_desktop_task(effective_prompt)
+                reply_text = str(desk_res.get("spoken_reply") or desk_res.get("final_response") or "").strip()
+                err_text = str(desk_res.get("error") or "").strip()
+                if not desk_res.get("ok") and err_text:
+                    classified = classify_api_error(err_text)
+                    if classified:
+                        raise HermesAPIError(classified[0], spoken_alert=classified[1])
+                self._append_chat_pair(raw_prompt, reply_text)
+                return reply_text
 
             return self._run_agentic_hermes(effective_prompt)
 

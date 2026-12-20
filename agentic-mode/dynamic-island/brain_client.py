@@ -81,6 +81,9 @@ class AsyncBrainConnector:
         on_error: Optional[Callable[[str], None]] = None,
         on_island_config: Optional[Callable[[dict[str, Any]], None]] = None,
         on_island_test: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_passkey_challenge: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_passkey_status: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_passkey_resolved: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         self.ws_url = resolve_brain_ws_url(ws_url)
         self.media_interval_sec = max(0.2, float(media_interval_sec))
@@ -95,6 +98,9 @@ class AsyncBrainConnector:
         self.on_error = on_error
         self.on_island_config = on_island_config
         self.on_island_test = on_island_test
+        self.on_passkey_challenge = on_passkey_challenge
+        self.on_passkey_status = on_passkey_status
+        self.on_passkey_resolved = on_passkey_resolved
 
         self._voice_lock = threading.Lock()
         self._last_voice_trigger_ts = 0.0
@@ -192,6 +198,14 @@ class AsyncBrainConnector:
                 "source": "dynamic_island_ui",
             }
         )
+
+    def send_passkey_submit(self, passkey: str) -> bool:
+        """Submit desktop session passkey to BrainBus."""
+        return self.send_json({"type": "passkey_submit", "passkey": str(passkey or "")})
+
+    def send_passkey_cancel(self) -> bool:
+        """Cancel pending desktop session passkey prompt."""
+        return self.send_json({"type": "passkey_cancel"})
 
     def send_notification_event(self, app: str, title: str, body: str) -> bool:
         """Forward captured Windows toast notification metadata to BrainBus."""
@@ -293,11 +307,17 @@ class AsyncBrainConnector:
             asyncio.create_task(self._stop_event.wait()),
         ]
         try:
-            _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    logger.debug("LOBO BrainBus session ended (%s): %s", type(exc).__name__, exc)
         finally:
             for task in tasks:
                 if not task.done():
@@ -344,6 +364,15 @@ class AsyncBrainConnector:
         elif mtype == "island_test":
             if self.on_island_test is not None:
                 self.on_island_test(msg)
+        elif mtype == "passkey_challenge":
+            if self.on_passkey_challenge is not None:
+                self.on_passkey_challenge(msg)
+        elif mtype == "passkey_status":
+            if self.on_passkey_status is not None:
+                self.on_passkey_status(msg)
+        elif mtype == "passkey_resolved":
+            if self.on_passkey_resolved is not None:
+                self.on_passkey_resolved(msg)
 
     async def _send_loop(self, ws: Any) -> None:
         assert self._outbound_queue is not None
@@ -371,6 +400,9 @@ if HAS_PYQT6:
         error_received = pyqtSignal(str)
         island_config_received = pyqtSignal(dict)
         island_test_received = pyqtSignal(dict)
+        passkey_challenge_received = pyqtSignal(dict)
+        passkey_status_received = pyqtSignal(dict)
+        passkey_resolved_received = pyqtSignal(dict)
 
         def __init__(self, ws_url: Optional[str] = None, parent: Any = None) -> None:
             super().__init__(parent)
@@ -387,6 +419,9 @@ if HAS_PYQT6:
                 on_error=self.error_received.emit,
                 on_island_config=self.island_config_received.emit,
                 on_island_test=self.island_test_received.emit,
+                on_passkey_challenge=self.passkey_challenge_received.emit,
+                on_passkey_status=self.passkey_status_received.emit,
+                on_passkey_resolved=self.passkey_resolved_received.emit,
             )
 
         @property
@@ -419,6 +454,12 @@ if HAS_PYQT6:
 
         def send_2fa_decision(self, challenge_id: str, decision: str) -> bool:
             return self._connector.send_2fa_decision(challenge_id, decision)
+
+        def send_passkey_submit(self, passkey: str) -> bool:
+            return self._connector.send_passkey_submit(passkey)
+
+        def send_passkey_cancel(self) -> bool:
+            return self._connector.send_passkey_cancel()
 
         def send_notification_event(self, app: str, title: str, body: str) -> bool:
             return self._connector.send_notification_event(app, title, body)

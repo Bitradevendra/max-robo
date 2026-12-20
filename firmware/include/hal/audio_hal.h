@@ -266,6 +266,8 @@ private:
     std::atomic<uint32_t> silentFrameStreak_{0};
     std::atomic<bool>     prevHadAudio_{false};
     std::atomic<bool>     ampShutdownActive_{false};
+    std::atomic<bool>     downlinkPrimed_{false};
+    uint32_t              downlinkFirstSampleMs_{0};
 
 #ifdef ESP32
     QueueHandle_t     soundQueue_{nullptr};

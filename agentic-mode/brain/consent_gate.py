@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import re
@@ -22,9 +23,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Awaitable, Callable, Optional
 
+from .auth_rbac import redact_secrets, role_allows
 from .pb_protocol import (
     APPROVED_TOUCH_DECISIONS,
     DENIED_TOUCH_DECISIONS,
@@ -95,8 +98,6 @@ _TIER1_READONLY_CMDS = frozenset(
         "lscpu",
         "lsusb",
         "lsblk",
-        "env",
-        "printenv",
     }
 )
 
@@ -185,6 +186,8 @@ _TIER3_DANGEROUS_CMDS = frozenset(
         "cmd",
         "eval",
         "exec",
+        "env",
+        "printenv",
     }
 )
 
@@ -338,16 +341,30 @@ def _classify_shell_command(command: str) -> tuple[RiskTier, str]:
             return RiskTier.TIER_3_2FA_REQUIRED, f"Shell {exe}: {cmd[:48]}"
 
         if exe == "find":
-            if any(flag in rest for flag in ("-delete", "-exec", "-execdir", "-ok", "-okdir")):
+            if any(
+                flag in rest
+                for flag in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
+            ):
                 return RiskTier.TIER_3_2FA_REQUIRED, f"Destructive find: {cmd[:48]}"
             continue
 
         if exe == "sed":
-            if any(arg == "-i" or arg.startswith("-i") for arg in rest):
-                return RiskTier.TIER_3_2FA_REQUIRED, f"In-place sed edit: {cmd[:48]}"
+            if any(
+                arg == "-i" or arg.startswith("-i") or arg == "--in-place" or arg.startswith("--in-place=")
+                or re.search(r"(?:^|[;/\s])e\s*$", arg)
+                for arg in rest
+            ):
+                return RiskTier.TIER_3_2FA_REQUIRED, f"In-place/exec sed edit: {cmd[:48]}"
+            continue
+
+        if exe == "rg":
+            if any(arg == "--pre" or arg.startswith("--pre=") or arg == "--pre-glob" or arg.startswith("--pre-glob=") for arg in rest):
+                return RiskTier.TIER_3_2FA_REQUIRED, f"ripgrep preprocessor exec: {cmd[:48]}"
             continue
 
         if exe == "git":
+            if any(arg == "--output" or arg.startswith("--output=") for arg in rest):
+                return RiskTier.TIER_3_2FA_REQUIRED, f"Git file output: {cmd[:48]}"
             sub = rest[0].lower() if rest else ""
             if sub in _TIER1_GIT_SUBCMDS:
                 continue
@@ -368,6 +385,152 @@ def _classify_shell_command(command: str) -> tuple[RiskTier, str]:
 
     label = f"Safe info: {cmd[:44]}" if highest == RiskTier.TIER_1_SAFE else f"Workflow: {cmd[:44]}"
     return highest, label
+
+
+_SAFE_PY_MODULES = frozenset(
+    {
+        "math",
+        "cmath",
+        "statistics",
+        "decimal",
+        "fractions",
+        "numbers",
+        "datetime",
+        "time",
+        "calendar",
+        "re",
+        "json",
+        "csv",
+        "collections",
+        "itertools",
+        "functools",
+        "operator",
+        "string",
+        "textwrap",
+        "random",
+        "hashlib",
+        "base64",
+        "uuid",
+        "unicodedata",
+        "difflib",
+        "bisect",
+        "heapq",
+        "copy",
+        "dataclasses",
+        "typing",
+        "enum",
+        "array",
+        "struct",
+        "zlib",
+        "gzip",
+        "bz2",
+        "lzma",
+        "html",
+        "ipaddress",
+        "pprint",
+        "urllib.parse",
+    }
+)
+
+_BLOCKED_PY_CALL_NAMES = frozenset(
+    {
+        "open",
+        "FileIO",
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "input",
+        "breakpoint",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+        "dir",
+        "memoryview",
+        "type",
+    }
+)
+
+_BLOCKED_PY_ATTR_NAMES = frozenset(
+    {
+        "open",
+        "write",
+        "writelines",
+        "write_text",
+        "write_bytes",
+        "truncate",
+        "unlink",
+        "remove",
+        "rmdir",
+        "mkdir",
+        "makedirs",
+        "touch",
+        "rename",
+        "replace",
+        "rmtree",
+        "chmod",
+        "chown",
+        "symlink_to",
+        "hardlink_to",
+        "system",
+        "popen",
+        "kill",
+        "terminate",
+        "execv",
+        "execl",
+        "spawn",
+    }
+)
+
+
+def _classify_execute_code(code: str) -> tuple[RiskTier, str]:
+    """Fail-closed AST classifier for Python ``execute_code``.
+
+    Pure math/data/read-only inspection scripts using whitelisted stdlib modules
+    run at TIER_2_WORKFLOW; any mutation, I/O write, subprocess, network, unknown
+    import, dunder access, or syntax error requires TIER_3_2FA_REQUIRED.
+    """
+    import ast
+
+    raw = str(code or "").strip()
+    if not raw or len(raw) > 20_000:
+        return RiskTier.TIER_3_2FA_REQUIRED, "execute_code: empty/oversized"
+    try:
+        tree = ast.parse(raw)
+    except SyntaxError:
+        return RiskTier.TIER_3_2FA_REQUIRED, "execute_code: unparsed Python"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = str(alias.name or "").strip()
+                root = mod.split(".")[0]
+                if mod not in _SAFE_PY_MODULES and root not in _SAFE_PY_MODULES:
+                    return RiskTier.TIER_3_2FA_REQUIRED, f"execute_code import ({mod[:28]})"
+        elif isinstance(node, ast.ImportFrom):
+            mod = str(node.module or "").strip()
+            if node.level or not mod:
+                return RiskTier.TIER_3_2FA_REQUIRED, "execute_code relative import"
+            root = mod.split(".")[0]
+            if mod not in _SAFE_PY_MODULES and root not in _SAFE_PY_MODULES:
+                return RiskTier.TIER_3_2FA_REQUIRED, f"execute_code import ({mod[:28]})"
+        elif isinstance(node, ast.Attribute):
+            attr = str(node.attr or "")
+            if attr.startswith("_") or attr in _BLOCKED_PY_ATTR_NAMES:
+                return RiskTier.TIER_3_2FA_REQUIRED, f"execute_code attr ({attr[:28]})"
+        elif isinstance(node, ast.Name):
+            if str(node.id or "").startswith("__"):
+                return RiskTier.TIER_3_2FA_REQUIRED, f"execute_code dunder ({node.id[:28]})"
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _BLOCKED_PY_CALL_NAMES:
+                return RiskTier.TIER_3_2FA_REQUIRED, f"execute_code call ({node.func.id})"
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _BLOCKED_PY_ATTR_NAMES:
+                return RiskTier.TIER_3_2FA_REQUIRED, f"execute_code method ({node.func.attr})"
+
+    return RiskTier.TIER_2_WORKFLOW, "Safe Python computation/inspection"
 
 
 def classify_tool_call(
@@ -396,6 +559,9 @@ def classify_tool_call(
     if name == "terminal":
         command = str(args.get("command") or "")
         return _classify_shell_command(command)
+
+    if name == "execute_code":
+        return _classify_execute_code(str(args.get("code") or ""))
 
     if name == "chrome_control":
         action = str(args.get("action") or "").strip().lower()
@@ -427,12 +593,114 @@ def classify_tool_call(
     if name in _TIER3_EXPLICIT_ACTIONS:
         return RiskTier.TIER_3_2FA_REQUIRED, f"{name}"[:60]
 
+    if name == "computer_use":
+        act = str(args.get("action") or args.get("description") or "").strip().lower()
+        if any(k in act for k in ("screenshot", "observe", "inspect", "list_windows", "cursor")):
+            return RiskTier.TIER_1_SAFE, f"Inspect screen: {act[:36]}"
+        return RiskTier.TIER_2_WORKFLOW, f"Desktop UI: {(act or 'interact')[:42]}"
+
     if name == "automation":
         title = str(args.get("title") or args.get("name") or "Automation Task")
         return RiskTier.TIER_3_2FA_REQUIRED, title[:60]
 
-    # Fail-closed default for any unknown action
+# Fail-closed default for any unknown action
     return RiskTier.TIER_3_2FA_REQUIRED, f"Approve {name}"[:60]
+
+
+# Phase-2 strict five-action policy (+ hardware-signed shutdown/delete)
+PHASE2_ALLOWED_ACTIONS = frozenset(
+    {"open_app", "timer", "reminder", "music", "lock_screen"}
+)
+PHASE2_HARDWARE_2FA_ACTIONS = frozenset({"shutdown", "delete"})
+
+
+def _map_to_phase2_action(tool_name: str, args: dict[str, Any] | None = None) -> Optional[str]:
+    """Map a tool invocation onto the canonical Phase-2 policy action name, if any."""
+    args = args or {}
+    name = (tool_name or "").strip().lower()
+    if name in {"open_app", "launch_app", "desktop_app"}:
+        act = str(args.get("action") or "launch").strip().lower()
+        return "open_app" if act in {"launch", "focus", ""} else None
+    if name in {"timer", "set_timer", "start_timer", "cancel_timer"}:
+        return "timer"
+    if name in {"reminder", "set_reminder", "add_reminder", "list_reminders"}:
+        return "reminder"
+    if name in {
+        "music",
+        "media_play_pause",
+        "media_next",
+        "media_prev",
+        "media_control",
+        "set_volume",
+        "toggle_system_mute",
+    }:
+        return "music"
+    if name in {"lock_screen", "os_lock_workstation"}:
+        return "lock_screen"
+    if name in {"shutdown", "system_shutdown", "system_reboot", "reboot"}:
+        return "shutdown"
+    if name in {
+        "delete",
+        "delete_file",
+        "file_delete",
+        "empty_trash",
+        "delete_temp_files",
+        "script_delete",
+    }:
+        return "delete"
+    if name == "terminal":
+        cmd = str(args.get("command") or "").strip().lower()
+        first = cmd.split()[0] if cmd else ""
+        if first in {"shutdown", "reboot", "poweroff", "halt"}:
+            return "shutdown"
+        if first in {"rm", "del", "erase", "unlink", "rmdir", "remove-item"}:
+            return "delete"
+    return None
+
+
+def is_phase2_strict_mode(actor_role: str = "owner", strict_policy: bool | None = None) -> bool:
+    """Return True when the Phase-2 strict five-action policy should be enforced."""
+    if strict_policy is not None:
+        return bool(strict_policy)
+    env_flag = os.getenv("LOBO_STRICT_PHASE2_POLICY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if env_flag:
+        return True
+    role = (actor_role or "owner").strip().lower()
+    return role in {"user", "guest"}
+
+
+def evaluate_phase2_policy(
+    tool_name: str,
+    args: dict[str, Any] | None = None,
+    *,
+    actor_role: str = "owner",
+    strict_policy: bool | None = None,
+) -> tuple[bool, bool, str]:
+    """Evaluate Phase-2 strict policy.
+
+    Returns (allowed, requires_hw_2fa, reason).
+    When strict mode is inactive (owner/admin without LOBO_STRICT_PHASE2_POLICY=1),
+    full existing capabilities remain enabled.
+    """
+    if not is_phase2_strict_mode(actor_role=actor_role, strict_policy=strict_policy):
+        return True, False, ""
+    canonical = _map_to_phase2_action(tool_name, args)
+    if canonical in PHASE2_ALLOWED_ACTIONS:
+        return True, False, f"phase2_allowed:{canonical}"
+    if canonical in PHASE2_HARDWARE_2FA_ACTIONS:
+        return True, True, f"phase2_hw_2fa_required:{canonical}"
+    return (
+        False,
+        False,
+        f"BLOCKED by Phase-2 strict policy: '{tool_name}' is outside the allowed "
+        "five-action set (open_app, timer, reminder, music, lock_screen) and "
+        "hardware-signed shutdown/delete.",
+    )
 
 
 @dataclass
@@ -471,12 +739,18 @@ class ConsentGate:
         emit_challenge: Optional[Callable[[dict[str, Any]], Any]] = None,
         emit_notice: Optional[Callable[[dict[str, Any]], Any]] = None,
         allow_missing_shared_secret: bool | None = None,
+        audit_log_path: Path | str | None = None,
+        on_audit_entry: Optional[Callable[[dict[str, Any]], Any]] = None,
     ) -> None:
         self.timeout_ms = timeout_ms
         self._shared_secret = shared_secret
         self._loop = loop
         self._emit_challenge = emit_challenge
         self._emit_notice = emit_notice
+        self._on_audit_entry = on_audit_entry
+        env_audit_path = os.getenv("LOBO_AUDIT_LOG_PATH", "").strip()
+        resolved_audit = audit_log_path if audit_log_path is not None else (env_audit_path or None)
+        self.audit_log_path: Optional[Path] = Path(resolved_audit) if resolved_audit else None
         self._allow_missing_shared_secret = (
             bool(allow_missing_shared_secret)
             if allow_missing_shared_secret is not None
@@ -484,7 +758,7 @@ class ConsentGate:
         )
         if self._shared_secret is None and not self._allow_missing_shared_secret:
             logger.warning(
-                "ConsentGate initialized without shared_secret (PETBOT_DEVICE_SHARED_SECRET_HEX); "
+                "ConsentGate initialized without shared_secret (DEVICE_SHARED_SECRET_HEX); "
                 "hardware 2FA HMAC responses will be rejected unless PETBOT_ALLOW_UNVERIFIED_2FA=1 is set."
             )
 
@@ -494,6 +768,10 @@ class ConsentGate:
         self._audit_log: list[dict[str, Any]] = []
         self._plan_scopes: dict[str, dict[str, Any]] = {}
 
+    @property
+    def shared_secret(self) -> Optional[bytes]:
+        return self._shared_secret
+
     def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
@@ -502,20 +780,52 @@ class ConsentGate:
         *,
         emit_challenge: Optional[Callable[[dict[str, Any]], Any]] = None,
         emit_notice: Optional[Callable[[dict[str, Any]], Any]] = None,
+        on_audit_entry: Optional[Callable[[dict[str, Any]], Any]] = None,
     ) -> None:
         if emit_challenge is not None:
             self._emit_challenge = emit_challenge
         if emit_notice is not None:
             self._emit_notice = emit_notice
+        if on_audit_entry is not None:
+            self._on_audit_entry = on_audit_entry
 
-    def _record_audit(self, entry: dict[str, Any]) -> None:
-        entry = {**entry, "timestamp": time.time()}
+    def _record_audit(
+        self,
+        entry: dict[str, Any],
+        *,
+        actor_user: str = "system",
+        actor_role: str = "system",
+    ) -> None:
+        raw_entry = {
+            **entry,
+            "actorUser": str(entry.get("actorUser") or actor_user or "system"),
+            "actorRole": str(entry.get("actorRole") or actor_role or "system"),
+            "timestamp": time.time(),
+            "action": str(entry.get("action") or entry.get("tool") or entry.get("title") or ""),
+            "outcome": str(entry.get("outcome") or entry.get("decision") or ""),
+        }
+        redacted_entry = redact_secrets(raw_entry)
         with self._lock:
-            self._audit_log.append(entry)
+            self._audit_log.append(redacted_entry)
             if len(self._audit_log) > 500:
                 self._audit_log = self._audit_log[-500:]
+            if self.audit_log_path is not None:
+                try:
+                    self.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(self.audit_log_path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(redacted_entry, separators=(",", ":")) + "\n")
+                except OSError as exc:
+                    logger.warning("Failed persisting audit JSONL entry: %s", exc)
+        cb = self._on_audit_entry
+        if cb is not None:
+            try:
+                self._dispatch_cb(cb, dict(redacted_entry))
+            except Exception as exc:
+                logger.debug("Audit callback dispatch skipped: %s", exc)
 
-    def get_audit_log(self) -> list[dict[str, Any]]:
+    def get_audit_log(self, *, actor_role: str | None = None) -> list[dict[str, Any]]:
+        if actor_role is not None and not role_allows(actor_role, "admin"):
+            raise PermissionError("Admin or owner role required to read audit log")
         with self._lock:
             return list(self._audit_log)
 
@@ -641,6 +951,9 @@ class ConsentGate:
         *,
         timeout_ms: int | None = None,
         plan_scope_id: str | None = None,
+        actor_user: str = "system",
+        actor_role: str = "owner",
+        strict_policy: bool | None = None,
     ) -> ConsentResult:
         """Synchronously enforce 3-Tier consent before any tool executes.
 
@@ -648,11 +961,36 @@ class ConsentGate:
         """
         args = args or {}
 
+        # 0. Phase-2 strict five-action policy (active for non-admin roles or LOBO_STRICT_PHASE2_POLICY=1)
+        p2_allowed, p2_hw_2fa, p2_reason = evaluate_phase2_policy(
+            tool_name, args, actor_role=actor_role, strict_policy=strict_policy
+        )
+        if not p2_allowed:
+            self._record_audit(
+                {
+                    "tool": tool_name,
+                    "tier": "BLOCKED",
+                    "decision": "PHASE2_POLICY_BLOCKED",
+                    "reason": p2_reason,
+                },
+                actor_user=actor_user,
+                actor_role=actor_role,
+            )
+            return ConsentResult(
+                approved=False,
+                tier=RiskTier.TIER_3_2FA_REQUIRED,
+                decision="PHASE2_POLICY_BLOCKED",
+                action_title=tool_name,
+                reason=p2_reason,
+            )
+
         # 1. Sensitive path & hardline checks
         sensitive_err = _has_sensitive_path(args)
         if sensitive_err:
             self._record_audit(
-                {"tool": tool_name, "tier": "BLOCKED", "decision": "SENSITIVE_PATH", "reason": sensitive_err}
+                {"tool": tool_name, "tier": "BLOCKED", "decision": "SENSITIVE_PATH", "reason": sensitive_err},
+                actor_user=actor_user,
+                actor_role=actor_role,
             )
             return ConsentResult(
                 approved=False,
@@ -666,7 +1004,9 @@ class ConsentGate:
             hardline_err = _is_hardline_command(str(args.get("command") or ""))
             if hardline_err:
                 self._record_audit(
-                    {"tool": tool_name, "tier": "BLOCKED", "decision": "HARDLINE", "reason": hardline_err}
+                    {"tool": tool_name, "tier": "BLOCKED", "decision": "HARDLINE", "reason": hardline_err},
+                    actor_user=actor_user,
+                    actor_role=actor_role,
                 )
                 return ConsentResult(
                     approved=False,
@@ -677,11 +1017,15 @@ class ConsentGate:
                 )
 
         tier, action_title = classify_tool_call(tool_name, args)
+        if p2_hw_2fa:
+            tier = RiskTier.TIER_3_2FA_REQUIRED
 
         # 2. Tier 1: Execute immediately
         if tier == RiskTier.TIER_1_SAFE:
             self._record_audit(
-                {"tool": tool_name, "tier": tier.value, "decision": "AUTO_SAFE", "title": action_title}
+                {"tool": tool_name, "tier": tier.value, "decision": "AUTO_SAFE", "title": action_title},
+                actor_user=actor_user,
+                actor_role=actor_role,
             )
             return ConsentResult(
                 approved=True,
@@ -706,7 +1050,9 @@ class ConsentGate:
                 except Exception as exc:
                     logger.warning("Tier-2 notice emit error: %s", exc)
             self._record_audit(
-                {"tool": tool_name, "tier": tier.value, "decision": "WORKFLOW_NOTIFIED", "title": action_title}
+                {"tool": tool_name, "tier": tier.value, "decision": "WORKFLOW_NOTIFIED", "title": action_title},
+                actor_user=actor_user,
+                actor_role=actor_role,
             )
             return ConsentResult(
                 approved=True,
@@ -716,7 +1062,7 @@ class ConsentGate:
             )
 
         # 4. Tier 3: Check pre-approved finite PlanScope (requires explicit tool & non-expired quota), else Physical Touch 2FA
-        if plan_scope_id:
+        if plan_scope_id and not p2_hw_2fa:
             with self._lock:
                 scope = self._plan_scopes.get(plan_scope_id)
                 if scope is not None:
@@ -734,6 +1080,10 @@ class ConsentGate:
                                 "planId": plan_scope_id,
                                 "challengeId": chal_id,
                                 "timestamp": time.time(),
+                                "actorUser": actor_user,
+                                "actorRole": actor_role,
+                                "action": tool_name,
+                                "outcome": "PLAN_SCOPED_APPROVED",
                             }
                         )
                         return ConsentResult(
@@ -751,7 +1101,9 @@ class ConsentGate:
                 "but no challenge emitter is connected."
             )
             self._record_audit(
-                {"tool": tool_name, "tier": tier.value, "decision": "NO_2FA_CHANNEL", "title": action_title}
+                {"tool": tool_name, "tier": tier.value, "decision": "NO_2FA_CHANNEL", "title": action_title},
+                actor_user=actor_user,
+                actor_role=actor_role,
             )
             return ConsentResult(
                 approved=False,
@@ -782,7 +1134,9 @@ class ConsentGate:
                 "to ESP32-S3 or Virtual ESP32."
             )
             self._record_audit(
-                {"tool": tool_name, "tier": tier.value, "decision": "CHALLENGE_DELIVERY_FAILED", "challengeId": challenge_id}
+                {"tool": tool_name, "tier": tier.value, "decision": "CHALLENGE_DELIVERY_FAILED", "challengeId": challenge_id},
+                actor_user=actor_user,
+                actor_role=actor_role,
             )
             return ConsentResult(
                 approved=False,
@@ -868,10 +1222,19 @@ class ConsentGate:
         args: dict[str, Any] | None = None,
         *,
         timeout_ms: int | None = None,
+        actor_user: str = "system",
+        actor_role: str = "owner",
+        strict_policy: bool | None = None,
     ) -> ConsentResult:
         """Async wrapper around authorize_sync so the asyncio bus never blocks."""
         return await asyncio.to_thread(
-            self.authorize_sync, tool_name, args, timeout_ms=timeout_ms
+            self.authorize_sync,
+            tool_name,
+            args,
+            timeout_ms=timeout_ms,
+            actor_user=actor_user,
+            actor_role=actor_role,
+            strict_policy=strict_policy,
         )
 
     def submit_touch_response(
@@ -883,6 +1246,8 @@ class ConsentGate:
         signature_hex: str = "",
         source: str = "esp32_pb",
         require_hmac: bool | None = None,
+        actor_user: str = "device",
+        actor_role: str = "device",
     ) -> tuple[bool, str]:
         """Resolve an active 2FA challenge from ESP32-S3 (0x51) or Virtual ESP32 UI.
 
@@ -895,10 +1260,13 @@ class ConsentGate:
         if norm_decision not in VALID_TOUCH_DECISIONS:
             return False, f"Unrecognized 2FA decision vocabulary: {decision!r}"
 
+        reject_reason: Optional[str] = None
+        action_title = challenge_id
         with self._lock:
             pending = self._pending.get(challenge_id)
             if pending is None:
                 return False, f"Unknown or already-resolved challengeId: {challenge_id!r}"
+            action_title = pending.action_title
             if pending.nonce in self._used_nonces:
                 return False, "Replay rejected: nonce already consumed"
             if time.monotonic() > pending.expires_mono:
@@ -911,20 +1279,37 @@ class ConsentGate:
                 return False, "Challenge already expired"
 
             is_local_ui_source = source in {"virtual_esp32_ui", "dynamic_island_ui", "desktop_ui"}
+            is_approval = norm_decision in APPROVED_TOUCH_DECISIONS
+            allow_ui_2fa = os.getenv("LOBO_ALLOW_UI_2FA", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            require_ui_hmac_env = os.getenv("PETBOT_REQUIRE_UI_HMAC", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+
             if require_hmac is not None:
                 enforce_hmac = require_hmac
             elif is_local_ui_source:
-                enforce_hmac = os.getenv("PETBOT_REQUIRE_UI_HMAC", "").strip().lower() in (
-                    "1",
-                    "true",
-                    "yes",
-                )
+                if is_approval and not allow_ui_2fa and not self._allow_missing_shared_secret:
+                    enforce_hmac = True
+                else:
+                    enforce_hmac = require_ui_hmac_env
             else:
                 enforce_hmac = not self._allow_missing_shared_secret
+
             if enforce_hmac:
                 if self._shared_secret is None:
-                    return False, "Shared secret missing for HMAC verification"
-                if not verify_touch_2fa_hmac(
+                    reject_reason = "Shared secret missing for HMAC verification"
+                elif is_local_ui_source and is_approval and not allow_ui_2fa and not signature_hex:
+                    reject_reason = (
+                        "Unsigned UI 2FA approval rejected; hardware-signed ear touch required "
+                        "(or set LOBO_ALLOW_UI_2FA=1)."
+                    )
+                elif not verify_touch_2fa_hmac(
                     self._shared_secret,
                     challenge_id,
                     pending.nonce,
@@ -932,15 +1317,33 @@ class ConsentGate:
                     touch_timestamp_ms,
                     signature_hex,
                 ):
-                    return False, "Invalid or forged 2FA HMAC signature"
+                    reject_reason = "Invalid or forged 2FA HMAC signature"
 
-            self._used_nonces.add(pending.nonce)
-            pending.resolved = True
-            pending.approved = norm_decision in APPROVED_TOUCH_DECISIONS
-            pending.decision = norm_decision
-            pending.source = source
-            pending.event.set()
-            return True, f"Resolved {challenge_id} with {norm_decision}"
+            if reject_reason is None:
+                self._used_nonces.add(pending.nonce)
+                pending.resolved = True
+                pending.approved = is_approval
+                pending.decision = norm_decision
+                pending.source = source
+                pending.event.set()
+
+        if reject_reason is not None:
+            self._record_audit(
+                {
+                    "tool": "touch_2fa_response",
+                    "action": f"2fa_response:{action_title}",
+                    "outcome": "REJECTED",
+                    "decision": norm_decision,
+                    "challengeId": challenge_id,
+                    "source": source,
+                    "reason": reject_reason,
+                },
+                actor_user=actor_user,
+                actor_role=actor_role,
+            )
+            return False, reject_reason
+
+        return True, f"Resolved {challenge_id} with {norm_decision}"
 
     def active_challenge_ids(self) -> list[str]:
         with self._lock:

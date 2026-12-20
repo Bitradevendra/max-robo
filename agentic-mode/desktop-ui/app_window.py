@@ -1,7 +1,8 @@
 """Native Desktop Application Wrapper for LOBO Desktop Companion using pywebview.
 
-Loads the local Web UI (http://localhost:8080 or bundled PyInstaller/local index.html)
-in a clean native desktop window. Resolves `sys._MEIPASS` cleanly for --onefile .exe builds.
+Loads the Unified LOBO Companion + Agentic Desktop UI (`http://127.0.0.1:8788/`),
+falling back to `apps/companion/dist/index.html` or bundled PyInstaller/local `index.html`.
+Resolves `sys._MEIPASS` cleanly for --onefile .exe builds.
 """
 
 from __future__ import annotations
@@ -34,9 +35,20 @@ def resolve_ui_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def resolve_companion_dist_index() -> Path | None:
+    """Resolve unified companion dist/index.html when running from the monorepo."""
+    try:
+        candidate = Path(__file__).resolve().parents[2] / "apps" / "companion" / "dist" / "index.html"
+        if candidate.is_file():
+            return candidate
+    except Exception:
+        pass
+    return None
+
+
 def is_server_reachable(url: str, timeout_sec: float = 0.6) -> bool:
     try:
-        req = urllib.request.Request(url, method="GET")
+        req = urllib.request.Request(url, method="GET", headers={"Accept": "text/html"})
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             return resp.status in (200, 301, 302, 304)
     except Exception:
@@ -53,17 +65,20 @@ def main() -> int:
 
     ui_dir = resolve_ui_dir()
     local_index = ui_dir / "index.html"
-    if not local_index.is_file():
-        print(f"[ERROR] index.html not found in {ui_dir}", file=sys.stderr)
-        return 1
+    companion_dist_index = resolve_companion_dist_index()
 
     target_url = args.url.strip()
     if not target_url:
-        http_url = "http://localhost:8080/"
+        http_url = "http://127.0.0.1:8788/"
         if is_server_reachable(http_url):
             target_url = http_url
-        else:
+        elif companion_dist_index is not None and companion_dist_index.is_file():
+            target_url = companion_dist_index.as_uri()
+        elif local_index.is_file():
             target_url = local_index.as_uri()
+        else:
+            print(f"[ERROR] Unified UI not reachable at {http_url} and index.html not found in {ui_dir}", file=sys.stderr)
+            return 1
 
     print(f"[LOBO Desktop] Loading interface from: {target_url}")
     if args.test_only:
@@ -71,7 +86,7 @@ def main() -> int:
         return 0
 
     webview.create_window(
-        title="LOBO Desktop Companion — Agentic Mode",
+        title="LOBO Desktop Companion",
         url=target_url,
         width=args.width,
         height=args.height,

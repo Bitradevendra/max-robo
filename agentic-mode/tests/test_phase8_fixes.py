@@ -122,16 +122,20 @@ def test_kokoro_catalog_24khz_wav_and_no_edge_or_browser_tts(tmp_path: Path) -> 
     catalog = tts_mgr.get_catalog()
     langs = catalog["languages"]
 
-    assert set(langs.keys()) == {"en-us", "en-gb", "hi", "ja", "cmn", "es", "fr-fr", "it", "pt-br"}
-    for forbidden in ("te-IN", "ta-IN", "kn-IN", "ml-IN", "de-DE", "bn-IN"):
+    assert set(langs.keys()) == {"en-us", "en-gb", "hi", "ja", "cmn", "es", "fr-fr", "it", "pt-br", "te-IN"}
+    assert langs["te-IN"]["requires_fallback"] is True
+    for forbidden in ("ta-IN", "kn-IN", "ml-IN", "de-DE", "bn-IN"):
         assert forbidden not in langs
     assert "edge_voices" not in catalog
     assert "af_heart" in [v["id"] for v in langs["en-us"]["voices"]]
     assert "hf_alpha" in [v["id"] for v in langs["hi"]["voices"]]
 
-    # Unsupported language falls back safely to en-us / af_heart without crashing
+    # Telugu te-IN reports fallback requirement explicitly instead of silently dropping
     tts_mgr.reconfigure(engine="edge-tts", language="te-IN", voice="te-IN-MohanNeural")
     assert tts_mgr.engine == "kokoro"
+    assert tts_mgr.requested_language == "te-IN"
+    assert tts_mgr.fallback_required is True
+    assert "fallback" in tts_mgr.fallback_note.lower()
     assert tts_mgr.language == "en-us"
     assert tts_mgr.voice == "af_heart"
 
@@ -269,7 +273,8 @@ def test_widget_and_automation_rest_endpoints_end_to_end(tmp_path: Path, monkeyp
         with urllib.request.urlopen(f"{base_url}/api/tts/catalog") as resp:
             cat = json.loads(resp.read().decode("utf-8"))
             assert cat["engine"] == "kokoro"
-            assert "te-IN" not in cat["languages"]
+            assert "te-IN" in cat["languages"]
+            assert cat["languages"]["te-IN"]["requires_fallback"] is True
             assert "ta-IN" not in cat["languages"]
             assert "af_heart" in [v["id"] for v in cat["languages"]["en-us"]["voices"]]
 
@@ -340,7 +345,8 @@ def test_widget_and_automation_rest_endpoints_end_to_end(tmp_path: Path, monkeyp
 
 def test_linux_launcher_script_has_status_restart_and_live_logs() -> None:
     script = (AGENTIC_ROOT / "packaging" / "linux" / "start_lobo_desktop.sh").read_text(encoding="utf-8")
-    assert 'pgrep -f "brain/main.py"' in script
+    assert 'BRAIN_MATCH="${AGENTIC_ROOT}/brain/main.py"' in script
+    assert 'pgrep -f -- "${BRAIN_MATCH}"' in script
     assert "[STATUS]" in script
     assert "--restart" in script
     assert "PYTHONUNBUFFERED=1" in script

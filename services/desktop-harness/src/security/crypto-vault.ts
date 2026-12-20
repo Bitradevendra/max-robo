@@ -10,12 +10,14 @@ import {
   type Touch2FaRiskTier,
 } from "@petbot/protocol";
 
-export type DeviceRole = "ROBOT" | "COMPANION";
+export type DeviceRole = "ROBOT" | "COMPANION" | "ADMIN" | "OWNER";
+export type DeviceAccessRole = "owner" | "admin" | "user" | "guest";
 
 export interface PairedDeviceRecord {
   deviceId: string;
   deviceName: string;
   role: DeviceRole;
+  accessRole?: DeviceAccessRole | undefined;
   ed25519PublicKeyHex: string;
   sharedHmacSecretHex: string; // 32-byte secret as 64 hex characters
   pairedAt: number;
@@ -198,6 +200,7 @@ export class CryptoVault {
       deviceId: device.deviceId,
       deviceName: device.deviceName,
       role: device.role,
+      ...(device.accessRole !== undefined ? { accessRole: device.accessRole } : {}),
       ed25519PublicKeyHex: device.ed25519PublicKeyHex.toLowerCase(),
       sharedHmacSecretHex: device.sharedHmacSecretHex.toLowerCase(),
       pairedAt: device.pairedAt ?? Date.now(),

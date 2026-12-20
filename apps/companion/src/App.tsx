@@ -1,9 +1,11 @@
 import React, { useEffect } from "react";
+import { I18nProvider } from "./i18n.js";
 import { AppShell } from "./components/layout/AppShell.js";
 import { DeviceHubView } from "./components/hub/DeviceHubView.js";
 import { MagicStudioView } from "./components/studio/MagicStudioView.js";
 import { SdPocketVaultView } from "./components/vault/SdPocketVaultView.js";
 import { VoiceAndProView } from "./components/voice/VoiceAndProView.js";
+import { startBrainBusRelay } from "./services/brain-bus-relay.js";
 import { usePetBotStore } from "./store/usePetBotStore.js";
 
 export const App: React.FC = () => {
@@ -18,6 +20,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     // Attempt connection once on mount; auto-discover same-Wi-Fi robot & PC harness
     void connect(false);
+    // Bridge PC Voice Brain (:8765) -> Max Lobo over WebBLE when Wi-Fi isn't shared
+    return startBrainBusRelay();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -65,7 +69,11 @@ export const App: React.FC = () => {
     }
   };
 
-  return <AppShell>{renderActiveView()}</AppShell>;
+  return (
+    <I18nProvider>
+      <AppShell>{renderActiveView()}</AppShell>
+    </I18nProvider>
+  );
 };
 
 export default App;

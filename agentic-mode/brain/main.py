@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import http.cookies
 import http.server
 import json
 import logging
+import math
+import os
 import signal
 import socket
 import sys
@@ -20,6 +23,12 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from brain.auth_rbac import (
+    AuthRBACManager,
+    SlidingWindowRateLimiter,
+    redact_secrets,
+    role_allows,
+)
 from brain.automation_scheduler import AutomationScheduler
 from brain.bus import BrainBus
 from brain.config import ConfigError, load_config
@@ -45,6 +54,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger("agentic_brain")
 
+MAX_REQUEST_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB cap for HTTP request bodies
+_RAW_UPLOAD_PATHS = frozenset({"/api/sd/upload", "/api/vault/upload"})
+
+
+def _safe_error_text(exc_or_msg: Any, fallback: str = "Request failed") -> str:
+    cleaned = redact_secrets(str(exc_or_msg or "")).strip()
+    if not cleaned:
+        return fallback
+    return cleaned[:240]
+
 
 class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(
@@ -62,6 +81,9 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
         sd_mgr: SDCardManager | None = None,
         widget_runtime: WidgetRuntime | None = None,
         scheduler: AutomationScheduler | None = None,
+        auth_mgr: AuthRBACManager | None = None,
+        consent_gate: ConsentGate | None = None,
+        rate_limiter: SlidingWindowRateLimiter | None = None,
         **kwargs: object,
     ) -> None:
         self.desktop_dir = desktop_dir
@@ -75,6 +97,9 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
         self.sd_mgr = sd_mgr
         self.widget_runtime = widget_runtime
         self.scheduler = scheduler
+        self.auth_mgr = auth_mgr
+        self.consent_gate = consent_gate or (bus.consent_gate if bus is not None else None)
+        self.rate_limiter = rate_limiter
 
         chosen_dir = str(
             desktop_dir
@@ -89,13 +114,139 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Filename")
         super().end_headers()
 
-    def _send_json(self, status_code: int, data: Any) -> None:
+    def _send_json(
+        self,
+        status_code: int,
+        data: Any,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(data).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _client_ip(self) -> str:
+        try:
+            return str(self.client_address[0])
+        except Exception:
+            return "unknown"
+
+    def _check_rate_limit(
+        self,
+        bucket: str,
+        *,
+        limit: int | None = None,
+        window_sec: float | None = None,
+    ) -> bool:
+        if self.rate_limiter is None:
+            return True
+        allowed, retry_after = self.rate_limiter.allow(
+            f"{self._client_ip()}:{bucket}",
+            limit=limit,
+            window_sec=window_sec,
+        )
+        if not allowed:
+            retry_header = str(max(1, int(math.ceil(retry_after))))
+            self._send_json(
+                429,
+                {
+                    "status": "error",
+                    "error": "Rate limit exceeded",
+                    "retry_after_sec": retry_after,
+                },
+                extra_headers={"Retry-After": retry_header},
+            )
+            return False
+        return True
+
+    def _extract_token(self) -> str:
+        auth_hdr = self.headers.get("Authorization") or ""
+        if auth_hdr.lower().startswith("bearer "):
+            return auth_hdr[7:].strip()
+        cookie_hdr = self.headers.get("Cookie") or ""
+        if cookie_hdr:
+            jar = http.cookies.SimpleCookie()
+            try:
+                jar.load(cookie_hdr)
+                if "lobo_session" in jar:
+                    return jar["lobo_session"].value
+            except Exception:
+                pass
+        return ""
+
+    def _current_session(self) -> dict[str, Any] | None:
+        if self.auth_mgr is None:
+            return None
+        token = self._extract_token()
+        return self.auth_mgr.verify_token(token) if token else None
+
+    def _authorize(self, required_role: str = "user") -> dict[str, Any] | None:
+        """Enforce auth/RBAC when configured; return session dict (or synthetic local-dev)."""
+        if self.auth_mgr is None or not self.auth_mgr.is_configured():
+            return {"user": "local-dev", "role": "owner", "unconfigured": True}
+        session = self._current_session()
+        if session is None:
+            self._send_json(401, {"status": "error", "error": "Authentication required"})
+            return None
+        if not role_allows(session.get("role"), required_role):
+            self._send_json(
+                403,
+                {"status": "error", "error": f"Forbidden: requires '{required_role}' role"},
+            )
+            return None
+        return session
+
+    def _read_bounded_body(self) -> tuple[bool, bytes]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or str(raw_len).strip() == "":
+            return True, b""
+        try:
+            content_len = int(raw_len)
+        except (ValueError, TypeError):
+            self._send_json(400, {"status": "error", "error": "Invalid Content-Length header"})
+            return False, b""
+        if content_len < 0:
+            self._send_json(400, {"status": "error", "error": "Negative Content-Length header"})
+            return False, b""
+        if content_len > MAX_REQUEST_BODY_BYTES:
+            self.close_connection = True
+            self._send_json(
+                413,
+                {
+                    "status": "error",
+                    "error": f"Request body exceeds {MAX_REQUEST_BODY_BYTES} byte limit",
+                },
+            )
+            try:
+                self.wfile.flush()
+                import socket as _sock
+                self.connection.shutdown(_sock.SHUT_WR)
+            except OSError:
+                pass
+            return False, b""
+        return True, (self.rfile.read(content_len) if content_len > 0 else b"")
+
+    def _parse_json_dict(self, raw_body: bytes, *, required: bool = False) -> tuple[bool, dict[str, Any]]:
+        if not raw_body:
+            if required:
+                self._send_json(400, {"status": "error", "error": "JSON object body required"})
+                return False, {}
+            return True, {}
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"status": "error", "error": "Invalid JSON body"})
+            return False, {}
+        if not isinstance(parsed, dict):
+            self._send_json(400, {"status": "error", "error": "JSON body must be an object"})
+            return False, {}
+        return True, parsed
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -137,9 +288,98 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
             )
             return
 
-        # --- API: Config & Settings & Providers ---
-        if url_path in ("/api/config", "/api/settings") and self.provider_mgr:
-            cfg = self.provider_mgr.read_current_config()
+        # --- Auth & RBAC Endpoints ---
+        if url_path == "/auth/status":
+            if not self._check_rate_limit("auth_status"):
+                return
+            session = self._current_session()
+            status_info = (
+                self.auth_mgr.status(session)
+                if self.auth_mgr is not None
+                else {"configured": False, "auth_required": False, "authenticated": False, "user": None, "role": None}
+            )
+            self._send_json(200, {"status": "ok", **status_info})
+            return
+
+        if url_path == "/auth/me":
+            if not self._check_rate_limit("auth_me"):
+                return
+            if self.auth_mgr is not None and self.auth_mgr.is_configured():
+                session = self._authorize("guest")
+                if session is None:
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "configured": True,
+                        "authenticated": True,
+                        "user": session["user"],
+                        "role": session["role"],
+                    },
+                )
+            else:
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "configured": False,
+                        "authenticated": False,
+                        "user": None,
+                        "role": None,
+                    },
+                )
+            return
+
+        if url_path == "/audit":
+            if not self._check_rate_limit("audit"):
+                return
+            session = self._authorize("admin")
+            if session is None:
+                return
+            if self.consent_gate is None:
+                self._send_json(200, {"status": "ok", "entries": []})
+                return
+            try:
+                entries = self.consent_gate.get_audit_log(actor_role=session.get("role"))
+            except PermissionError as exc:
+                self._send_json(403, {"status": "error", "error": str(exc)})
+                return
+            self._send_json(200, {"status": "ok", "entries": entries})
+            return
+
+        if url_path == "/api/notifications":
+            if not self._check_rate_limit("api_get"):
+                return
+            if self._authorize("user") is None:
+                return
+            items = list(self.bus.recent_notifications) if self.bus is not None else []
+            self._send_json(200, {"status": "ok", "notifications": items})
+            return
+
+        if url_path == "/api/notifications/summary":
+            if not self._check_rate_limit("api_get"):
+                return
+            if self._authorize("user") is None:
+                return
+            summary = (
+                self.bus.summarize_notifications()
+                if self.bus is not None
+                else "You have no recent notifications."
+            )
+            self._send_json(200, {"status": "ok", "summary": summary})
+            return
+
+        # Enforce rate limit and auth on remaining /api/* GET endpoints
+        if url_path.startswith("/api/") or url_path == "/settings":
+            if not self._check_rate_limit("api_get"):
+                return
+            if self._authorize("user") is None:
+                return
+
+        # --- API: Config & Settings & Providers (NEVER expose raw API keys!) ---
+        if url_path in ("/api/config", "/api/settings", "/settings") and self.provider_mgr:
+            cfg = self.provider_mgr.public_config()
             self._send_json(
                 200,
                 {
@@ -352,18 +592,86 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self) -> None:
         url_path = self.path.split("?", 1)[0]
         query_string = self.path.split("?", 1)[1] if "?" in self.path else ""
-        content_len = int(self.headers.get("Content-Length", 0))
-        raw_body = self.rfile.read(content_len) if content_len > 0 else b""
-        data: dict[str, Any] = {}
-        if raw_body and self.headers.get("Content-Type", "").startswith("application/json"):
-            try:
-                data = json.loads(raw_body.decode("utf-8"))
-            except Exception:
-                data = {}
 
-        # --- POST /api/settings and /api/config (Strict Key/URL Isolation + Hot-Reload) ---
-        if url_path in ("/api/config", "/api/settings") and self.provider_mgr:
-            current = self.provider_mgr.apply_settings_update(data)
+        is_auth_write = url_path in ("/auth/setup", "/auth/login")
+        if is_auth_write:
+            if not self._check_rate_limit("auth_write", limit=20, window_sec=60.0):
+                return
+        elif not self._check_rate_limit("api_post"):
+            return
+
+        body_ok, raw_body = self._read_bounded_body()
+        if not body_ok:
+            return
+
+        data: dict[str, Any] = {}
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if url_path not in _RAW_UPLOAD_PATHS and raw_body:
+            if "application/json" in ctype or url_path.startswith("/auth/"):
+                json_ok, data = self._parse_json_dict(raw_body)
+                if not json_ok:
+                    return
+
+        # --- Auth Endpoints ---
+        if url_path == "/auth/setup":
+            if self.auth_mgr is None:
+                self._send_json(503, {"status": "error", "error": "Auth manager unavailable"})
+                return
+            if self.auth_mgr.is_configured():
+                self._send_json(409, {"status": "error", "error": "Auth is already configured"})
+                return
+            username = str(data.get("username") or "owner").strip()
+            password = str(data.get("password") or "")
+            try:
+                sess = self.auth_mgr.setup_owner(username, password)
+            except ValueError as exc:
+                self._send_json(400, {"status": "error", "error": _safe_error_text(exc)})
+                return
+            except RuntimeError as exc:
+                self._send_json(409, {"status": "error", "error": _safe_error_text(exc)})
+                return
+            cookie = f"lobo_session={sess['token']}; HttpOnly; SameSite=Lax; Path=/"
+            self._send_json(200, {"status": "ok", **sess}, extra_headers={"Set-Cookie": cookie})
+            return
+
+        if url_path == "/auth/login":
+            if self.auth_mgr is None or not self.auth_mgr.is_configured():
+                self._send_json(400, {"status": "error", "error": "Auth is not configured"})
+                return
+            username = str(data.get("username") or "").strip()
+            password = str(data.get("password") or "")
+            user_info = self.auth_mgr.authenticate(username, password)
+            if user_info is None:
+                self._send_json(401, {"status": "error", "error": "Invalid credentials"})
+                return
+            sess = self.auth_mgr.create_session(user_info["user"], user_info["role"])
+            cookie = f"lobo_session={sess['token']}; HttpOnly; SameSite=Lax; Path=/"
+            self._send_json(200, {"status": "ok", **sess}, extra_headers={"Set-Cookie": cookie})
+            return
+
+        if url_path == "/auth/logout":
+            token = self._extract_token()
+            if self.auth_mgr is not None and token:
+                self.auth_mgr.revoke_token(token)
+            clear_cookie = "lobo_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+            self._send_json(200, {"status": "ok"}, extra_headers={"Set-Cookie": clear_cookie})
+            return
+
+        # RBAC check for API mutations when auth is configured
+        if url_path in ("/api/tts/preview", "/api/tts/test"):
+            if self._authorize("user") is None:
+                return
+        elif url_path.startswith("/api/") or url_path == "/settings":
+            if self._authorize("admin") is None:
+                return
+
+        # --- POST /api/settings, /api/config, /settings (Strict Key/URL Isolation + Hot-Reload) ---
+        if url_path in ("/api/config", "/api/settings", "/settings") and self.provider_mgr:
+            try:
+                current = self.provider_mgr.apply_settings_update(data)
+            except ValueError as exc:
+                self._send_json(400, {"status": "error", "error": _safe_error_text(exc)})
+                return
             if self.hermes_agent:
                 self.hermes_agent.reconfigure(
                     provider=current["provider"],
@@ -379,7 +687,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                     voice=current.get("tts_voice"),
                 )
 
-            self._send_json(200, {"status": "ok", "config": current})
+            self._send_json(200, {"status": "ok", "config": self.provider_mgr.public_config(current)})
             return
 
         # --- POST /api/island/settings (Persist island_config.json + Broadcast on :8765) ---
@@ -414,7 +722,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
             prov = str(data.get("provider") or "openrouter").strip().lower()
             key = str(data.get("api_key") or "").strip()
             base_url = data.get("base_url")
-            if not key:
+            if not key or key.startswith("****"):
                 curr = self.provider_mgr.read_current_config()
                 key = (curr.get("api_keys") or {}).get(prov, "")
 
@@ -458,7 +766,8 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                     },
                 )
             except Exception as exc:
-                self._send_json(500, {"status": "error", "error": str(exc)})
+                logger.error("TTS preview failed: %s", _safe_error_text(exc))
+                self._send_json(500, {"status": "error", "error": "TTS preview failed"})
             return
 
         # --- POST /api/widgets/generate (Hermes generates Laptop Widget + 160x128 primitives) ---
@@ -490,7 +799,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                     },
                 )
             except Exception as exc:
-                self._send_json(400, {"status": "error", "error": str(exc)})
+                self._send_json(400, {"status": "error", "error": _safe_error_text(exc)})
             return
 
         # --- POST /api/widgets/<id>/activate or /api/widgets/activate ---
@@ -514,7 +823,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                     },
                 )
             except Exception as exc:
-                self._send_json(400, {"status": "error", "error": str(exc)})
+                self._send_json(400, {"status": "error", "error": _safe_error_text(exc)})
             return
 
         # --- POST /api/widgets/<id>/refresh or /api/widgets/refresh ---
@@ -532,7 +841,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                     asyncio.run_coroutine_threadsafe(self.widget_runtime.broadcast_frame(frame), self.bus.loop)
                 self._send_json(200, {"status": "ok", "frame": frame, "widgets": self.widget_runtime.list_widgets()})
             except Exception as exc:
-                self._send_json(400, {"status": "error", "error": str(exc)})
+                self._send_json(400, {"status": "error", "error": _safe_error_text(exc)})
             return
 
         # --- POST /api/widgets/push (Stream active draw-frame / legacy config to ESP32 over port 8443) ---
@@ -555,7 +864,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                         },
                     )
                 except Exception as exc:
-                    self._send_json(400, {"status": "error", "error": str(exc)})
+                    self._send_json(400, {"status": "error", "error": _safe_error_text(exc)})
                 return
 
             res: dict[str, Any] = {}
@@ -566,7 +875,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                         fut = asyncio.run_coroutine_threadsafe(self.widgets_store.push_to_esp32(self.bus), loop)
                         res = fut.result(timeout=5.0)
                     except Exception as exc:
-                        res = {"status": "error", "message": str(exc)}
+                        res = {"status": "error", "message": _safe_error_text(exc)}
                 else:
                     res = {
                         "status": "queued_offline",
@@ -606,7 +915,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                         {"status": "ok", "widget": pkg, "frame": frame, "widgets": self.widget_runtime.list_widgets()},
                     )
                 except Exception as exc:
-                    self._send_json(400, {"status": "error", "error": str(exc)})
+                    self._send_json(400, {"status": "error", "error": _safe_error_text(exc)})
                 return
 
             if self.widgets_store:
@@ -634,7 +943,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                     {"status": "ok", "automation": job, "automations": self.scheduler.list_automations()},
                 )
             except Exception as exc:
-                self._send_json(400, {"status": "error", "error": str(exc)})
+                self._send_json(400, {"status": "error", "error": _safe_error_text(exc)})
             return
 
         # --- POST /api/automations/<id>/run or /api/automations/run ("Run Now") ---
@@ -663,7 +972,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                     )
                     self._send_json(200, {"status": "ok", **res, "automations": self.scheduler.list_automations()})
             except Exception as exc:
-                self._send_json(400, {"status": "error", "error": str(exc)})
+                self._send_json(400, {"status": "error", "error": _safe_error_text(exc)})
             return
 
         # --- POST /api/automations ---
@@ -727,7 +1036,7 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
                         fut = asyncio.run_coroutine_threadsafe(self.sd_mgr.sync_all_to_esp32(self.bus), loop)
                         res = fut.result(timeout=10.0)
                     except Exception as exc:
-                        res = {"status": "error", "message": str(exc)}
+                        res = {"status": "error", "message": _safe_error_text(exc)}
                 else:
                     res = {
                         "status": "queued_offline",
@@ -775,6 +1084,11 @@ class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
     def do_DELETE(self) -> None:
         url_path = self.path.split("?", 1)[0]
         query_string = self.path.split("?", 1)[1] if "?" in self.path else ""
+
+        if not self._check_rate_limit("api_delete"):
+            return
+        if self._authorize("admin") is None:
+            return
 
         # --- DELETE /api/widgets and /api/widgets/<id> ---
         if url_path.startswith("/api/widgets"):
@@ -852,7 +1166,14 @@ def _start_virtual_esp32_http(
     sd_mgr: SDCardManager | None = None,
     widget_runtime: WidgetRuntime | None = None,
     scheduler: AutomationScheduler | None = None,
+    auth_mgr: AuthRBACManager | None = None,
+    consent_gate: ConsentGate | None = None,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
 ) -> http.server.ThreadingHTTPServer:
+    eff_limiter = rate_limiter if rate_limiter is not None else SlidingWindowRateLimiter(
+        default_limit=max(1, int(os.getenv("LOBO_HTTP_RATE_LIMIT") or 120)),
+        default_window_sec=60.0,
+    )
     handler = functools.partial(
         _QuietStaticHandler,
         directory=str(desktop_dir if (desktop_dir and desktop_dir.is_dir()) else static_dir),
@@ -867,6 +1188,9 @@ def _start_virtual_esp32_http(
         sd_mgr=sd_mgr,
         widget_runtime=widget_runtime,
         scheduler=scheduler,
+        auth_mgr=auth_mgr,
+        consent_gate=consent_gate,
+        rate_limiter=eff_limiter,
     )
     httpd = http.server.ThreadingHTTPServer((host, port), handler)
     thread = threading.Thread(target=httpd.serve_forever, name="lobo-web-http", daemon=True)
@@ -899,18 +1223,31 @@ class BrainTurnCoordinator:
         self.turn_lock = asyncio.Lock()
         self._voice_busy = False
         self._last_voice_trigger_ts = 0.0
+        self.last_turn_metrics: dict[str, float] = {}
 
     def _invalidate_audio(self) -> None:
         invalidate = getattr(self.tts, "invalidate_audio", None)
         if callable(invalidate):
             invalidate()
 
-    async def _speak_and_emit_ready(self, spoken_text: str) -> None:
+    async def _speak_and_emit_ready(
+        self,
+        spoken_text: str,
+        *,
+        on_first_audio: Any = None,
+    ) -> None:
         if not (spoken_text or "").strip():
             return
 
+        first_audio_recorded = False
+
         async def _emit_audio_ready(audio_id: str, wav_bytes: bytes) -> None:
+            nonlocal first_audio_recorded
             if audio_id and wav_bytes:
+                if not first_audio_recorded:
+                    first_audio_recorded = True
+                    if callable(on_first_audio):
+                        on_first_audio()
                 await self.bus.broadcast_ui(
                     {
                         "type": "audio_ready",
@@ -933,17 +1270,33 @@ class BrainTurnCoordinator:
                 on_wav_ready=_emit_audio_ready,
             )
         except Exception as exc:
-            logger.error("TTS synthesis failed: %s", exc)
+            logger.error("TTS synthesis failed: %s", _safe_error_text(exc))
 
     async def _handle_api_error_turn(self, clean_err: str, spoken_alert: str) -> None:
-        logger.warning("Hermes API error (clean UI / short TTS alert): %s", clean_err)
-        await self.bus.broadcast_ui({"type": "error", "error": clean_err})
+        safe_err = _safe_error_text(clean_err, fallback="API error occurred.")
+        logger.warning("Hermes API error (clean UI / short TTS alert): %s", safe_err)
+        await self.bus.broadcast_ui({"type": "error", "error": safe_err})
         if spoken_alert:
             await self.bus.set_state("SPEAKING", spoken_alert[:56])
             await self._speak_and_emit_ready(spoken_alert)
         await self.bus.set_state("IDLE", "API Error")
 
-    async def _run_turn_unlocked(self, text: str) -> None:
+    async def _run_turn_unlocked(
+        self,
+        text: str,
+        *,
+        turn_start_mono: float | None = None,
+        speech_end_mono: float | None = None,
+    ) -> None:
+        now = time.monotonic()
+        t_start = turn_start_mono if turn_start_mono is not None else now
+        t_speech_end = speech_end_mono if speech_end_mono is not None else now
+        first_audio_mono: float | None = None
+
+        def _mark_first_audio() -> None:
+            nonlocal first_audio_mono
+            first_audio_mono = time.monotonic()
+
         self._invalidate_audio()
         await self.bus.broadcast_ui({"type": "transcript", "text": text})
         await self.bus.set_state("THINKING", f"Hermes: {text[:48]}")
@@ -954,7 +1307,7 @@ class BrainTurnCoordinator:
             if classified:
                 clean_err, spoken_alert = classified
             else:
-                clean_err, spoken_alert = f"API error: {exc}", "API error occurred."
+                clean_err, spoken_alert = f"API error: {_safe_error_text(exc)}", "API error occurred."
             await self._handle_api_error_turn(clean_err, spoken_alert)
             return
 
@@ -965,18 +1318,36 @@ class BrainTurnCoordinator:
                 await self._handle_api_error_turn(clean_err, spoken_alert)
                 return
 
-            logger.info("Hermes reply: %s", reply)
+            logger.info("Hermes reply: %s", redact_secrets(reply))
             # Emit text reply ONLY; frontend waits for `audio_ready` before playing WAV
             await self.bus.broadcast_ui({"type": "reply", "text": reply})
             await self.bus.set_state("SPEAKING", reply[:56])
-            await self._speak_and_emit_ready(reply)
+            await self._speak_and_emit_ready(reply, on_first_audio=_mark_first_audio)
+
+        t_done = time.monotonic()
+        total_turn_ms = round((t_done - t_start) * 1000.0, 1)
+        speech_end_to_first_audio_ms = (
+            round((first_audio_mono - t_speech_end) * 1000.0, 1)
+            if first_audio_mono is not None
+            else -1.0
+        )
+        self.last_turn_metrics = {
+            "speech_end_to_first_audio_ms": speech_end_to_first_audio_ms,
+            "total_turn_ms": total_turn_ms,
+        }
+        logger.info(
+            "Turn timing: speech_end_to_first_audio_ms=%.1f total_turn_ms=%.1f",
+            speech_end_to_first_audio_ms,
+            total_turn_ms,
+        )
         await self.bus.set_state("IDLE", "Ready")
 
     async def process_user_text(self, text: str) -> None:
+        t_start = time.monotonic()
         async with self.turn_lock:
             self._invalidate_audio()
             try:
-                await self._run_turn_unlocked(text)
+                await self._run_turn_unlocked(text, turn_start_mono=t_start, speech_end_mono=t_start)
             finally:
                 if self.bus.state != "IDLE":
                     await self.bus.set_state("IDLE", "Ready")
@@ -994,20 +1365,26 @@ class BrainTurnCoordinator:
         self._voice_busy = True
         self._last_voice_trigger_ts = now
         try:
+            await self.bus.set_state("LISTENING", "Listening (Silero VAD)...")
             async with self.turn_lock:
                 self._invalidate_audio()
-                await self.bus.set_state("LISTENING", "Listening (Silero VAD)...")
                 try:
                     transcript = await asyncio.to_thread(self.stt.capture_utterance_from_mic)
                 except Exception as exc:
-                    logger.error("Microphone capture failed: %s", exc)
-                    await self.bus.broadcast_ui({"type": "error", "error": f"Mic error: {exc}"})
+                    safe_exc = _safe_error_text(exc, fallback="Microphone unavailable")
+                    logger.error("Microphone capture failed: %s", safe_exc)
+                    await self.bus.broadcast_ui({"type": "error", "error": f"Mic error: {safe_exc}"})
                     await self.bus.set_state("IDLE", "Mic unavailable")
                     return
+                speech_end_mono = time.monotonic()
                 if not transcript:
                     await self.bus.set_state("IDLE", "No speech detected")
                     return
-                await self._run_turn_unlocked(transcript)
+                await self._run_turn_unlocked(
+                    transcript,
+                    turn_start_mono=now,
+                    speech_end_mono=speech_end_mono,
+                )
         finally:
             self._voice_busy = False
             if self.bus.state != "IDLE":
@@ -1016,15 +1393,21 @@ class BrainTurnCoordinator:
     async def handle_esp32_utterance(self, pcm16_bytes: bytes) -> None:
         if self._voice_busy or self.turn_lock.locked():
             return
+        t_start = time.monotonic()
         async with self.turn_lock:
             self._invalidate_audio()
             try:
                 await self.bus.set_state("LISTENING", "Processing ESP32 speech...")
                 transcript = await asyncio.to_thread(self.stt.transcribe_pcm16, pcm16_bytes)
+                speech_end_mono = time.monotonic()
                 if not transcript:
                     await self.bus.set_state("IDLE", "No speech detected")
                     return
-                await self._run_turn_unlocked(transcript)
+                await self._run_turn_unlocked(
+                    transcript,
+                    turn_start_mono=t_start,
+                    speech_end_mono=speech_end_mono,
+                )
             finally:
                 if self.bus.state != "IDLE":
                     await self.bus.set_state("IDLE", "Ready")
@@ -1111,9 +1494,11 @@ async def run_brain() -> None:
         if config.device_shared_secret_hex
         else None
     )
+    auth_mgr = AuthRBACManager(state_path=data_dir / "auth_state.json")
     consent_gate = ConsentGate(
         timeout_ms=config.consent_2fa_timeout_ms,
         shared_secret=shared_secret,
+        audit_log_path=data_dir / "audit_log.jsonl",
     )
 
     logger.info("Loading Whisper STT (%s, device=%s)...", config.whisper_model, config.whisper_device)
@@ -1148,11 +1533,21 @@ async def run_brain() -> None:
         on_state_change=_on_agent_state,
     )
 
+    async def _on_notification_update(notif: dict[str, Any]) -> None:
+        logger.info(
+            "Retained notification from %s: %s",
+            notif.get("app", "System"),
+            redact_secrets(str(notif.get("title") or notif.get("body") or ""))[:80],
+        )
+
     bus = BrainBus(
         host=config.ws_host,
         ui_port=config.ws_ui_port,
         esp32_port=config.ws_esp32_port,
         consent_gate=consent_gate,
+        auth_mgr=auth_mgr,
+        device_secret=shared_secret,
+        on_notification_update=_on_notification_update,
     )
     bus.latest_island_config = data_store.get_island_config()
     coordinator = BrainTurnCoordinator(bus=bus, stt=stt, tts=tts_mgr, hermes=hermes)
@@ -1196,6 +1591,8 @@ async def run_brain() -> None:
         sd_mgr=sd_mgr,
         widget_runtime=widget_runtime,
         scheduler=scheduler,
+        auth_mgr=auth_mgr,
+        consent_gate=consent_gate,
     )
 
     loop = asyncio.get_running_loop()

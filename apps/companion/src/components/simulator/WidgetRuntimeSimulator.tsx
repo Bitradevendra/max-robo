@@ -17,6 +17,11 @@ import type {
 } from "@petbot/widget-schema";
 import { webAudioSynth, type PetSoundEffect } from "../../services/web-audio-synth.js";
 import { ExpressionCanvasRenderer } from "./ExpressionCanvasRenderer.js";
+import {
+  isStudioRenderedWidget,
+  renderStudioWidgetOnCanvas,
+} from "./widget-studio-renderer.js";
+import { usePetBotStore } from "../../store/usePetBotStore.js";
 
 export interface WidgetRuntimeSimulatorProps {
   widget: WidgetPackage;
@@ -535,13 +540,27 @@ export const WidgetRuntimeSimulator = forwardRef<
         if (canvas) {
           const ctx = canvas.getContext("2d");
           if (ctx) {
-            // Clear screen to crisp white (160x128 landscape)
-            ctx.fillStyle = "#FFFFFF";
-            ctx.fillRect(0, 0, 160, 128);
-
-            // Render root UI tree
-            if (widget.ui) {
-              renderNode(ctx, widget.ui);
+            if (isStudioRenderedWidget(widget.manifest.id)) {
+              const storeState = usePetBotStore.getState();
+              renderStudioWidgetOnCanvas(
+                ctx,
+                canvas.width,
+                canvas.height,
+                widget.manifest.id,
+                storeState.widgetPrefs,
+                storeState.pcTelemetry,
+                canvas
+              );
+            } else {
+              // Scale standard 160x128 declarative node tree onto HiDPI 320x256 backing buffer
+              ctx.save();
+              ctx.scale(canvas.width / 160, canvas.height / 128);
+              ctx.fillStyle = "#FFFFFF";
+              ctx.fillRect(0, 0, 160, 128);
+              if (widget.ui) {
+                renderNode(ctx, widget.ui);
+              }
+              ctx.restore();
             }
           }
         }
@@ -551,7 +570,7 @@ export const WidgetRuntimeSimulator = forwardRef<
 
       animId = requestAnimationFrame(loop);
       return () => cancelAnimationFrame(animId);
-    }, [widget.ui, renderNode]);
+    }, [widget.manifest.id, widget.ui, renderNode]);
 
     return (
       <div
@@ -559,23 +578,41 @@ export const WidgetRuntimeSimulator = forwardRef<
         style={{
           width: `${160 * scale}px`,
           height: `${128 * scale}px`,
-          backgroundColor: "#FFFFFF",
+          backgroundColor: isStudioRenderedWidget(widget.manifest.id) ? "#05070B" : "#FFFFFF",
           touchAction: "pan-y",
         }}
         onClick={() => {
-          webAudioSynth.play("TICK");
+          const store = usePetBotStore.getState();
+          if (widget.manifest.id === "widget-hydration-02") {
+            webAudioSynth.play("CHIRP");
+            store.logHydrationCup();
+          } else if (widget.manifest.id === "widget-quote-05") {
+            webAudioSynth.play("TICK");
+            store.nextQuote();
+          } else if (
+            widget.manifest.id === "widget-clock-01" ||
+            widget.manifest.id === "widget-analog-clock-01"
+          ) {
+            webAudioSynth.play("TICK");
+            store.cycleClockFace(widget.manifest.id === "widget-analog-clock-01" ? "analog" : "digital");
+          } else if (widget.manifest.id === "widget-focus-04") {
+            webAudioSynth.play("TICK");
+            void store.controlFocusTimer(store.widgetPrefs.focusRunning ? "pause" : "resume");
+          } else {
+            webAudioSynth.play("TICK");
+          }
           dispatchTouchEvent("ON_TOUCH_TAP");
         }}
         title="160x128 Horizontal TFT Screen (Tap to interact)"
       >
         <canvas
           ref={canvasRef}
-          width={160}
-          height={128}
+          width={320}
+          height={256}
           style={{
             width: `${160 * scale}px`,
             height: `${128 * scale}px`,
-            imageRendering: "pixelated",
+            imageRendering: isStudioRenderedWidget(widget.manifest.id) ? "auto" : "pixelated",
             touchAction: "pan-y",
           }}
           className="block"

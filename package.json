@@ -19,6 +19,7 @@
     "hw:flash": "pnpm --filter @petbot/hardware-bridge hw:flash",
     "hw:provision": "pnpm --filter @petbot/hardware-bridge hw:provision",
     "hw:verify": "pnpm --filter @petbot/hardware-bridge hw:verify",
+    "start:desktop": "powershell -ExecutionPolicy Bypass -File start-pc-voice-island.ps1",
     "start:partner": "concurrently \"pnpm --filter @petbot/cloud-gateway dev\" \"pnpm --filter @petbot/desktop-harness dev\" \"pnpm --filter @petbot/companion dev\"",
     "lint": "turbo run lint",
     "clean": "turbo run clean"

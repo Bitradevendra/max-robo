@@ -1,5 +1,10 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import type { WidgetPackage, UINode } from "@petbot/widget-schema";
+import {
+  isStudioRenderedWidget,
+  renderStudioWidgetOnCanvas,
+} from "./widget-studio-renderer.js";
+import { usePetBotStore } from "../../store/usePetBotStore.js";
 
 interface RobotTftScreenProps {
   widget: WidgetPackage;
@@ -11,7 +16,6 @@ interface RobotTftScreenProps {
 function toCssColor(color: string | number | undefined, fallback = "transparent"): string {
   if (color === undefined) return fallback;
   if (typeof color === "string") return color;
-  // Convert 16-bit RGB565 to rgb(r, g, b)
   const r = ((color >> 11) & 0x1f) << 3;
   const g = ((color >> 5) & 0x3f) << 2;
   const b = (color & 0x1f) << 3;
@@ -24,7 +28,60 @@ export const RobotTftScreen: React.FC<RobotTftScreenProps> = ({
   onScreenTap,
   scale = 2,
 }) => {
-  // Resolve state template strings like "{{cupsDrank}}"
+  const isStudio = isStudioRenderedWidget(widget.manifest.id);
+  const thumbRef = useRef<HTMLCanvasElement | null>(null);
+  const widgetPrefs = usePetBotStore((s) => s.widgetPrefs);
+  const pcTelemetry = usePetBotStore((s) => s.pcTelemetry);
+
+  useEffect(() => {
+    if (!isStudio) return;
+    const draw = () => {
+      const canvas = thumbRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const st = usePetBotStore.getState();
+      renderStudioWidgetOnCanvas(
+        ctx,
+        canvas.width,
+        canvas.height,
+        widget.manifest.id,
+        st.widgetPrefs,
+        st.pcTelemetry,
+        canvas
+      );
+    };
+    draw();
+    const timer = setInterval(draw, 120);
+    return () => clearInterval(timer);
+  }, [isStudio, widget.manifest.id, widgetPrefs, pcTelemetry]);
+
+  if (isStudio) {
+    return (
+      <div
+        onClick={onScreenTap}
+        className="relative cursor-pointer select-none overflow-hidden rounded shadow-sm border border-zinc-200 transition-transform active:scale-[0.99]"
+        style={{
+          width: `${160 * scale}px`,
+          height: `${128 * scale}px`,
+          backgroundColor: "#05070B",
+        }}
+        title="160x128 Landscape TFT Screen"
+      >
+        <canvas
+          ref={thumbRef}
+          width={240}
+          height={192}
+          style={{
+            width: `${160 * scale}px`,
+            height: `${128 * scale}px`,
+          }}
+          className="block"
+        />
+      </div>
+    );
+  }
+
   const resolveTemplate = (text: string): string => {
     return text.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_, key) => {
       const val = stateSlots[key] ?? widget.state[key]?.initialValue ?? "";
@@ -157,12 +214,10 @@ export const RobotTftScreen: React.FC<RobotTftScreenProps> = ({
             }}
           >
             <div className="relative flex items-center justify-center space-x-5">
-              {/* Left Cheek Blush */}
               <span
                 className="w-2.5 h-1.5 rounded-full opacity-70"
                 style={{ backgroundColor: "#FF78A8", position: "absolute", left: "-6px", bottom: "-2px" }}
               />
-              {/* Left Eye (Black classic) */}
               <div
                 className="w-4 h-6 rounded-full bg-zinc-950 animate-blink"
                 style={{
@@ -176,7 +231,6 @@ export const RobotTftScreen: React.FC<RobotTftScreenProps> = ({
                       : undefined,
                 }}
               />
-              {/* Right Eye (Black classic) */}
               <div
                 className="w-4 h-6 rounded-full bg-zinc-950 animate-blink"
                 style={{
@@ -190,7 +244,6 @@ export const RobotTftScreen: React.FC<RobotTftScreenProps> = ({
                       : undefined,
                 }}
               />
-              {/* Right Cheek Blush */}
               <span
                 className="w-2.5 h-1.5 rounded-full opacity-70"
                 style={{ backgroundColor: "#FF78A8", position: "absolute", right: "-6px", bottom: "-2px" }}

@@ -1,5 +1,8 @@
 #include "hal/audio_hal.h"
 #include "audio/aha_wav.h"
+#ifdef ESP32
+#include <esp_timer.h>
+#endif
 #include <cmath>
 #include <cstring>
 #include <algorithm>
@@ -560,6 +563,8 @@ void AudioHal::stopDownlinkPlayback() noexcept {
     }
 #endif
     downlinkBuffer_.clear();
+    downlinkPrimed_.store(false, std::memory_order_release);
+    downlinkFirstSampleMs_ = 0;
     stopRequested_.store(true);
 }
 
@@ -612,9 +617,28 @@ void AudioHal::runAudioEngine() noexcept {
             }
         }
 
-        const bool hasVoice = downlinkBuffer_.available() > 0;
-        if (hasVoice) {
-            downlinkBuffer_.read(spkMixBuffer_, AUDIO_FRAME_SAMPLES);
+        // Smart 80ms jitter prebuffer (1280 samples @ 16kHz) absorbs Wi-Fi power-save bursts cleanly.
+        // Short snippets (<80ms) automatically flush after 60ms so nothing ever stalls.
+        const size_t availSamples = downlinkBuffer_.available();
+        bool hasVoice = false;
+        if (availSamples > 0) {
+            const uint32_t nowAudioMs = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
+            if (!downlinkPrimed_.load(std::memory_order_relaxed)) {
+                if (downlinkFirstSampleMs_ == 0) {
+                    downlinkFirstSampleMs_ = nowAudioMs;
+                }
+                if (availSamples >= (AUDIO_FRAME_SAMPLES * 4u) ||
+                    (nowAudioMs - downlinkFirstSampleMs_) >= 60u) {
+                    downlinkPrimed_.store(true, std::memory_order_release);
+                    downlinkFirstSampleMs_ = 0;
+                }
+            }
+            if (downlinkPrimed_.load(std::memory_order_relaxed)) {
+                hasVoice = true;
+                downlinkBuffer_.read(spkMixBuffer_, AUDIO_FRAME_SAMPLES);
+            }
+        } else {
+            downlinkFirstSampleMs_ = 0;
         }
 
         if (currentSound != SoundId::None) {
@@ -675,7 +699,9 @@ void AudioHal::runAudioEngine() noexcept {
             if (spkGateMutex_) xSemaphoreTake(spkGateMutex_, portMAX_DELAY);
             if (prevHadAudio_.load(std::memory_order_acquire) || !ampShutdownActive_.load(std::memory_order_acquire)) {
                 const uint32_t streak = silentFrameStreak_.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if (streak == 6) {
+                // Wait 360ms (18 x 20ms) before shutting down MAX98357A & re-priming jitter buffer so
+                // inter-sentence pauses never click/pop the amp SD_MODE pin.
+                if (streak >= 18) {
                     i2s_zero_dma_buffer(I2S_NUM_1);
                     if (petbot::firmware::hal::PIN_SPK_SD_MODE >= 0) {
                         gpio_set_level(
@@ -683,6 +709,8 @@ void AudioHal::runAudioEngine() noexcept {
                             0
                         );
                     }
+                    downlinkPrimed_.store(false, std::memory_order_release);
+                    downlinkFirstSampleMs_ = 0;
                     ampShutdownActive_.store(true, std::memory_order_release);
                     prevHadAudio_.store(false, std::memory_order_release);
                 }

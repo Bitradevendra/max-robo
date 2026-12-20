@@ -19,7 +19,8 @@
 namespace {
 
 constexpr uint16_t DISCOVERY_UDP_PORT = 8444;
-constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
+constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
+constexpr uint32_t WIFI_BLIP_SOFTAP_GRACE_MS = 60000;
 constexpr uint32_t BOTH_TOUCH_SETUP_MS = 5000;
 constexpr uint32_t DISCOVERY_INTERVAL_MS = 2000;
 constexpr const char* SETUP_AP_SSID = "LOBO-SETUP";
@@ -40,6 +41,7 @@ uint16_t g_brainPort = BRAIN_PORT;
 
 uint16_t g_seqOut = 0;
 bool g_wifiConnected = false;
+bool g_everConnectedWifi = false;
 bool g_wsConnected = false;
 bool g_wsStarted = false;
 bool g_udpBound = false;
@@ -105,34 +107,47 @@ void handleHarnessRpc(const uint8_t* payload, size_t len) {
     const char* callId = doc["callId"] | "rpc";
     const char* method = doc["method"] | "";
 
-    JsonDocument ack;
-    ack["callId"] = callId;
-    ack["success"] = true;
-    sendPbMsgPack(lobo::proto::FrameType::HARNESS_RPC_RES, ack);
-
     JsonObjectConst params = doc["params"];
+    bool handled = false;
     if (std::strcmp(method, "set_expression") == 0) {
+        handled = true;
         if (!g_security.isChallengeActive()) {
             const char* stateStr = params["state"] | (params["emotion"] | "IDLE");
             const char* detailStr = params["detail"] | "";
             g_display.setStateFromStrings(stateStr, detailStr);
         }
     } else if (std::strcmp(method, "telemetry_sync") == 0) {
+        handled = true;
         const char* track = params["mediaTrack"] | "";
         const bool playing = params["mediaPlaying"] | false;
         const float posSec = params["mediaPosSec"] | 0.0f;
         const float durSec = params["mediaDurSec"] | 0.0f;
         g_display.setMedia(track, playing, posSec, durSec);
     } else if (std::strcmp(method, "start_ptt") == 0) {
+        handled = true;
         if (g_wsConnected && !g_audio.isCapturing() && g_audio.startPttCapture()) {
             g_display.setRobotState(lobo::ui::RobotState::LISTENING, "Listening...");
         }
     } else if (std::strcmp(method, "stop_ptt") == 0) {
+        handled = true;
         if (g_audio.isCapturing()) {
             g_audio.stopPttCapture(true);
             g_display.setRobotState(lobo::ui::RobotState::THINKING, "Processing...");
         }
     }
+
+    JsonDocument ack;
+    ack["callId"] = callId;
+    if (handled) {
+        ack["success"] = true;
+        ack["ok"] = true;
+    } else {
+        ack["success"] = false;
+        ack["ok"] = false;
+        ack["error"] = "unsupported_method";
+        ack["method"] = method;
+    }
+    sendPbMsgPack(lobo::proto::FrameType::HARNESS_RPC_RES, ack);
 }
 
 void handleBinaryPbFrame(const uint8_t* data, size_t length) {
@@ -270,19 +285,21 @@ void handleTextJsonFrame(uint8_t* payload, size_t length) {
         serializeJson(ack, out);
         g_ws.sendTXT(out);
     } else if (std::strcmp(type, "automation_config") == 0 || std::strcmp(type, "automation_alert") == 0) {
-        Serial.println("[JSON] Received automation event from Brain");
+        Serial.println("[JSON] Automation event unsupported on ESP32 (laptop-managed)");
         JsonDocument ack;
         ack["type"] = "automation_ack";
-        ack["status"] = "ok";
+        ack["status"] = "error";
+        ack["error"] = "not_implemented_on_esp32";
         String out;
         serializeJson(ack, out);
         g_ws.sendTXT(out);
     } else if (std::strcmp(type, "sd_file_chunk") == 0) {
         const char* filename = doc["filename"] | "unknown.bin";
-        Serial.printf("[SD] Received file chunk for: %s\n", filename);
+        Serial.printf("[SD] Unimplemented sd_file_chunk rejected for: %s\n", filename);
         JsonDocument ack;
         ack["type"] = "sd_status";
-        ack["status"] = "saved";
+        ack["status"] = "error";
+        ack["error"] = "sd_chunk_write_not_implemented";
         ack["filename"] = filename;
         String out;
         serializeJson(ack, out);
@@ -343,8 +360,8 @@ void connectBrainWebSocket(const String& host, uint16_t port) {
     g_brainPort = port;
     g_ws.begin(g_brainHost.c_str(), g_brainPort, "/");
     g_ws.onEvent(onWsEvent);
-    g_ws.setReconnectInterval(2500);
-    g_ws.enableHeartbeat(10000, 4000, 2);
+    g_ws.setReconnectInterval(2000);
+    g_ws.enableHeartbeat(4000, 7000, 2);
     g_wsStarted = true;
     Serial.printf("[WS] Targeting Brain ws://%s:%u/\n", g_brainHost.c_str(), g_brainPort);
 }
@@ -454,7 +471,27 @@ void startSetupSoftAP(const char* reason) {
     delay(80);
     WiFi.mode(WIFI_AP);
     WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-    WiFi.softAP(SETUP_AP_SSID);
+    String apPass;
+#ifdef LOBO_SETUP_AP_PASSWORD
+    if (std::strlen(LOBO_SETUP_AP_PASSWORD) >= 8) {
+        apPass = LOBO_SETUP_AP_PASSWORD;
+    }
+#endif
+    if (apPass.length() < 8) {
+        const uint64_t mac = ESP.getEfuseMac();
+        const uint32_t randPart = esp_random();
+        char generated[24]{};
+        std::snprintf(
+            generated,
+            sizeof(generated),
+            "LOBO-%04X%04X",
+            static_cast<unsigned>((mac >> 16) & 0xFFFFU),
+            static_cast<unsigned>(randPart & 0xFFFFU)
+        );
+        apPass = generated;
+    }
+    WiFi.softAP(SETUP_AP_SSID, apPass.c_str());
+    Serial.printf("[AP] SoftAP '%s' started (WPA2 pass: %s)\n", SETUP_AP_SSID, apPass.c_str());
 
     g_apServer.on("/", HTTP_GET, []() {
         addApCorsHeaders();
@@ -497,10 +534,26 @@ void startSetupSoftAP(const char* reason) {
             return;
         }
 
-        if (g_prefs.begin("lobo_wifi", false)) {
-            g_prefs.putString("wifi_ssid", ssid);
-            g_prefs.putString("wifi_pass", pass);
-            g_prefs.end();
+        if (!g_prefs.begin("lobo_wifi", false)) {
+            Serial.println("[AP] ERROR: Preferences::begin('lobo_wifi') failed; aborting save/reboot.");
+            g_apServer.send(
+                500,
+                "application/json",
+                "{\"status\":\"error\",\"error\":\"nvs_open_failed\",\"rebooting\":false}"
+            );
+            return;
+        }
+        const size_t ssidWritten = g_prefs.putString("wifi_ssid", ssid);
+        const size_t passWritten = g_prefs.putString("wifi_pass", pass);
+        g_prefs.end();
+        if (ssidWritten == 0 || passWritten != pass.length()) {
+            Serial.println("[AP] ERROR: Failed writing Wi-Fi credentials to NVS; aborting reboot.");
+            g_apServer.send(
+                500,
+                "application/json",
+                "{\"status\":\"error\",\"error\":\"nvs_write_failed\",\"rebooting\":false}"
+            );
+            return;
         }
 
         JsonDocument resp;
@@ -517,7 +570,7 @@ void startSetupSoftAP(const char* reason) {
 
     g_apServer.begin();
     g_display.setConnectionStatus(false, false);
-    g_display.setRobotState(lobo::ui::RobotState::WAITING_2FA, "AP: LOBO-SETUP 192.168.4.1");
+    g_display.setRobotState(lobo::ui::RobotState::WAITING_2FA, "AP: LOBO-SETUP 192.168.4.1 (WPA2)");
 }
 
 void onSecurityAlert(const char* evt) {
@@ -634,6 +687,7 @@ void loop() {
             g_wifiConnected = wifiNow;
             g_display.setConnectionStatus(g_wifiConnected, g_wsConnected);
             if (g_wifiConnected) {
+                g_everConnectedWifi = true;
                 Serial.printf("[WiFi] Connected! IP=%s\n", WiFi.localIP().toString().c_str());
                 g_discoverAttempts = 0;
                 g_lastDiscoverMs = 0;
@@ -643,9 +697,15 @@ void loop() {
                 Serial.println("[WiFi] Disconnected, retrying...");
                 WiFi.reconnect();
             }
-        } else if (!g_wifiConnected && (nowMs - g_wifiConnectStartMs) >= WIFI_CONNECT_TIMEOUT_MS) {
-            startSetupSoftAP("15s WiFi Connect Timeout");
-            return;
+        } else if (!g_wifiConnected) {
+            const uint32_t apTimeoutMs = g_everConnectedWifi ? WIFI_BLIP_SOFTAP_GRACE_MS : WIFI_CONNECT_TIMEOUT_MS;
+            if ((nowMs - g_wifiConnectStartMs) >= apTimeoutMs) {
+                startSetupSoftAP(g_everConnectedWifi ? "WiFi Lost Beyond Grace Period" : "WiFi Connect Timeout");
+                return;
+            }
+            if (g_everConnectedWifi && ((nowMs - g_wifiConnectStartMs) % 5000U) < 500U) {
+                WiFi.reconnect();
+            }
         }
     }
 
@@ -662,7 +722,7 @@ void loop() {
     }
 
     // 2. Periodic PB HEARTBEAT_PING (0x03)
-    if (g_wsConnected && (nowMs - g_lastHeartbeatMs) >= 5000) {
+    if (g_wsConnected && (nowMs - g_lastHeartbeatMs) >= 4000) {
         g_lastHeartbeatMs = nowMs;
         sendHeartbeatPing();
     }

@@ -102,7 +102,7 @@ describe("WS-B Task Router & Fast Paths", () => {
       // T1 intent + deterministic finisher
       { utterance: "play F1 highlights on YouTube", expectedTier: "T1", check: (p) => expect(p.fastPathKind).toBe("PLAY_MEDIA") },
       {
-        utterance: "Hey Lobo play the latest MKBHD video on YouTube",
+        utterance: "Hey Max play the latest MKBHD video on YouTube",
         expectedTier: "T1",
         check: (p) => {
           expect(p.fastPathKind).toBe("PLAY_MEDIA");
@@ -473,7 +473,10 @@ describe("WS-B Task Router & Fast Paths", () => {
       await usePetBotStore.getState().executeVoiceCommand("turn on flashlight");
       expect(streamSpy).toHaveBeenCalled();
       expect(pauseSpy).toHaveBeenCalled();
-      expect(speakSpy).toHaveBeenCalledWith(expect.stringContaining("flashlight on"));
+      expect(speakSpy).toHaveBeenCalledWith(
+        expect.stringContaining("flashlight on"),
+        expect.any(String),
+      );
     } finally {
       isConnSpy.mockRestore();
       streamSpy.mockRestore();
@@ -623,5 +626,328 @@ describe("WS-B Task Router & Fast Paths", () => {
     expect(cross.plan.kind).toBe("CROSS_DEVICE");
     expect(cross.plan.subtasks?.some((s) => s.targetDevice === "PHONE")).toBe(true);
     expect(cross.plan.subtasks?.some((s) => s.targetDevice === "DESKTOP")).toBe(true);
+  });
+
+  it("handles desktop-to-mobile mobile_execute_goal RPC without bouncing back to desktop and syncs API keys on change", async () => {
+    const { MobileHarnessOrchestrator } = await import("../src/mobile-harness/mobile-harness-orchestrator.js");
+    const { SdVaultClient } = await import("../src/services/sd-vault-client.js");
+    const { usePetBotStore } = await import("../src/store/usePetBotStore.js");
+
+    // 1. MobileHarnessOrchestrator unit test for mobile_execute_goal
+    const orch = new MobileHarnessOrchestrator(mobilePartnerBridge, SdVaultClient.getInstance(), robotConnection);
+    orch.setMobileGoalRunner(async (goal) => ({
+      ok: true,
+      verified: true,
+      completionState: "VERIFIED",
+      spokenReply: `Executed on phone: ${goal}`,
+      actions: ["turn_on_flashlight"],
+    }));
+
+    const unitReplies: Array<{ callId: string; success: boolean; result?: Record<string, unknown> }> = [];
+    await orch.handleRobotRpcRequest(
+      {
+        callId: "call_mobile_goal_unit",
+        method: "mobile_execute_goal",
+        params: { goal: "turn on flashlight" },
+      },
+      {
+        source: "desktop_harness",
+        reply: async (res) => {
+          unitReplies.push(res);
+          return true;
+        },
+      }
+    );
+    expect(unitReplies).toHaveLength(1);
+    expect(unitReplies[0]?.success).toBe(true);
+    expect(unitReplies[0]?.result?.["completionState"]).toBe("VERIFIED");
+    expect(unitReplies[0]?.result?.["spokenReply"]).toBe("Executed on phone: turn on flashlight");
+
+    // 2. Store integration: incoming Desktop RPC runs mobile_execute_goal locally and setNvidiaApiKey syncs keys
+    const prevNv = usePetBotStore.getState().nvidiaApiKey;
+    const prevGem = usePetBotStore.getState().geminiApiKey;
+    const prevHost = usePetBotStore.getState().desktopHarnessHost;
+    const origIsDesktopConnected = robotConnection.isDesktopHarnessConnected.bind(robotConnection);
+    const origSendDesktopRes = robotConnection.sendDesktopHarnessRpcResponse.bind(robotConnection);
+    const origSendDesktopRpc = robotConnection.sendDesktopHarnessRpcAndWait.bind(robotConnection);
+
+    const syncedRpcs: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const desktopReplies: Array<{ callId: string; success: boolean; result?: Record<string, unknown> }> = [];
+
+    robotConnection.isDesktopHarnessConnected = () => true;
+    robotConnection.sendDesktopHarnessRpcResponse = async (res) => {
+      desktopReplies.push(res);
+      return true;
+    };
+    robotConnection.sendDesktopHarnessRpcAndWait = async (method, params) => {
+      syncedRpcs.push({ method, params });
+      return { callId: `ack_${syncedRpcs.length}`, success: true, result: { synced: true } };
+    };
+
+    try {
+      // Security: never push raw API keys over unencrypted LAN ws://
+      usePetBotStore.setState({ desktopHarnessHost: "ws://192.168.1.50:8788/ws" });
+      usePetBotStore.getState().setNvidiaApiKey("nvapi-should-not-leak-over-lan");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(syncedRpcs.filter((c) => c.method === "sync_ai_settings")).toHaveLength(0);
+
+      // Encrypted wss:// or loopback ws://127.0.0.1 is allowed
+      usePetBotStore.setState({ desktopHarnessHost: "ws://127.0.0.1:8788/ws" });
+      usePetBotStore.getState().setNvidiaApiKey("nvapi-unit-test-mobile-sync");
+      usePetBotStore.getState().setGeminiApiKey("gem-unit-test-mobile-sync");
+      await new Promise((r) => setTimeout(r, 20));
+
+      const syncCalls = syncedRpcs.filter((c) => c.method === "sync_ai_settings");
+      expect(syncCalls.length).toBeGreaterThanOrEqual(2);
+      expect(syncCalls.at(-1)?.params?.["nvidiaApiKey"]).toBe("nvapi-unit-test-mobile-sync");
+      expect(syncCalls.at(-1)?.params?.["geminiApiKey"]).toBe("gem-unit-test-mobile-sync");
+
+      const listeners = Array.from(
+        (robotConnection as unknown as { desktopHarnessRpcReqListeners: Set<(req: any) => Promise<void> | void> })
+          .desktopHarnessRpcReqListeners
+      );
+      expect(listeners.length).toBeGreaterThanOrEqual(1);
+      for (const listener of listeners) {
+        await listener({
+          callId: "call_store_mobile_goal",
+          method: "mobile_execute_goal",
+          params: { goal: "turn on flashlight" },
+        });
+      }
+
+      expect(desktopReplies.some((r) => r.callId === "call_store_mobile_goal" && r.success === true)).toBe(true);
+      expect(syncedRpcs.some((c) => c.method === "partner_agent_execute" || c.method === "voice_text_turn")).toBe(
+        false
+      );
+    } finally {
+      robotConnection.isDesktopHarnessConnected = origIsDesktopConnected;
+      robotConnection.sendDesktopHarnessRpcResponse = origSendDesktopRes;
+      robotConnection.sendDesktopHarnessRpcAndWait = origSendDesktopRpc;
+      usePetBotStore.setState({
+        nvidiaApiKey: prevNv,
+        geminiApiKey: prevGem,
+        desktopHarnessHost: prevHost,
+      });
+    }
+  });
+
+  it("autoDiscoverMesh() probes localhost and 127.0.0.1 on :8788 in desktop web mode and skips localhost on native Android", async () => {
+    const { RobotConnectionManager, getDesktopLoopbackApiBase } = await import(
+      "../src/services/robot-connection.js"
+    );
+
+    const prevWindow = (globalThis as any).window;
+    const hadWindow = "window" in globalThis;
+
+    const createRejectingWsFactory = (urls: string[]) => (url: string) => {
+      urls.push(url);
+      const sock: any = {
+        readyState: 0,
+        binaryType: "arraybuffer",
+        addEventListener: () => {},
+        close: () => {},
+        send: () => {},
+      };
+      queueMicrotask(() => {
+        sock.onclose?.({ code: 1006, reason: "test-closed" });
+      });
+      return sock as WebSocket;
+    };
+
+    try {
+      // 1. Desktop web on http://localhost:5173 -> probes localhost:8788 and 127.0.0.1:8788
+      (globalThis as any).window = {
+        location: { hostname: "localhost", port: "5173" },
+      };
+      expect(getDesktopLoopbackApiBase()).toBe("http://127.0.0.1:8788");
+
+      const desktopUrls: string[] = [];
+      const mgr = new RobotConnectionManager();
+      await mgr.autoDiscoverAndConnectMesh({
+        probe: async () => [],
+        wsFactory: createRejectingWsFactory(desktopUrls),
+      });
+      expect(desktopUrls).toContain("ws://localhost:8788/");
+      expect(desktopUrls).toContain("ws://127.0.0.1:8788/");
+
+      // 2. Desktop web hosted directly on http://127.0.0.1:8788 -> same-origin "" base + probes 127.0.0.1:8788
+      (globalThis as any).window = {
+        location: { hostname: "127.0.0.1", port: "8788" },
+      };
+      expect(getDesktopLoopbackApiBase()).toBe("");
+
+      const sameOriginUrls: string[] = [];
+      const mgr2 = new RobotConnectionManager();
+      await mgr2.autoDiscoverAndConnectMesh({
+        probe: async () => [],
+        wsFactory: createRejectingWsFactory(sameOriginUrls),
+      });
+      expect(sameOriginUrls[0]).toBe("ws://127.0.0.1:8788/");
+
+      // 3. Native Android Capacitor (hostname is "localhost", plugin available) -> never probes localhost:8788
+      (globalThis as any).window = {
+        location: { hostname: "localhost", port: "" },
+        Capacitor: {
+          isPluginAvailable: (name: string) => name === "PetBotMobileHarness",
+        },
+      };
+      expect(getDesktopLoopbackApiBase()).toBeNull();
+
+      const androidUrls: string[] = [];
+      const mgr3 = new RobotConnectionManager();
+      await mgr3.autoDiscoverAndConnectMesh({
+        probe: async () => [],
+        wsFactory: createRejectingWsFactory(androidUrls),
+      });
+      expect(androidUrls).toEqual([]);
+    } finally {
+      if (hadWindow) {
+        (globalThis as any).window = prevWindow;
+      } else {
+        delete (globalThis as any).window;
+      }
+    }
+  });
+
+  it("uses 300000ms RPC timeout for desktop tasks and handles Hermes health, status, and cancel helpers", async () => {
+    const { usePetBotStore, DESKTOP_AGENT_RPC_TIMEOUT_MS } = await import(
+      "../src/store/usePetBotStore.js"
+    );
+    expect(DESKTOP_AGENT_RPC_TIMEOUT_MS).toBe(300000);
+
+    const prevWindow = (globalThis as any).window;
+    const hadWindow = "window" in globalThis;
+    const origFetch = globalThis.fetch;
+    const origIsDesktopConnected = robotConnection.isDesktopHarnessConnected.bind(robotConnection);
+    const origSendDesktopRpc = robotConnection.sendDesktopHarnessRpcAndWait.bind(robotConnection);
+    const prevNv = usePetBotStore.getState().nvidiaApiKey;
+    const prevGem = usePetBotStore.getState().geminiApiKey;
+
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown>; timeoutMs?: number }> = [];
+    const fetchCalls: Array<{ url: string; method: string }> = [];
+
+    robotConnection.isDesktopHarnessConnected = () => true;
+    robotConnection.sendDesktopHarnessRpcAndWait = async (method, params = {}, timeoutMs) => {
+      rpcCalls.push({ method, params, ...(timeoutMs !== undefined ? { timeoutMs } : {}) });
+      if (method === "hermes_status") {
+        return {
+          callId: `rpc_${rpcCalls.length}`,
+          success: true,
+          result: {
+            bridgeOnline: true,
+            active: true,
+            current_tool: "computer_use",
+            recent_steps: [{ tool: "computer_use", status: "running" }],
+          },
+        };
+      }
+      if (method === "hermes_cancel") {
+        return {
+          callId: `rpc_${rpcCalls.length}`,
+          success: true,
+          result: { ok: true, cancelled: true },
+        };
+      }
+      return {
+        callId: `rpc_${rpcCalls.length}`,
+        success: true,
+        result: { spokenConfirmation: "Desktop step verified.", ok: true },
+      };
+    };
+
+    usePetBotStore.setState({ nvidiaApiKey: "", geminiApiKey: "" });
+
+    try {
+      // 1. T3 desktop task uses 300000ms partner_agent_execute timeout
+      const desktopRes = await usePetBotStore
+        .getState()
+        .executeVoiceCommand("run git status and check failing tests");
+      expect(desktopRes.spokenText).toContain("Desktop step verified.");
+      const partnerCall = rpcCalls.find((c) => c.method === "partner_agent_execute");
+      expect(partnerCall).toBeDefined();
+      expect(partnerCall?.timeoutMs).toBe(300000);
+
+      // 2. Fallback voice_text_turn also uses 300000ms timeout (in native/non-loopback or CHAT fallback)
+      (globalThis as any).window = {
+        location: { hostname: "localhost", port: "" },
+        Capacitor: {
+          isPluginAvailable: (name: string) => name === "PetBotMobileHarness",
+        },
+      };
+      await usePetBotStore.getState().executeVoiceCommand("what is the status of my workspace?");
+      const turnCall = rpcCalls.find((c) => c.method === "voice_text_turn");
+      expect(turnCall).toBeDefined();
+      expect(turnCall?.timeoutMs).toBe(300000);
+
+      // 3. Loopback HTTP Hermes health, status, and cancel helpers
+      (globalThis as any).window = {
+        location: { hostname: "localhost", port: "5173" },
+      };
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method || "GET").toUpperCase();
+        fetchCalls.push({ url, method });
+        if (url.endsWith("/api/hermes/health")) {
+          return new Response(JSON.stringify({ ok: true, bridgeOnline: true }), { status: 200 });
+        }
+        if (url.endsWith("/api/hermes/status")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              bridgeOnline: true,
+              active: true,
+              run_id: "run-42",
+              current_tool: "browser_exec",
+              recent_steps: [{ tool: "browser_exec", status: "running" }],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/hermes/cancel")) {
+          return new Response(JSON.stringify({ ok: true, cancelled: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      }) as typeof fetch;
+
+      const online = await usePetBotStore.getState().fetchHermesHealth();
+      expect(online).toBe(true);
+      expect(usePetBotStore.getState().hermesStatus.bridgeOnline).toBe(true);
+
+      const liveStatus = await usePetBotStore.getState().fetchHermesStatus();
+      expect(liveStatus.active).toBe(true);
+      expect(liveStatus.currentTool).toBe("browser_exec");
+      expect(liveStatus.runId).toBe("run-42");
+
+      const cancelled = await usePetBotStore.getState().cancelHermesTask();
+      expect(cancelled).toBe(true);
+      expect(usePetBotStore.getState().hermesStatus.active).toBe(false);
+      expect(usePetBotStore.getState().hermesStatus.currentTool).toBeNull();
+      expect(fetchCalls).toEqual([
+        { url: "http://127.0.0.1:8788/api/hermes/health", method: "GET" },
+        { url: "http://127.0.0.1:8788/api/hermes/status", method: "GET" },
+        { url: "http://127.0.0.1:8788/api/hermes/cancel", method: "POST" },
+      ]);
+
+      // 4. WebSocket fallback when not on loopback HTTP (e.g. mobile companion over LAN)
+      delete (globalThis as any).window;
+      const wsStatus = await usePetBotStore.getState().fetchHermesStatus();
+      expect(wsStatus.active).toBe(true);
+      expect(wsStatus.currentTool).toBe("computer_use");
+      const wsCancel = await usePetBotStore.getState().cancelHermesTask();
+      expect(wsCancel).toBe(true);
+      expect(rpcCalls.some((c) => c.method === "hermes_status")).toBe(true);
+      expect(rpcCalls.some((c) => c.method === "hermes_cancel")).toBe(true);
+    } finally {
+      robotConnection.isDesktopHarnessConnected = origIsDesktopConnected;
+      robotConnection.sendDesktopHarnessRpcAndWait = origSendDesktopRpc;
+      globalThis.fetch = origFetch;
+      usePetBotStore.getState().setNvidiaApiKey(prevNv);
+      usePetBotStore.getState().setGeminiApiKey(prevGem);
+      if (hadWindow) {
+        (globalThis as any).window = prevWindow;
+      } else {
+        delete (globalThis as any).window;
+      }
+    }
   });
 });
